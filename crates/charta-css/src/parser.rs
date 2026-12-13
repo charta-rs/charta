@@ -1,5 +1,7 @@
 //! `cssparser`-based stylesheet, `@page`, `@media`, and inline declaration parser.
 
+use std::sync::Arc;
+
 use cssparser::{
     AtRuleParser, BasicParseErrorKind, CowRcStr, DeclarationParser, ParseError, Parser,
     ParserInput, ParserState, QualifiedRuleParser, RuleBodyItemParser, RuleBodyParser,
@@ -147,7 +149,7 @@ pub enum Property {
     AspectRatio(Option<f32>),
     Color(ColorValue),
     BackgroundColor(ColorValue),
-    FontFamily(Vec<String>),
+    FontFamily(Arc<[String]>),
     FontSize(FontSizeValue),
     FontWeight(u16),
     FontStyle(FontStyle),
@@ -636,7 +638,7 @@ fn parse_property(name: &str, input: &mut Parser<'_, '_>) -> Result<Property, cr
         "aspect-ratio" => parse_aspect_ratio(input).map(Property::AspectRatio),
         "color" => parse_color(input).map(Property::Color),
         "background" | "background-color" => parse_color(input).map(Property::BackgroundColor),
-        "font-family" => parse_font_family(input).map(Property::FontFamily),
+        "font-family" => parse_font_family(input).map(|v| Property::FontFamily(Arc::from(v))),
         "font-size" => parse_font_size(input).map(Property::FontSize),
         "font-weight" => parse_font_weight(input).map(Property::FontWeight),
         "font-style" => parse_font_style(input).map(Property::FontStyle),

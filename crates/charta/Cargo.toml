@@ -11,6 +11,7 @@ charta-dom.workspace = true
 charta-layout.workspace = true
 charta-paint.workspace = true
 charta-pdf.workspace = true
+rayon.workspace = true
 thiserror.workspace = true
 
 [lints]

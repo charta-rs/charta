@@ -1,0 +1,19 @@
+[package]
+name = "charta-py"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+rust-version = "1.85"
+
+[lib]
+name = "_charta"
+crate-type = ["cdylib"]
+
+[dependencies]
+charta = { path = "../charta" }
+pyo3 = { version = "0.28", features = ["extension-module", "abi3-py39"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

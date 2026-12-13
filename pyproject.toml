@@ -1,0 +1,34 @@
+[build-system]
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "charta"
+version = "0.1.0"
+description = "Pure-Rust, fragmentation-first HTML+CSS Paged Media to PDF engine (drop-in WeasyPrint alternative)"
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT OR Apache-2.0" }
+keywords = ["pdf", "html", "css", "paged-media", "weasyprint", "rust", "typesetting"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "License :: OSI Approved :: Apache Software License",
+    "Programming Language :: Rust",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Printing",
+    "Topic :: Text Processing :: Markup :: HTML",
+]
+
+[tool.maturin]
+manifest-path = "crates/charta-py/Cargo.toml"
+python-source = "python"
+module-name = "charta._charta"
+strip = true

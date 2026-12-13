@@ -15,6 +15,12 @@ pub use parser::{parse_html, parse_html_with_max_nodes};
 pub struct NodeId(pub(crate) u32);
 
 impl NodeId {
+    /// Constructs a [`NodeId`] from a zero-based arena index.
+    #[must_use]
+    pub const fn from_index(index: usize) -> Self {
+        Self(index as u32)
+    }
+
     /// Returns the raw zero-based index into the arena.
     #[must_use]
     pub const fn index(self) -> usize {
@@ -178,6 +184,21 @@ impl Document {
     #[must_use]
     pub fn len(&self) -> usize {
         self.nodes.len()
+    }
+
+    /// Computes the maximum tree nesting depth iteratively (heap-allocated stack,
+    /// immune to call-stack overflow on adversarially nested HTML).
+    #[must_use]
+    pub fn max_depth(&self) -> usize {
+        let mut best = 0_usize;
+        let mut stack = vec![(self.root(), 0_usize)];
+        while let Some((node_id, depth)) = stack.pop() {
+            best = best.max(depth);
+            for child in self.children(node_id) {
+                stack.push((child, depth + 1));
+            }
+        }
+        best
     }
 
     /// Returns `true` if the document contains only the root node.

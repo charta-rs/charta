@@ -13,10 +13,12 @@ mod paged;
 mod table;
 mod taffy_layout;
 
+use std::cell::RefCell;
 use std::fmt;
 use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use charta_css::{Borders, Color, CornerRadii, PageStyle, Pt, StyleTree};
 use charta_dom::Document;
@@ -25,11 +27,67 @@ use thiserror::Error;
 
 pub use media::ImageSource;
 
+/// Default maximum DOM nesting depth accepted by layout before returning
+/// [`LayoutError::NestingDepthExceeded`].
+pub const DEFAULT_MAX_NESTING_DEPTH: usize = 64;
+
 /// Errors raised during layout or pagination.
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum LayoutError {
     #[error("page budget exceeded (limit: {limit})")]
     PageBudgetExceeded { limit: usize },
+    #[error("DOM nesting depth exceeded (limit: {limit})")]
+    NestingDepthExceeded { limit: usize },
+}
+
+static CUSTOM_FONT_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// Custom font snapshot shared with Rayon worker threads so each worker can maintain
+/// its own lock-free, uncontended `parley::FontContext` + `LayoutContext`.
+#[derive(Default, Clone)]
+pub(crate) struct WorkerFontSync {
+    epoch: u64,
+    custom_fonts: Arc<Vec<Blob<u8>>>,
+}
+
+impl WorkerFontSync {
+    pub(crate) fn with_contexts<R>(
+        &self,
+        f: impl FnOnce(&mut parley::FontContext, &mut parley::LayoutContext<inline::TextBrush>) -> R,
+    ) -> R {
+        struct LocalWorker {
+            font_cx: parley::FontContext,
+            layout_cx: parley::LayoutContext<inline::TextBrush>,
+            synced_epoch: u64,
+        }
+
+        thread_local! {
+            static WORKER: RefCell<Option<LocalWorker>> = const { RefCell::new(None) };
+        }
+
+        WORKER.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            let needs_init = match slot.as_ref() {
+                None => true,
+                Some(w) => w.synced_epoch != self.epoch,
+            };
+            if needs_init {
+                let mut font_cx = parley::FontContext::new();
+                for blob in self.custom_fonts.iter() {
+                    let _ = font_cx
+                        .collection
+                        .register_fonts(blob.clone(), None::<FontInfoOverride<'_>>);
+                }
+                *slot = Some(LocalWorker {
+                    font_cx,
+                    layout_cx: parley::LayoutContext::new(),
+                    synced_epoch: self.epoch,
+                });
+            }
+            let worker = slot.as_mut().expect("worker initialized");
+            f(&mut worker.font_cx, &mut worker.layout_cx)
+        })
+    }
 }
 
 /// Reusable font database backed by `fontique` (system fonts + optional in-memory fonts).
@@ -39,6 +97,8 @@ pub enum LayoutError {
 #[derive(Default, Clone)]
 pub struct FontContext {
     inner: parley::FontContext,
+    custom_fonts: Arc<Vec<Blob<u8>>>,
+    custom_epoch: u64,
 }
 
 impl fmt::Debug for FontContext {
@@ -53,6 +113,8 @@ impl FontContext {
     pub fn new() -> Self {
         Self {
             inner: parley::FontContext::new(),
+            custom_fonts: Arc::new(Vec::new()),
+            custom_epoch: 0,
         }
     }
 
@@ -63,12 +125,22 @@ impl FontContext {
         let _ = self
             .inner
             .collection
-            .register_fonts(blob, None::<FontInfoOverride<'_>>);
+            .register_fonts(blob.clone(), None::<FontInfoOverride<'_>>);
+        Arc::make_mut(&mut self.custom_fonts).push(blob);
+        self.custom_epoch = CUSTOM_FONT_EPOCH.fetch_add(1, Ordering::Relaxed) + 1;
     }
 
     /// Returns a mutable reference to the underlying `parley::FontContext`.
     pub(crate) fn as_parley_mut(&mut self) -> &mut parley::FontContext {
         &mut self.inner
+    }
+
+    /// Returns a cheap cloneable sync token for Rayon worker threads.
+    pub(crate) fn worker_sync(&self) -> WorkerFontSync {
+        WorkerFontSync {
+            epoch: self.custom_epoch,
+            custom_fonts: Arc::clone(&self.custom_fonts),
+        }
     }
 }
 
@@ -244,6 +316,19 @@ pub struct LayoutDocument {
     pub title: Option<String>,
 }
 
+/// Microsecond timing breakdown of the layout pass for profiling & flamegraphs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LayoutTimings {
+    pub block_tree_us: u64,
+    pub table_sizing_us: u64,
+    pub table_cell_layout_us: u64,
+    pub table_emit_us: u64,
+    pub paginate_other_us: u64,
+    pub margin_boxes_us: u64,
+    pub links_us: u64,
+    pub total_us: u64,
+}
+
 /// Performs fragmentation-first layout and line-level pagination on a parsed DOM
 /// and resolved [`StyleTree`].
 ///
@@ -270,7 +355,57 @@ pub fn layout_document_with_base_dir(
     max_pages: usize,
     base_dir: Option<&Path>,
 ) -> Result<LayoutDocument, LayoutError> {
-    block::layout_tree(doc, style_tree, font_cx.as_parley_mut(), max_pages, base_dir)
+    let (layout, _) = layout_document_profiled(doc, style_tree, font_cx, max_pages, base_dir)?;
+    Ok(layout)
+}
+
+/// Performs fragmentation-first layout and returns both the [`LayoutDocument`]
+/// and a microsecond-resolution [`LayoutTimings`] breakdown.
+///
+/// # Errors
+/// Returns [`LayoutError::PageBudgetExceeded`] or [`LayoutError::NestingDepthExceeded`]
+/// if configured budgets are exceeded.
+pub fn layout_document_profiled(
+    doc: &Document,
+    style_tree: &StyleTree,
+    font_cx: &mut FontContext,
+    max_pages: usize,
+    base_dir: Option<&Path>,
+) -> Result<(LayoutDocument, LayoutTimings), LayoutError> {
+    layout_document_profiled_with_depth(
+        doc,
+        style_tree,
+        font_cx,
+        max_pages,
+        DEFAULT_MAX_NESTING_DEPTH,
+        base_dir,
+    )
+}
+
+/// Performs fragmentation-first layout with explicit `max_pages` and `max_nesting_depth`
+/// budgets, returning both the [`LayoutDocument`] and [`LayoutTimings`].
+///
+/// # Errors
+/// Returns [`LayoutError::PageBudgetExceeded`] or [`LayoutError::NestingDepthExceeded`]
+/// if configured budgets are exceeded.
+pub fn layout_document_profiled_with_depth(
+    doc: &Document,
+    style_tree: &StyleTree,
+    font_cx: &mut FontContext,
+    max_pages: usize,
+    max_nesting_depth: usize,
+    base_dir: Option<&Path>,
+) -> Result<(LayoutDocument, LayoutTimings), LayoutError> {
+    let worker_sync = font_cx.worker_sync();
+    block::layout_tree(
+        doc,
+        style_tree,
+        font_cx.as_parley_mut(),
+        worker_sync,
+        max_pages,
+        max_nesting_depth,
+        base_dir,
+    )
 }
 
 #[cfg(test)]

@@ -1,0 +1,120 @@
+"""End-to-end tests for the Charta PyO3 Python wheel (`from charta import HTML`)."""
+
+from __future__ import annotations
+
+import concurrent.futures
+import io
+from pathlib import Path
+
+import pytest
+
+from charta import CSS, HTML, ChartaError, Engine, RenderProfile, __version__, render, render_batch
+
+ROOT = Path(__file__).resolve().parents[2]
+CORPUS_DIR = ROOT / "benchmarks" / "corpus"
+
+
+def assert_valid_pdf(data: bytes) -> None:
+    assert isinstance(data, bytes)
+    assert data.startswith(b"%PDF-1.")
+    assert data.endswith(b"%%EOF") or data.endswith(b"%%EOF\n")
+
+
+def test_version_and_oneshot_render() -> None:
+    assert __version__ == "0.1.0"
+    pdf1 = render("<h1>Hello Charta</h1><p>Pure Rust PDF from Python.</p>")
+    pdf2 = render("<h1>Hello Charta</h1><p>Pure Rust PDF from Python.</p>")
+    assert_valid_pdf(pdf1)
+    assert pdf1 == pdf2
+
+
+def test_weasyprint_dropin_html_write_pdf_modes(tmp_path: Path) -> None:
+    html_str = "<h1>Invoice #1042</h1><p>Total: $1,250.00</p>"
+
+    # 1. Return bytes directly
+    pdf_bytes = HTML(string=html_str).write_pdf()
+    assert_valid_pdf(pdf_bytes)
+
+    # 2. Write to file path
+    out_file = tmp_path / "invoice.pdf"
+    ret = HTML(string=html_str).write_pdf(out_file)
+    assert ret is None
+    assert out_file.read_bytes() == pdf_bytes
+
+    # 3. Write to binary file-like BytesIO
+    buf = io.BytesIO()
+    ret2 = HTML(string=html_str).write_pdf(buf)
+    assert ret2 is None
+    assert buf.getvalue() == pdf_bytes
+
+    # 4. Construct from filename & file_obj
+    src_html = tmp_path / "doc.html"
+    src_html.write_text(html_str, encoding="utf-8")
+    assert HTML(src_html).write_pdf() == pdf_bytes
+    assert HTML(filename=src_html).write_pdf() == pdf_bytes
+    assert HTML(file_obj=io.StringIO(html_str)).write_pdf() == pdf_bytes
+
+
+def test_extra_stylesheets_and_at_page_override(tmp_path: Path) -> None:
+    css_file = tmp_path / "print.css"
+    css_file.write_text("@page { size: letter landscape; margin: 1in; }", encoding="utf-8")
+
+    pdf = HTML(string="<h1>Landscape Report</h1>").write_pdf(
+        stylesheets=[CSS(css_file), CSS(string="h1 { color: #b91c1c; }")]
+    )
+    assert_valid_pdf(pdf)
+    assert b"/MediaBox[0 0 792 612]" in pdf or b"/MediaBox [0 0 792 612]" in pdf
+
+
+def test_engine_profile_and_flamegraph() -> None:
+    engine = Engine()
+    pdf, profile = HTML(string="<h1>Profiled</h1><p>Checking flamegraph SVG.</p>").render_profiled(
+        engine=engine
+    )
+    assert_valid_pdf(pdf)
+    assert isinstance(profile, RenderProfile)
+    assert profile.pages == 1
+    assert profile.pdf_bytes == len(pdf)
+    assert profile.total_ms >= 0.0
+    svg = profile.flamegraph_svg("Python Test Flamegraph")
+    assert "<svg" in svg and "Python Test Flamegraph" in svg
+    assert "charta;" in profile.folded_stacks()
+
+
+def test_resource_budgets_raise_charta_error() -> None:
+    with pytest.raises(ChartaError, match="DOM node budget exceeded"):
+        HTML(string="<div><p>1</p><p>2</p><p>3</p></div>").write_pdf(max_dom_nodes=3)
+
+    with pytest.raises(ChartaError, match="page budget exceeded"):
+        HTML(
+            string="<style>p { break-before: always; }</style><p>1</p><p>2</p><p>3</p>"
+        ).write_pdf(max_pages=2)
+
+    deep = "<div>" * 100 + "<p>deep</p>" + "</div>" * 100
+    with pytest.raises(ChartaError, match="nesting depth exceeded"):
+        HTML(string=deep).write_pdf(max_nesting_depth=32)
+
+
+def test_parallel_batch_and_python_threadpool_gil_release() -> None:
+    docs = [f"<h1>Doc {i}</h1><p>Parallel payload #{i}</p>" for i in range(16)]
+    batch1 = render_batch(docs)
+    batch2 = render_batch(docs)
+    assert len(batch1) == 16
+    assert batch1 == batch2
+    for pdf in batch1:
+        assert_valid_pdf(pdf)
+
+    engine = Engine()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        futs = [pool.submit(engine.render, d) for d in docs]
+        threaded = [f.result() for f in futs]
+    assert threaded == batch1
+
+
+def test_renders_all_benchmark_corpus_files() -> None:
+    fixtures = sorted(CORPUS_DIR.glob("*.html"))
+    assert fixtures, "expected benchmark corpus HTML files"
+    engine = Engine()
+    for path in fixtures:
+        pdf = HTML(path).write_pdf(engine=engine)
+        assert_valid_pdf(pdf)

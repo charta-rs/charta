@@ -53,6 +53,23 @@ def bench_weasyprint(html_path: Path, out_pdf: Path, runs: int) -> tuple[float, 
     return median_ms, peak_bytes / (1024 * 1024)
 
 
+def bench_charta_py(html_path: Path, out_pdf: Path, runs: int) -> tuple[float, int]:
+    import charta  # type: ignore[import-not-found]
+
+    engine = charta.Engine()
+    html_text = html_path.read_text(encoding="utf-8")
+    # Warm-up (populates font/worker pools)
+    charta.HTML(string=html_text, base_url=html_path.parent).write_pdf(out_pdf, engine=engine)
+
+    timings: list[float] = []
+    for _ in range(runs):
+        t0 = time.perf_counter()
+        charta.HTML(string=html_text, base_url=html_path.parent).write_pdf(out_pdf, engine=engine)
+        timings.append((time.perf_counter() - t0) * 1000.0)
+    median_ms = sorted(timings)[len(timings) // 2]
+    return median_ms, out_pdf.stat().st_size
+
+
 def bench_charta(html_path: Path, out_pdf: Path, runs: int, charta_bin: Path) -> tuple[float, int]:
     timings: list[float] = []
     for _ in range(runs):
@@ -198,7 +215,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Benchmark Charta against WeasyPrint and Chromium")
     parser.add_argument(
         "--engine",
-        choices=["weasyprint", "charta", "chromium", "both", "all"],
+        choices=["weasyprint", "charta", "charta-py", "chromium", "both", "all"],
         default="both",
     )
     parser.add_argument("--runs", type=int, default=3)
@@ -217,8 +234,13 @@ def main() -> int:
 
     run_wp = args.engine in ("weasyprint", "both", "all")
     run_charta = args.engine in ("charta", "both", "all")
+    run_charta_py = args.engine in ("charta-py", "all")
     run_chromium = args.engine in ("chromium", "all")
     chromium_bin = find_chromium_bin() if run_chromium else None
+
+    if run_charta_py and importlib.util.find_spec("charta") is None:
+        print("note: `charta` Python wheel is not installed. Build via `uvx maturin build --release`.")
+        run_charta_py = False
 
     if run_wp:
         if importlib.util.find_spec("weasyprint") is None:
@@ -239,7 +261,7 @@ def main() -> int:
         print(f"note: `{args.charta_bin}` not found. Build first with `cargo build --release -p charta-cli`.")
         run_charta = False
 
-    if not run_wp and not run_charta and not run_chromium:
+    if not run_wp and not run_charta and not run_charta_py and not run_chromium:
         print("Generated all 5 benchmark fixtures in benchmarks/corpus/. Ready to benchmark once an engine is available.")
         return 0
 
@@ -258,6 +280,10 @@ def main() -> int:
             pdf = OUT_DIR / f"{fixture.stem}.charta.pdf"
             ms, size = bench_charta(fixture, pdf, args.runs, args.charta_bin)
             print(f"| {fixture.name} | Charta | {ms:.2f} | {size:,} B |")
+        if run_charta_py:
+            pdf = OUT_DIR / f"{fixture.stem}.charta.pdf"
+            ms, size = bench_charta_py(fixture, pdf, args.runs)
+            print(f"| {fixture.name} | Charta (PyO3) | {ms:.2f} | {size:,} B |")
 
     if args.rasterize:
         rasterize_charta_previews(fixtures, dpi=args.dpi)

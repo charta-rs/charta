@@ -2,28 +2,35 @@
 //!
 //! Pure-Rust, fragmentation-first HTML+CSS Paged Media to PDF engine.
 
+mod profile;
+
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
 
 use charta_css::parser::parse_stylesheet_into;
 use charta_css::{PageStyle, StyleTree, Stylesheet, resolve_styles};
 use charta_dom::{Document, DomError};
 use charta_layout::{
-    FontContext, LayoutDocument, LayoutError, layout_document_with_base_dir,
+    DEFAULT_MAX_NESTING_DEPTH, FontContext, LayoutDocument, LayoutError,
+    layout_document_profiled_with_depth,
 };
 use charta_paint::paint_document;
 use charta_pdf::{PdfDocumentMetadata, PdfError, emit_pdf_with_metadata};
+use rayon::prelude::*;
 use thiserror::Error;
 
 pub use charta_css::{ComputedStyle, Edges, PageSize};
 pub use charta_dom::Document as DomDocument;
-pub use charta_layout::FontContext as Fonts;
+pub use charta_layout::{FontContext as Fonts, LayoutTimings};
+pub use profile::RenderProfile;
 
 /// Hard resource budgets protecting multi-tenant servers from untrusted input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ResourceLimits {
     pub max_dom_nodes: usize,
     pub max_pages: usize,
+    pub max_nesting_depth: usize,
 }
 
 impl Default for ResourceLimits {
@@ -31,6 +38,7 @@ impl Default for ResourceLimits {
         Self {
             max_dom_nodes: Document::DEFAULT_MAX_NODES,
             max_pages: 5_000,
+            max_nesting_depth: DEFAULT_MAX_NESTING_DEPTH,
         }
     }
 }
@@ -43,6 +51,8 @@ pub struct RenderOptions {
     /// Optional base directory used to resolve relative local `<img src="...">` paths.
     /// Defaults to `None` (disabling filesystem image loading for untrusted HTML).
     pub base_dir: Option<PathBuf>,
+    /// Additional author CSS stylesheets applied after `<style>` elements in the document.
+    pub extra_stylesheets: Vec<String>,
 }
 
 /// Top-level error type returned by Charta.
@@ -107,8 +117,19 @@ impl Engine {
         for css in doc.style_sheets() {
             parse_stylesheet_into(&css, &mut stylesheet);
         }
+        for css in &options.extra_stylesheets {
+            parse_stylesheet_into(css, &mut stylesheet);
+        }
         let style_tree = resolve_styles(&doc, &stylesheet, options.default_page);
         Ok((doc, style_tree))
+    }
+
+    /// Clones a lightweight handle to the engine's shared font database without holding the lock.
+    fn clone_font_context(&self) -> FontContext {
+        self.font_cx
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     /// Parses, styles, and lays out an HTML document into paginated [`LayoutDocument`] fragments.
@@ -121,15 +142,13 @@ impl Engine {
         options: &RenderOptions,
     ) -> Result<LayoutDocument, ChartaError> {
         let (doc, style_tree) = self.parse_and_style(html, options)?;
-        let mut font_cx = self
-            .font_cx
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let layout = layout_document_with_base_dir(
+        let mut font_cx = self.clone_font_context();
+        let (layout, _) = layout_document_profiled_with_depth(
             &doc,
             &style_tree,
             &mut font_cx,
             options.limits.max_pages,
+            options.limits.max_nesting_depth,
             options.base_dir.as_deref(),
         )?;
         Ok(layout)
@@ -153,16 +172,96 @@ impl Engine {
         html: &str,
         options: &RenderOptions,
     ) -> Result<Vec<u8>, ChartaError> {
-        let layout = self.layout_html_with(html, options)?;
+        let (pdf_bytes, _) = self.render_html_profiled(html, options)?;
+        Ok(pdf_bytes)
+    }
+
+    /// Renders an HTML+CSS string with explicit [`RenderOptions`] and returns both
+    /// the deterministic PDF bytes and a per-stage [`RenderProfile`].
+    ///
+    /// # Errors
+    /// Returns [`ChartaError`] on resource limit or pipeline failure.
+    pub fn render_html_profiled(
+        &self,
+        html: &str,
+        options: &RenderOptions,
+    ) -> Result<(Vec<u8>, RenderProfile), ChartaError> {
+        let total_start = Instant::now();
+
+        let t_dom = Instant::now();
+        let doc = Document::parse_html_with_max_nodes(html, options.limits.max_dom_nodes)?;
+        let dom_parse_us = duration_to_us(t_dom.elapsed());
+
+        let t_css_parse = Instant::now();
+        let mut stylesheet = Stylesheet::default();
+        for css in doc.style_sheets() {
+            parse_stylesheet_into(&css, &mut stylesheet);
+        }
+        for css in &options.extra_stylesheets {
+            parse_stylesheet_into(css, &mut stylesheet);
+        }
+        let css_parse_us = duration_to_us(t_css_parse.elapsed());
+
+        let t_cascade = Instant::now();
+        let style_tree = resolve_styles(&doc, &stylesheet, options.default_page);
+        let css_cascade_us = duration_to_us(t_cascade.elapsed());
+
+        let mut font_cx = self.clone_font_context();
+        let (layout, layout_timings) = layout_document_profiled_with_depth(
+            &doc,
+            &style_tree,
+            &mut font_cx,
+            options.limits.max_pages,
+            options.limits.max_nesting_depth,
+            options.base_dir.as_deref(),
+        )?;
+
+        let t_paint = Instant::now();
         let display_lists = paint_document(&layout);
+        let paint_us = duration_to_us(t_paint.elapsed());
+
+        let t_pdf = Instant::now();
         let metadata = PdfDocumentMetadata {
             title: layout.title.clone(),
             bookmarks: layout.bookmarks.clone(),
             anchors: layout.anchors.clone(),
         };
         let pdf_bytes = emit_pdf_with_metadata(&display_lists, &metadata)?;
-        Ok(pdf_bytes)
+        let pdf_emit_us = duration_to_us(t_pdf.elapsed());
+
+        let profile = RenderProfile {
+            dom_parse_us,
+            css_parse_us,
+            css_cascade_us,
+            layout: layout_timings,
+            paint_us,
+            pdf_emit_us,
+            total_us: duration_to_us(total_start.elapsed()),
+            dom_nodes: doc.len(),
+            pages: layout.pages.len(),
+            pdf_bytes: pdf_bytes.len(),
+        };
+        Ok((pdf_bytes, profile))
     }
+
+    /// Renders a batch of HTML documents in parallel across Rayon worker threads,
+    /// returning each document's PDF bytes (or error) in exact input order.
+    #[must_use]
+    pub fn render_batch<S: AsRef<str> + Sync>(
+        &self,
+        htmls: &[S],
+        options: &RenderOptions,
+    ) -> Vec<Result<Vec<u8>, ChartaError>> {
+        htmls
+            .par_iter()
+            .map(|html| self.render_html_with(html.as_ref(), options))
+            .collect()
+    }
+}
+
+#[inline]
+fn duration_to_us(d: std::time::Duration) -> u64 {
+    u64::try_from(d.as_micros()).unwrap_or(u64::MAX)
 }
 
 /// Convenience one-shot helper for rendering HTML to PDF bytes using a shared default [`Engine`].
@@ -273,6 +372,7 @@ mod tests {
             limits: ResourceLimits {
                 max_dom_nodes: 4,
                 max_pages: 10,
+                ..ResourceLimits::default()
             },
             ..RenderOptions::default()
         };

@@ -43,6 +43,50 @@ pub struct AttrSelector {
     pub value: Option<String>,
 }
 
+/// Precomputed O(1) element sibling links and 1-based child indices for fast
+/// structural pseudo-class (`:nth-child`, `:first-child`, `:last-child`) and
+/// sibling combinator (`+`, `~`) matching.
+#[derive(Debug)]
+pub(crate) struct DomIndex {
+    elem_child_index: Vec<i32>,
+    prev_elem_sibling: Vec<Option<NodeId>>,
+    next_elem_sibling: Vec<Option<NodeId>>,
+}
+
+impl DomIndex {
+    #[must_use]
+    pub(crate) fn build(doc: &Document) -> Self {
+        let len = doc.len();
+        let mut elem_child_index = vec![0_i32; len];
+        let mut prev_elem_sibling = vec![None; len];
+        let mut next_elem_sibling = vec![None; len];
+
+        for parent_idx in 0..len {
+            let parent_id = NodeId::from_index(parent_idx);
+            let mut count = 0_i32;
+            let mut last_elem: Option<NodeId> = None;
+            for child_id in doc.children(parent_id) {
+                if doc.element(child_id).is_some() {
+                    count = count.saturating_add(1);
+                    let ci = child_id.index();
+                    elem_child_index[ci] = count;
+                    prev_elem_sibling[ci] = last_elem;
+                    if let Some(prev) = last_elem {
+                        next_elem_sibling[prev.index()] = Some(child_id);
+                    }
+                    last_elem = Some(child_id);
+                }
+            }
+        }
+
+        Self {
+            elem_child_index,
+            prev_elem_sibling,
+            next_elem_sibling,
+        }
+    }
+}
+
 /// A compound selector such as `div.card.primary#hero`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CompoundSelector {
@@ -75,6 +119,26 @@ impl CompoundSelector {
 
     #[must_use]
     pub fn matches(&self, doc: &Document, node_id: NodeId, el: &ElementData) -> bool {
+        self.matches_opt_index(doc, node_id, el, None)
+    }
+
+    pub(crate) fn matches_indexed(
+        &self,
+        doc: &Document,
+        node_id: NodeId,
+        el: &ElementData,
+        dom_index: &DomIndex,
+    ) -> bool {
+        self.matches_opt_index(doc, node_id, el, Some(dom_index))
+    }
+
+    fn matches_opt_index(
+        &self,
+        doc: &Document,
+        node_id: NodeId,
+        el: &ElementData,
+        dom_index: Option<&DomIndex>,
+    ) -> bool {
         if let Some(tag) = &self.tag
             && !el.tag.eq_ignore_ascii_case(tag)
         {
@@ -103,17 +167,28 @@ impl CompoundSelector {
                     }
                 }
                 PseudoClass::FirstChild => {
-                    if prev_element_sibling(doc, node_id).is_some() {
+                    let has_prev = dom_index.map_or_else(
+                        || prev_element_sibling(doc, node_id).is_some(),
+                        |idx| idx.prev_elem_sibling[node_id.index()].is_some(),
+                    );
+                    if has_prev {
                         return false;
                     }
                 }
                 PseudoClass::LastChild => {
-                    if next_element_sibling(doc, node_id).is_some() {
+                    let has_next = dom_index.map_or_else(
+                        || next_element_sibling(doc, node_id).is_some(),
+                        |idx| idx.next_elem_sibling[node_id.index()].is_some(),
+                    );
+                    if has_next {
                         return false;
                     }
                 }
                 PseudoClass::NthChild(a, b) => {
-                    let index = element_child_index(doc, node_id);
+                    let index = dom_index.map_or_else(
+                        || element_child_index(doc, node_id),
+                        |idx| idx.elem_child_index[node_id.index()],
+                    );
                     if !matches_an_plus_b(*a, *b, index) {
                         return false;
                     }
@@ -151,25 +226,63 @@ impl Selector {
         }
     }
 
+    /// Returns the rightmost compound selector's tag filter, if any (for rule bucketing).
+    #[must_use]
+    pub(crate) fn rightmost_tag(&self) -> Option<&str> {
+        let compound = self.rest.last().map_or(&self.first, |(_, c)| c);
+        compound.tag.as_deref()
+    }
+
     /// Returns `true` if this selector matches `node_id` inside `doc`.
     #[must_use]
     pub fn matches(&self, doc: &Document, node_id: NodeId) -> bool {
+        self.matches_opt_index(doc, node_id, None)
+    }
+
+    pub(crate) fn matches_indexed(
+        &self,
+        doc: &Document,
+        node_id: NodeId,
+        dom_index: &DomIndex,
+    ) -> bool {
+        self.matches_opt_index(doc, node_id, Some(dom_index))
+    }
+
+    fn matches_opt_index(
+        &self,
+        doc: &Document,
+        node_id: NodeId,
+        dom_index: Option<&DomIndex>,
+    ) -> bool {
         let Some(el) = doc.element(node_id) else {
             return false;
         };
 
         if self.rest.is_empty() {
-            return self.first.matches(doc, node_id, el);
+            return match dom_index {
+                Some(idx) => self.first.matches_indexed(doc, node_id, el, idx),
+                None => self.first.matches(doc, node_id, el),
+            };
         }
 
         let last_idx = self.rest.len() - 1;
-        if !self.rest[last_idx].1.matches(doc, node_id, el) {
+        let last_ok = match dom_index {
+            Some(idx) => self.rest[last_idx].1.matches_indexed(doc, node_id, el, idx),
+            None => self.rest[last_idx].1.matches(doc, node_id, el),
+        };
+        if !last_ok {
             return false;
         }
-        self.matches_prefix(doc, node_id, last_idx)
+        self.matches_prefix(doc, node_id, last_idx, dom_index)
     }
 
-    fn matches_prefix(&self, doc: &Document, node_id: NodeId, rest_idx: usize) -> bool {
+    fn matches_prefix(
+        &self,
+        doc: &Document,
+        node_id: NodeId,
+        rest_idx: usize,
+        dom_index: Option<&DomIndex>,
+    ) -> bool {
         let (combinator, _) = &self.rest[rest_idx];
         let target_compound = if rest_idx == 0 {
             &self.first
@@ -181,14 +294,25 @@ impl Selector {
             let Some(el) = doc.element(candidate) else {
                 return false;
             };
-            if !target_compound.matches(doc, candidate, el) {
+            let ok = match dom_index {
+                Some(idx) => target_compound.matches_indexed(doc, candidate, el, idx),
+                None => target_compound.matches(doc, candidate, el),
+            };
+            if !ok {
                 return false;
             }
             if rest_idx == 0 {
                 true
             } else {
-                self.matches_prefix(doc, candidate, rest_idx - 1)
+                self.matches_prefix(doc, candidate, rest_idx - 1, dom_index)
             }
+        };
+
+        let prev_sib = |id: NodeId| -> Option<NodeId> {
+            dom_index.map_or_else(
+                || prev_element_sibling(doc, id),
+                |idx| idx.prev_elem_sibling[id.index()],
+            )
         };
 
         match combinator {
@@ -203,14 +327,14 @@ impl Selector {
                 }
                 false
             }
-            Combinator::NextSibling => prev_element_sibling(doc, node_id).is_some_and(check_candidate),
+            Combinator::NextSibling => prev_sib(node_id).is_some_and(check_candidate),
             Combinator::SubsequentSibling => {
-                let mut cursor = prev_element_sibling(doc, node_id);
+                let mut cursor = prev_sib(node_id);
                 while let Some(sib) = cursor {
                     if check_candidate(sib) {
                         return true;
                     }
-                    cursor = prev_element_sibling(doc, sib);
+                    cursor = prev_sib(sib);
                 }
                 false
             }

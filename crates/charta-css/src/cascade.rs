@@ -1,13 +1,15 @@
 //! CSS Cascade, inheritance, `@page` resolution, and flat-arena [`StyleTree`].
 
-use std::sync::OnceLock;
+use std::collections::HashMap;
+use std::sync::{Arc, OnceLock};
 
 use charta_dom::{Document, NodeData, NodeId};
+use rayon::prelude::*;
 
 use crate::parser::{
     Declaration, PageRule, Property, Stylesheet, parse_inline_declarations, parse_stylesheet,
 };
-use crate::selector::Specificity;
+use crate::selector::{DomIndex, Specificity};
 use crate::values::{
     BorderShorthand, ColorValue, FontSizeValue, Length, LineHeightValue, MarginLength,
     RawGridTrackBreadth, RawGridTrackEntry, RawGridTrackSize, SizeLength,
@@ -50,9 +52,47 @@ small { font-size: 0.833em; }
 code, pre { font-family: monospace; }
 ";
 
-fn ua_stylesheet() -> &'static Stylesheet {
-    static UA: OnceLock<Stylesheet> = OnceLock::new();
-    UA.get_or_init(|| parse_stylesheet(UA_STYLESHEET_CSS))
+/// Pre-indexed stylesheet buckets keyed by rightmost selector tag name.
+struct RuleIndex {
+    /// Rules whose selector has an explicit rightmost tag (lowercased ASCII).
+    by_tag: HashMap<String, Vec<(usize, usize)>>,
+    /// Rules whose selector has no rightmost tag (universal / class-only / id-only / attr-only).
+    universal: Vec<(usize, usize)>,
+}
+
+impl RuleIndex {
+    fn build(sheet: &Stylesheet) -> Self {
+        let mut by_tag: HashMap<String, Vec<(usize, usize)>> = HashMap::new();
+        let mut universal: Vec<(usize, usize)> = Vec::new();
+
+        for (rule_order, rule) in sheet.rules.iter().enumerate() {
+            for (sel_idx, selector) in rule.selectors.iter().enumerate() {
+                if let Some(tag) = selector.rightmost_tag() {
+                    by_tag
+                        .entry(tag.to_ascii_lowercase())
+                        .or_default()
+                        .push((rule_order, sel_idx));
+                } else {
+                    universal.push((rule_order, sel_idx));
+                }
+            }
+        }
+        Self { by_tag, universal }
+    }
+}
+
+struct CachedUaSheet {
+    sheet: Stylesheet,
+    index: RuleIndex,
+}
+
+fn ua_stylesheet() -> &'static CachedUaSheet {
+    static UA: OnceLock<CachedUaSheet> = OnceLock::new();
+    UA.get_or_init(|| {
+        let sheet = parse_stylesheet(UA_STYLESHEET_CSS);
+        let index = RuleIndex::build(&sheet);
+        CachedUaSheet { sheet, index }
+    })
 }
 
 /// Resolved style for a single generated `@page` margin box.
@@ -131,6 +171,9 @@ impl StyleTree {
     }
 }
 
+/// Minimum DOM node count before selector matching fans out across Rayon threads.
+const PARALLEL_CASCADE_THRESHOLD: usize = 256;
+
 /// Resolves `@page` styles and cascaded [`ComputedStyle`]s for every node in `doc`.
 #[must_use]
 pub fn resolve_styles(
@@ -138,24 +181,51 @@ pub fn resolve_styles(
     author_sheet: &Stylesheet,
     default_page: PageStyle,
 ) -> StyleTree {
-    let ua_sheet = ua_stylesheet();
+    let ua = ua_stylesheet();
+    let author_index = RuleIndex::build(author_sheet);
+    let dom_index = DomIndex::build(doc);
 
+    let match_node = |idx: usize| -> Option<Vec<OrderedDecl<'_>>> {
+        let node_id = NodeId::from_index(idx);
+        match &doc.get(node_id).data {
+            NodeData::Element(el) => Some(collect_matched_declarations(
+                doc,
+                node_id,
+                &el.tag,
+                el.inline_style(),
+                &ua.sheet,
+                &ua.index,
+                author_sheet,
+                &author_index,
+                &dom_index,
+            )),
+            _ => None,
+        }
+    };
+
+    // Match selectors for all elements (in parallel with Rayon on medium/large documents).
+    let matched_all: Vec<Option<Vec<OrderedDecl<'_>>>> = if doc.len() >= PARALLEL_CASCADE_THRESHOLD
+    {
+        (0..doc.len()).into_par_iter().map(match_node).collect()
+    } else {
+        (0..doc.len()).map(match_node).collect()
+    };
+
+    let default_root = ComputedStyle::default();
     let mut styles = vec![ComputedStyle::default(); doc.len()];
     let mut root_font_size = Pt(12.0);
 
     // Pre-order traversal guarantees parents are always resolved before children.
     for node_id in doc.descendants(doc.root()) {
-        let parent_style = doc
-            .get(node_id)
-            .parent
-            .map(|p| styles[p.index()].clone())
-            .unwrap_or_default();
+        let parent_idx = doc.get(node_id).parent.map(NodeId::index);
+        let parent_font_size = parent_idx.map_or(default_root.font_size, |p| styles[p].font_size);
 
         match &doc.get(node_id).data {
             NodeData::Element(el) => {
-                let mut computed = inherit_from(&parent_style);
-                let matched = collect_matched_declarations(doc, node_id, el.inline_style(), ua_sheet, author_sheet);
-                apply_declarations(&mut computed, &matched, parent_style.font_size, root_font_size);
+                let mut computed = inherit_from(parent_idx.map_or(&default_root, |p| &styles[p]));
+                if let Some(matched) = &matched_all[node_id.index()] {
+                    apply_declarations(&mut computed, matched, parent_font_size, root_font_size);
+                }
 
                 if el.tag.eq_ignore_ascii_case("html") {
                     root_font_size = computed.font_size;
@@ -163,10 +233,12 @@ pub fn resolve_styles(
                 styles[node_id.index()] = computed;
             }
             NodeData::Text(_) => {
-                styles[node_id.index()] = inherit_from(&parent_style);
+                styles[node_id.index()] =
+                    inherit_from(parent_idx.map_or(&default_root, |p| &styles[p]));
             }
             _ => {
-                styles[node_id.index()] = parent_style;
+                styles[node_id.index()] = parent_idx
+                    .map_or_else(ComputedStyle::default, |p| styles[p].clone());
             }
         }
     }
@@ -374,7 +446,7 @@ fn apply_page_rule(page: &mut PageStyle, rule: &PageRule) {
 fn inherit_from(parent: &ComputedStyle) -> ComputedStyle {
     ComputedStyle {
         color: parent.color,
-        font_family: parent.font_family.clone(),
+        font_family: Arc::clone(&parent.font_family),
         font_size: parent.font_size,
         font_weight: parent.font_weight,
         font_style: parent.font_style,
@@ -434,17 +506,31 @@ struct OrderedDecl<'a> {
     property: OwnedOrRef<'a>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_matched_declarations<'a>(
     doc: &Document,
     node_id: NodeId,
+    tag: &str,
     inline_style: Option<&str>,
     ua_sheet: &'a Stylesheet,
+    ua_index: &RuleIndex,
     author_sheet: &'a Stylesheet,
+    author_index: &RuleIndex,
+    dom_index: &DomIndex,
 ) -> Vec<OrderedDecl<'a>> {
     let mut matched: Vec<OrderedDecl<'a>> = Vec::new();
 
-    collect_sheet(doc, node_id, ua_sheet, true, &mut matched);
-    collect_sheet(doc, node_id, author_sheet, false, &mut matched);
+    collect_sheet(doc, node_id, tag, ua_sheet, ua_index, dom_index, true, &mut matched);
+    collect_sheet(
+        doc,
+        node_id,
+        tag,
+        author_sheet,
+        author_index,
+        dom_index,
+        false,
+        &mut matched,
+    );
 
     if let Some(inline_css) = inline_style {
         let inline_decls: Vec<Declaration> = parse_inline_declarations(inline_css);
@@ -470,27 +556,47 @@ fn collect_matched_declarations<'a>(
     matched
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_sheet<'a>(
     doc: &Document,
     node_id: NodeId,
+    tag: &str,
     sheet: &'a Stylesheet,
+    index: &RuleIndex,
+    dom_index: &DomIndex,
     is_ua: bool,
     out: &mut Vec<OrderedDecl<'a>>,
 ) {
-    for (rule_order, rule) in sheet.rules.iter().enumerate() {
-        let mut best_spec: Option<Specificity> = None;
-        for selector in &rule.selectors {
-            if selector.matches(doc, node_id) {
-                best_spec = Some(match best_spec {
-                    Some(prev) => prev.max(selector.specificity),
-                    None => selector.specificity,
-                });
+    let tag_candidates = if tag.bytes().all(|b| !b.is_ascii_uppercase()) {
+        index.by_tag.get(tag)
+    } else {
+        index.by_tag.get(&tag.to_ascii_lowercase())
+    };
+
+    let mut matched_rules: Vec<(usize, Specificity)> = Vec::new();
+
+    let mut test_bucket = |bucket: &[(usize, usize)]| {
+        for &(rule_order, sel_idx) in bucket {
+            let selector = &sheet.rules[rule_order].selectors[sel_idx];
+            if selector.matches_indexed(doc, node_id, dom_index) {
+                if let Some(existing) = matched_rules.iter_mut().find(|(ro, _)| *ro == rule_order) {
+                    if selector.specificity > existing.1 {
+                        existing.1 = selector.specificity;
+                    }
+                } else {
+                    matched_rules.push((rule_order, selector.specificity));
+                }
             }
         }
-        let Some(specificity) = best_spec else {
-            continue;
-        };
+    };
 
+    test_bucket(&index.universal);
+    if let Some(bucket) = tag_candidates {
+        test_bucket(bucket);
+    }
+
+    for (rule_order, specificity) in matched_rules {
+        let rule = &sheet.rules[rule_order];
         for (decl_order, decl) in rule.declarations.iter().enumerate() {
             let origin = match (is_ua, decl.important) {
                 (true, false) => CascadeOrigin::UaNormal,
@@ -642,7 +748,7 @@ fn apply_declarations(
                     ColorValue::CurrentColor => current_color,
                 };
             }
-            Property::FontFamily(f) => computed.font_family.clone_from(f),
+            Property::FontFamily(f) => computed.font_family = Arc::clone(f),
             Property::FontWeight(w) => computed.font_weight = *w,
             Property::FontStyle(s) => computed.font_style = *s,
             Property::LineHeight(lh) => {
@@ -1019,7 +1125,7 @@ mod tests {
             .unwrap();
         let lead_style = tree.get(lead);
         assert_eq!(lead_style.color, Color::rgb(0, 128, 0));
-        assert_eq!(lead_style.font_family, vec!["Georgia", "serif"]);
+        assert_eq!(lead_style.font_family.as_ref(), &["Georgia", "serif"]);
         assert!((lead_style.padding.top.raw() - 10.0).abs() < 0.01);
         assert_eq!(lead_style.borders.bottom.style, BorderStyle::Solid);
         assert!((lead_style.borders.bottom.width.raw() - 1.5).abs() < 0.01);

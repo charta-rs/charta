@@ -9,6 +9,10 @@ members = [
     "crates/charta",
     "crates/charta-cli",
 ]
+exclude = [
+    "crates/charta-py",
+    "fuzz",
+]
 
 [workspace.package]
 version = "0.1.0"
@@ -33,6 +37,7 @@ imagesize = "0.14"
 krilla = "0.8"
 krilla-svg = "0.8"
 parley = "0.14"
+rayon = "1.10"
 taffy = "0.9"
 thiserror = "2"
 usvg = "0.47"

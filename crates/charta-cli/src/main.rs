@@ -2,22 +2,82 @@
 
 use std::env;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Instant;
 
+fn print_usage() {
+    eprintln!(
+        "Usage: charta <input.html> [-o <output.pdf>] [--profile] [--flamegraph <out.svg>] [--folded <out.folded>] [--runs <N>]"
+    );
+}
+
+#[allow(clippy::too_many_lines)]
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() || args.iter().any(|a| a == "-h" || a == "--help") {
-        eprintln!("Usage: charta <input.html> -o <output.pdf>");
+        print_usage();
         return ExitCode::SUCCESS;
     }
 
-    let input = PathBuf::from(&args[0]);
-    let output = match args.windows(2).find(|w| w[0] == "-o" || w[0] == "--output") {
-        Some(w) => PathBuf::from(&w[1]),
-        None => input.with_extension("pdf"),
+    let mut input: Option<PathBuf> = None;
+    let mut output: Option<PathBuf> = None;
+    let mut show_profile = false;
+    let mut flamegraph_path: Option<PathBuf> = None;
+    let mut folded_path: Option<PathBuf> = None;
+    let mut runs: usize = 1;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-o" | "--output" => {
+                i += 1;
+                if i < args.len() {
+                    output = Some(PathBuf::from(&args[i]));
+                }
+            }
+            "--profile" => {
+                show_profile = true;
+            }
+            "--flamegraph" => {
+                i += 1;
+                if i < args.len() {
+                    flamegraph_path = Some(PathBuf::from(&args[i]));
+                }
+            }
+            "--folded" => {
+                i += 1;
+                if i < args.len() {
+                    folded_path = Some(PathBuf::from(&args[i]));
+                }
+            }
+            "--runs" => {
+                i += 1;
+                if i < args.len()
+                    && let Ok(parsed) = args[i].parse::<usize>()
+                    && parsed >= 1
+                {
+                    runs = parsed;
+                }
+            }
+            other if !other.starts_with('-') && input.is_none() => {
+                input = Some(PathBuf::from(other));
+            }
+            unknown => {
+                eprintln!("error: unrecognized argument: {unknown}");
+                print_usage();
+                return ExitCode::FAILURE;
+            }
+        }
+        i += 1;
+    }
+
+    let Some(input) = input else {
+        eprintln!("error: missing <input.html>");
+        print_usage();
+        return ExitCode::FAILURE;
     };
+    let output = output.unwrap_or_else(|| input.with_extension("pdf"));
 
     let html = match fs::read_to_string(&input) {
         Ok(content) => content,
@@ -28,31 +88,83 @@ fn main() -> ExitCode {
     };
 
     let options = charta::RenderOptions {
-        base_dir: input.parent().map(std::path::Path::to_path_buf),
+        base_dir: input.parent().map(Path::to_path_buf),
         ..charta::RenderOptions::default()
     };
 
-    let start = Instant::now();
+    let init_start = Instant::now();
     let engine = charta::Engine::new();
-    let pdf = match engine.render_html_with(&html, &options) {
-        Ok(bytes) => bytes,
-        Err(err) => {
-            eprintln!("error: render failed: {err}");
-            return ExitCode::FAILURE;
-        }
-    };
-    let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+    let init_ms = init_start.elapsed().as_secs_f64() * 1000.0;
 
-    if let Err(err) = fs::write(&output, &pdf) {
+    let mut last_pdf = Vec::new();
+    let mut last_profile = charta::RenderProfile::default();
+    let mut render_times_ms = Vec::with_capacity(runs);
+
+    for _ in 0..runs {
+        match engine.render_html_profiled(&html, &options) {
+            Ok((bytes, profile)) => {
+                render_times_ms.push(profile.total_us as f64 / 1000.0);
+                last_pdf = bytes;
+                last_profile = profile;
+            }
+            Err(err) => {
+                eprintln!("error: render failed: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
+    if let Err(err) = fs::write(&output, &last_pdf) {
         eprintln!("error: failed to write {}: {err}", output.display());
         return ExitCode::FAILURE;
     }
 
-    eprintln!(
-        "charta: wrote {} ({} bytes) in {:.2} ms",
-        output.display(),
-        pdf.len(),
-        elapsed_ms
-    );
+    let total_cold_ms = init_ms + render_times_ms[0];
+    if runs > 1 {
+        let mut sorted = render_times_ms.clone();
+        sorted.sort_by(f64::total_cmp);
+        let median_ms = sorted[sorted.len() / 2];
+        eprintln!(
+            "charta: wrote {} ({} bytes) | init: {:.2} ms | warm median ({runs} runs): {:.2} ms",
+            output.display(),
+            last_pdf.len(),
+            init_ms,
+            median_ms
+        );
+    } else {
+        eprintln!(
+            "charta: wrote {} ({} bytes) in {:.2} ms (engine init: {:.2} ms, render: {:.2} ms)",
+            output.display(),
+            last_pdf.len(),
+            total_cold_ms,
+            init_ms,
+            render_times_ms[0]
+        );
+    }
+
+    if show_profile {
+        eprint!("{}", last_profile.format_summary());
+    }
+
+    if let Some(svg_path) = flamegraph_path {
+        let title = format!(
+            "Charta Flamegraph — {}",
+            input.file_name().and_then(|s| s.to_str()).unwrap_or("document")
+        );
+        let svg = last_profile.to_flamegraph_svg(&title);
+        if let Err(err) = fs::write(&svg_path, svg) {
+            eprintln!("error: failed to write flamegraph {}: {err}", svg_path.display());
+            return ExitCode::FAILURE;
+        }
+        eprintln!("charta: wrote flamegraph {}", svg_path.display());
+    }
+
+    if let Some(folded) = folded_path {
+        if let Err(err) = fs::write(&folded, last_profile.to_folded_stacks()) {
+            eprintln!("error: failed to write folded stacks {}: {err}", folded.display());
+            return ExitCode::FAILURE;
+        }
+    }
+
     ExitCode::SUCCESS
 }

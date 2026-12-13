@@ -8,6 +8,7 @@
 //!   atomic row clusters, `<caption>`, and nested blocks/tables inside cells.
 
 use std::path::Path;
+use std::time::Instant;
 
 use charta_css::{
     BorderCollapse, BorderSide, BorderStyle, Borders, BreakRule, CaptionSide, Color, ComputedStyle,
@@ -15,14 +16,15 @@ use charta_css::{
 };
 use charta_dom::{Document, NodeId};
 use parley::{FontContext as ParleyFontContext, LayoutContext};
+use rayon::prelude::*;
 
 use crate::block::{
-    BlockChild, BlockNode, Paginator, build_block_element, collapse_margins, has_visible_box,
-    layout_replaced_unpaginated, measure_replaced_intrinsic_widths,
+    BlockChild, BlockNode, Paginator, build_block_element, collapse_margins, duration_to_us,
+    has_visible_box, layout_replaced_unpaginated, measure_replaced_intrinsic_widths,
 };
 use crate::inline::{PreparedInline, TextBrush, shape_inline_items};
 use crate::taffy_layout::{layout_unpaginated_flex_grid, measure_flex_grid_intrinsic_widths};
-use crate::{Fragment, FragmentKind, LayoutError, Rect};
+use crate::{Fragment, FragmentKind, LayoutError, Rect, WorkerFontSync};
 
 /// Maximum HTML5 `colspan` value per WHATWG table processing model.
 const MAX_COLSPAN: usize = 1000;
@@ -301,6 +303,11 @@ fn collect_col(
     }
 }
 
+/// Minimum row count before section row building fans out across Rayon threads.
+const PARALLEL_ROWS_THRESHOLD: usize = 64;
+/// Minimum cell count before cell measurement/layout fans out across Rayon threads.
+const PARALLEL_CELLS_THRESHOLD: usize = 32;
+
 fn build_section(
     doc: &Document,
     style_tree: &StyleTree,
@@ -309,51 +316,85 @@ fn build_section(
     base_dir: Option<&Path>,
     active_href: Option<&str>,
 ) -> TableSection {
-    let section_style = style_tree.get(section_id).clone();
-    let mut raw_rows = Vec::new();
-    let mut loose_cells = Vec::new();
+    enum SectionItem {
+        Row(NodeId),
+        LooseCell(NodeId),
+    }
 
+    let section_style = style_tree.get(section_id).clone();
+
+    // Fast path: collect direct row/cell children first so large sections can build rows in parallel.
+    let mut items = Vec::new();
+    let mut has_loose = false;
     for child_id in doc.children(section_id) {
         if doc.element(child_id).is_none() {
             continue;
         }
-        let child_style = style_tree.get(child_id);
-        match child_style.display {
-            Display::TableRow => {
-                if !loose_cells.is_empty() {
-                    raw_rows.push(RawRow {
-                        style: ComputedStyle::default(),
-                        cells: std::mem::take(&mut loose_cells),
-                    });
-                }
-                raw_rows.push(build_raw_row(
-                    doc,
-                    style_tree,
-                    child_id,
-                    preserve_ws,
-                    base_dir,
-                    active_href,
-                ));
-            }
+        match style_tree.get(child_id).display {
+            Display::TableRow => items.push(SectionItem::Row(child_id)),
             Display::TableCell => {
-                loose_cells.push(build_raw_cell(
-                    doc,
-                    style_tree,
-                    child_id,
-                    preserve_ws,
-                    base_dir,
-                    active_href,
-                ));
+                has_loose = true;
+                items.push(SectionItem::LooseCell(child_id));
             }
             _ => {}
         }
     }
-    if !loose_cells.is_empty() {
-        raw_rows.push(RawRow {
-            style: ComputedStyle::default(),
-            cells: loose_cells,
-        });
-    }
+
+    let raw_rows = if !has_loose && items.len() >= PARALLEL_ROWS_THRESHOLD {
+        let row_ids: Vec<NodeId> = items
+            .into_iter()
+            .filter_map(|it| match it {
+                SectionItem::Row(id) => Some(id),
+                SectionItem::LooseCell(_) => None,
+            })
+            .collect();
+        row_ids
+            .par_iter()
+            .map(|&row_id| {
+                build_raw_row(doc, style_tree, row_id, preserve_ws, base_dir, active_href)
+            })
+            .collect()
+    } else {
+        let mut raw_rows = Vec::with_capacity(items.len());
+        let mut loose_cells = Vec::new();
+        for item in items {
+            match item {
+                SectionItem::Row(child_id) => {
+                    if !loose_cells.is_empty() {
+                        raw_rows.push(RawRow {
+                            style: ComputedStyle::default(),
+                            cells: std::mem::take(&mut loose_cells),
+                        });
+                    }
+                    raw_rows.push(build_raw_row(
+                        doc,
+                        style_tree,
+                        child_id,
+                        preserve_ws,
+                        base_dir,
+                        active_href,
+                    ));
+                }
+                SectionItem::LooseCell(child_id) => {
+                    loose_cells.push(build_raw_cell(
+                        doc,
+                        style_tree,
+                        child_id,
+                        preserve_ws,
+                        base_dir,
+                        active_href,
+                    ));
+                }
+            }
+        }
+        if !loose_cells.is_empty() {
+            raw_rows.push(RawRow {
+                style: ComputedStyle::default(),
+                cells: loose_cells,
+            });
+        }
+        raw_rows
+    };
 
     assign_section_grid(section_style, raw_rows)
 }
@@ -563,14 +604,6 @@ enum SectionKind {
     Footer,
 }
 
-/// Identifies a cell uniquely across all sections in a table.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct CellKey {
-    kind: SectionKind,
-    section_idx: usize,
-    cell_idx: usize,
-}
-
 struct PreparedTableCache {
     header: Vec<Vec<CachedCell>>,
     body: Vec<Vec<CachedCell>>,
@@ -591,11 +624,11 @@ impl PreparedTableCache {
         }
     }
 
-    fn get_mut(&mut self, key: CellKey) -> &mut CachedCell {
-        match key.kind {
-            SectionKind::Header => &mut self.header[key.section_idx][key.cell_idx],
-            SectionKind::Body => &mut self.body[key.section_idx][key.cell_idx],
-            SectionKind::Footer => &mut self.footer[key.section_idx][key.cell_idx],
+    fn section_slice_mut(&mut self, kind: SectionKind, section_idx: usize) -> &mut [CachedCell] {
+        match kind {
+            SectionKind::Header => &mut self.header[section_idx],
+            SectionKind::Body => &mut self.body[section_idx],
+            SectionKind::Footer => &mut self.footer[section_idx],
         }
     }
 }
@@ -647,7 +680,15 @@ pub(crate) fn measure_table_intrinsic_widths(
         table.style.border_spacing.0.raw().max(0.0)
     };
     let mut cache = PreparedTableCache::new_empty(table);
-    let col_metrics = compute_auto_column_metrics(table, spacing_h, is_collapse, &mut cache, font_cx, layout_cx);
+    let col_metrics = compute_auto_column_metrics(
+        table,
+        spacing_h,
+        is_collapse,
+        &mut cache,
+        font_cx,
+        None,
+        layout_cx,
+    );
     let sum_min: f32 = col_metrics.min_w.iter().sum();
     let sum_max: f32 = col_metrics.max_w.iter().sum();
     let gaps = if is_collapse {
@@ -764,13 +805,14 @@ struct SpanConstraint {
     spec_width: SizeValue,
 }
 
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 fn compute_auto_column_metrics(
     table: &TableNode,
     spacing_h: f32,
     is_collapse: bool,
     cache: &mut PreparedTableCache,
     font_cx: &mut ParleyFontContext,
+    worker_sync: Option<&WorkerFontSync>,
     layout_cx: &mut LayoutContext<TextBrush>,
 ) -> AutoColumnMetrics {
     let n = table.num_cols;
@@ -812,20 +854,45 @@ fn compute_auto_column_metrics(
         .collect();
 
     for (kind, section_idx, sec) in all_sections {
-        for (cell_idx, cell) in sec.cells.iter().enumerate() {
-            let key = CellKey {
-                kind,
-                section_idx,
-                cell_idx,
+        let cache_slice = cache.section_slice_mut(kind, section_idx);
+        let measured: Vec<(f32, f32)> =
+            if sec.cells.len() >= PARALLEL_CELLS_THRESHOLD && let Some(ws) = worker_sync {
+                let threads = rayon::current_num_threads().max(1);
+                let chunk_size = (sec.cells.len() / (threads * 2)).max(64);
+                let mut out = vec![(0.0_f32, 0.0_f32); sec.cells.len()];
+                sec.cells
+                    .par_chunks(chunk_size)
+                    .zip(cache_slice.par_chunks_mut(chunk_size))
+                    .zip(out.par_chunks_mut(chunk_size))
+                    .for_each(|((cell_chunk, slot_chunk), out_chunk)| {
+                        ws.with_contexts(|fc, lc| {
+                            for ((cell, slot), dst) in cell_chunk
+                                .iter()
+                                .zip(slot_chunk.iter_mut())
+                                .zip(out_chunk.iter_mut())
+                            {
+                                *dst = measure_cell_intrinsic_widths(
+                                    cell,
+                                    is_collapse,
+                                    slot,
+                                    fc,
+                                    lc,
+                                );
+                            }
+                        });
+                    });
+                out
+            } else {
+                sec.cells
+                    .iter()
+                    .zip(cache_slice.iter_mut())
+                    .map(|(cell, slot)| {
+                        measure_cell_intrinsic_widths(cell, is_collapse, slot, font_cx, layout_cx)
+                    })
+                    .collect()
             };
-            let (c_min, c_max) = measure_cell_intrinsic_widths(
-                cell,
-                is_collapse,
-                cache.get_mut(key),
-                font_cx,
-                layout_cx,
-            );
 
+        for (cell, (c_min, c_max)) in sec.cells.iter().zip(measured) {
             if cell.colspan == 1 {
                 let c = cell.col;
                 min_w[c] = min_w[c].max(c_min);
@@ -913,12 +980,14 @@ fn distribute_deficit(targets: &mut [f32], weights: &[f32], deficit: f32) {
 }
 
 /// Resolves table width, horizontal alignment (`margin: auto`), and all column widths.
+#[allow(clippy::too_many_arguments)]
 fn resolve_table_horizontal_geometry(
     table: &TableNode,
     container_x: Pt,
     container_width: Pt,
     cache: &mut PreparedTableCache,
     font_cx: &mut ParleyFontContext,
+    worker_sync: Option<&WorkerFontSync>,
     layout_cx: &mut LayoutContext<TextBrush>,
 ) -> TableHorizontalGeometry {
     let n = table.num_cols;
@@ -964,6 +1033,7 @@ fn resolve_table_horizontal_geometry(
                 is_collapse,
                 cache,
                 font_cx,
+                worker_sync,
                 layout_cx,
             );
             let target_outer = explicit_table_w.unwrap_or(avail_border_box);
@@ -1274,13 +1344,15 @@ fn layout_section_cells(
     is_collapse: bool,
     cache: &mut PreparedTableCache,
     font_cx: &mut ParleyFontContext,
+    worker_sync: Option<&WorkerFontSync>,
     layout_cx: &mut LayoutContext<TextBrush>,
 ) -> LaidOutSection {
-    let mut laid_out_cells = Vec::with_capacity(section.cells.len());
-    let mut row_heights = vec![0.0_f32; section.rows.len()];
-    let mut spanning_cells: Vec<(usize, f32)> = Vec::new();
-
-    for (cell_idx, cell) in section.cells.iter().enumerate() {
+    let cache_slice = cache.section_slice_mut(kind, section_idx);
+    let compute_cell = |cell: &TableCell,
+                        slot: &mut CachedCell,
+                        fc: &mut ParleyFontContext,
+                        lc: &mut LayoutContext<TextBrush>|
+     -> (LaidOutCell, f32) {
         let (_, span_w) = geom.cell_span_bounds(cell.col, cell.colspan);
         let bw = cell.style.borders.widths();
         let (inset_left, inset_right, inset_top, inset_bottom) = if is_collapse {
@@ -1299,22 +1371,53 @@ fn layout_section_cells(
             )
         };
         let inner_w = Pt((span_w - inset_left - inset_right).max(1.0));
-
-        let key = CellKey {
-            kind,
-            section_idx,
-            cell_idx,
-        };
-        let laid = layout_single_cell(
-            cell,
-            inner_w,
-            cache.get_mut(key),
-            font_cx,
-            layout_cx,
-        );
+        // Consume `CachedCell` in-place so `parley::Layout` drops immediately on this worker thread.
+        let owned_cached = std::mem::replace(slot, CachedCell::Complex);
+        let laid = layout_single_cell(cell, inner_w, owned_cached, fc, lc);
         let total_cell_h = laid.content_height + inset_top + inset_bottom;
-        laid_out_cells.push(laid);
+        (laid, total_cell_h)
+    };
 
+    let cell_results: Vec<(LaidOutCell, f32)> =
+        if section.cells.len() >= PARALLEL_CELLS_THRESHOLD && let Some(ws) = worker_sync {
+            let threads = rayon::current_num_threads().max(1);
+            let chunk_size = (section.cells.len() / (threads * 2)).max(64);
+            let chunk_vecs: Vec<Vec<(LaidOutCell, f32)>> = section
+                .cells
+                .par_chunks(chunk_size)
+                .zip(cache_slice.par_chunks_mut(chunk_size))
+                .map(|(cell_chunk, slot_chunk)| {
+                    ws.with_contexts(|fc, lc| {
+                        cell_chunk
+                            .iter()
+                            .zip(slot_chunk.iter_mut())
+                            .map(|(cell, slot)| compute_cell(cell, slot, fc, lc))
+                            .collect()
+                    })
+                })
+                .collect();
+            let mut flat = Vec::with_capacity(section.cells.len());
+            for chunk in chunk_vecs {
+                flat.extend(chunk);
+            }
+            flat
+        } else {
+            section
+                .cells
+                .iter()
+                .zip(cache_slice.iter_mut())
+                .map(|(cell, slot)| compute_cell(cell, slot, font_cx, layout_cx))
+                .collect()
+        };
+
+    let mut laid_out_cells = Vec::with_capacity(section.cells.len());
+    let mut row_heights = vec![0.0_f32; section.rows.len()];
+    let mut spanning_cells: Vec<(usize, f32)> = Vec::new();
+
+    for ((cell_idx, cell), (laid, total_cell_h)) in
+        section.cells.iter().enumerate().zip(cell_results)
+    {
+        laid_out_cells.push(laid);
         if cell.rowspan == 1 {
             row_heights[cell.row] = row_heights[cell.row].max(total_cell_h);
         } else {
@@ -1385,11 +1488,11 @@ fn compute_rowspan_clusters(section: &TableSection) -> Vec<(usize, usize)> {
 fn layout_single_cell(
     cell: &TableCell,
     inner_width: Pt,
-    cached: &mut CachedCell,
+    cached: CachedCell,
     font_cx: &mut ParleyFontContext,
     layout_cx: &mut LayoutContext<TextBrush>,
 ) -> LaidOutCell {
-    if let CachedCell::SimpleInline(prepared) = cached {
+    if let CachedCell::SimpleInline(mut prepared) = cached {
         let lines = prepared.break_lines(inner_width);
         let mut y = 0.0_f32;
         let mut fragments = Vec::with_capacity(lines.len());
@@ -1620,9 +1723,18 @@ pub(crate) fn layout_unpaginated_table(
         container_width,
         &mut cache,
         font_cx,
+        None,
         layout_cx,
     );
-    let laid = layout_all_sections(table, &geom, is_collapse, &mut cache, font_cx, layout_cx);
+    let laid = layout_all_sections(
+        table,
+        &geom,
+        is_collapse,
+        &mut cache,
+        font_cx,
+        None,
+        layout_cx,
+    );
 
     let mut slice_rows = Vec::new();
     append_section_slice_rows(&table.header_sections, SectionKind::Header, &mut slice_rows);
@@ -2074,12 +2186,14 @@ fn get_section(table: &TableNode, kind: SectionKind, idx: usize) -> &TableSectio
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn layout_all_sections(
     table: &TableNode,
     geom: &TableHorizontalGeometry,
     is_collapse: bool,
     cache: &mut PreparedTableCache,
     font_cx: &mut ParleyFontContext,
+    worker_sync: Option<&WorkerFontSync>,
     layout_cx: &mut LayoutContext<TextBrush>,
 ) -> AllLaidOutSections {
     let header = table
@@ -2087,7 +2201,17 @@ fn layout_all_sections(
         .iter()
         .enumerate()
         .map(|(i, s)| {
-            layout_section_cells(s, SectionKind::Header, i, geom, is_collapse, cache, font_cx, layout_cx)
+            layout_section_cells(
+                s,
+                SectionKind::Header,
+                i,
+                geom,
+                is_collapse,
+                cache,
+                font_cx,
+                worker_sync,
+                layout_cx,
+            )
         })
         .collect();
     let body = table
@@ -2095,7 +2219,17 @@ fn layout_all_sections(
         .iter()
         .enumerate()
         .map(|(i, s)| {
-            layout_section_cells(s, SectionKind::Body, i, geom, is_collapse, cache, font_cx, layout_cx)
+            layout_section_cells(
+                s,
+                SectionKind::Body,
+                i,
+                geom,
+                is_collapse,
+                cache,
+                font_cx,
+                worker_sync,
+                layout_cx,
+            )
         })
         .collect();
     let footer = table
@@ -2103,7 +2237,17 @@ fn layout_all_sections(
         .iter()
         .enumerate()
         .map(|(i, s)| {
-            layout_section_cells(s, SectionKind::Footer, i, geom, is_collapse, cache, font_cx, layout_cx)
+            layout_section_cells(
+                s,
+                SectionKind::Footer,
+                i,
+                geom,
+                is_collapse,
+                cache,
+                font_cx,
+                worker_sync,
+                layout_cx,
+            )
         })
         .collect();
     AllLaidOutSections {
@@ -2601,22 +2745,32 @@ pub(crate) fn layout_table_paginated(
 
     let is_collapse = table.style.border_collapse == BorderCollapse::Collapse;
     let mut cache = PreparedTableCache::new_empty(table);
+    let worker_sync = paginator.worker_sync.clone();
+    let t_sizing = Instant::now();
     let geom = resolve_table_horizontal_geometry(
         table,
         container_x,
         container_width,
         &mut cache,
         paginator.font_cx,
+        Some(&worker_sync),
         &mut paginator.layout_cx,
     );
+    paginator.timings.table_sizing_us += duration_to_us(t_sizing.elapsed());
+
+    let t_cells = Instant::now();
     let laid = layout_all_sections(
         table,
         &geom,
         is_collapse,
         &mut cache,
         paginator.font_cx,
+        Some(&worker_sync),
         &mut paginator.layout_cx,
     );
+    drop(cache);
+    paginator.timings.table_cell_layout_us += duration_to_us(t_cells.elapsed());
+    let t_emit = Instant::now();
 
     // Collect repeating header & footer rows.
     let mut header_rows = Vec::new();
@@ -2842,6 +2996,13 @@ pub(crate) fn layout_table_paginated(
     if table.style.break_after == BreakRule::Always && paginator.page_has_content {
         paginator.new_page()?;
     }
+    // Release laid-out body cell fragments in parallel on large tables.
+    laid.body.into_par_iter().for_each(|sec| {
+        if sec.cells.len() >= PARALLEL_CELLS_THRESHOLD {
+            sec.cells.into_par_iter().for_each(drop);
+        }
+    });
+    paginator.timings.table_emit_us += duration_to_us(t_emit.elapsed());
 
     Ok(())
 }
@@ -2864,9 +3025,18 @@ pub(crate) fn measure_table_height(
         container_width,
         &mut cache,
         font_cx,
+        None,
         layout_cx,
     );
-    let laid = layout_all_sections(table, &geom, is_collapse, &mut cache, font_cx, layout_cx);
+    let laid = layout_all_sections(
+        table,
+        &geom,
+        is_collapse,
+        &mut cache,
+        font_cx,
+        None,
+        layout_cx,
+    );
     let mut total = section_group_height(&laid.header, geom.spacing_v)
         + section_group_height(&laid.body, geom.spacing_v)
         + section_group_height(&laid.footer, geom.spacing_v);

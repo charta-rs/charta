@@ -1499,7 +1499,7 @@ pub fn parse_grid_template_tracks(
                     if n < 1 {
                         return Err(args.new_custom_error(()));
                     }
-                    GridRepeatCount::Count(u16::try_from(n).unwrap_or(u16::MAX))
+                    GridRepeatCount::Count(u16::try_from(n).unwrap_or(1_000).clamp(1, 1_000))
                 };
                 args.expect_comma().map_err(|_| args.new_custom_error(()))?;
                 let mut repeated = Vec::new();
@@ -1569,13 +1569,17 @@ pub fn parse_grid_line_placement(
         if n < 1 {
             return Err(CssParseError);
         }
-        return Ok(GridLinePlacement::Span(u16::try_from(n).unwrap_or(u16::MAX)));
+        return Ok(GridLinePlacement::Span(
+            u16::try_from(n).unwrap_or(1_000).clamp(1, 1_000),
+        ));
     }
     let line = input.expect_integer().map_err(|_| CssParseError)?;
     if line == 0 {
         return Err(CssParseError);
     }
-    let clamped = i16::try_from(line).unwrap_or(if line > 0 { i16::MAX } else { i16::MIN });
+    let clamped = i16::try_from(line)
+        .unwrap_or(if line > 0 { 1_000 } else { -1_000 })
+        .clamp(-1_000, 1_000);
     Ok(GridLinePlacement::Line(clamped))
 }
 

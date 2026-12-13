@@ -13,11 +13,12 @@ use charta_css::{
 };
 use charta_dom::{Document, NodeId};
 use parley::{FontContext as ParleyFontContext, LayoutContext};
+use rayon::prelude::*;
 
 use crate::block::{BlockChild, BlockNode, has_visible_box};
 use crate::inline::{InlineItem, PreparedInline, TextBrush, shape_inline_items};
 use crate::table::{layout_unpaginated_children, measure_block_intrinsic_widths, translate_fragments};
-use crate::{Fragment, FragmentKind, LinkAnnotation, LinkTarget, PageFragment, Rect};
+use crate::{Fragment, FragmentKind, LinkAnnotation, LinkTarget, PageFragment, Rect, WorkerFontSync};
 
 /// One `string-set` assignment recorded on a specific physical page.
 #[derive(Debug, Clone)]
@@ -261,6 +262,20 @@ impl PageEvalContext<'_> {
     }
 }
 
+/// Minimum physical page count before Phase 2 margin box layout fans out across Rayon threads.
+const PARALLEL_MARGIN_PAGES_THRESHOLD: usize = 16;
+
+/// Precomputed per-page state used when laying out margin boxes concurrently with Rayon.
+struct PageMarginJob {
+    page_idx: usize,
+    page_style: PageStyle,
+    background_color: charta_css::Color,
+    margin_boxes: Vec<MarginBoxStyle>,
+    display_page: i32,
+    entry_strings: HashMap<String, String>,
+    entry_running: HashMap<String, BlockNode>,
+}
+
 /// Phase 2 pagination pass: resolves per-page counters, running strings/elements, `@page`
 /// backgrounds, and lays out all active `@page` margin boxes (up to 16 per page).
 #[allow(clippy::too_many_lines)]
@@ -269,21 +284,106 @@ pub(crate) fn render_all_page_margin_boxes(
     style_tree: &StyleTree,
     tracking: &PageTrackingState,
     font_cx: &mut ParleyFontContext,
+    worker_sync: &WorkerFontSync,
     layout_cx: &mut LayoutContext<TextBrush>,
 ) {
     let total_pages = i32::try_from(pages.len()).unwrap_or(i32::MAX);
+
+    if pages.len() < PARALLEL_MARGIN_PAGES_THRESHOLD {
+        let mut entry_strings: HashMap<String, String> = HashMap::new();
+        let mut entry_running: HashMap<String, BlockNode> = HashMap::new();
+        let mut current_display_page: i32 = 0;
+
+        for (page_idx, page) in pages.iter_mut().enumerate() {
+            let resolved = style_tree.resolve_page(
+                page.page_number,
+                page.page_name.as_deref(),
+                page.is_blank,
+            );
+
+            let elem_reset = tracking
+                .page_counter_resets
+                .get(page_idx)
+                .copied()
+                .flatten();
+            if let Some(reset_val) = elem_reset.or(resolved.page_counter_reset) {
+                current_display_page = reset_val;
+            } else {
+                current_display_page += 1;
+            }
+
+            if resolved.background_color.a > 0 {
+                page.fragments.insert(
+                    0,
+                    Fragment {
+                        rect: Rect {
+                            x: Pt::ZERO,
+                            y: Pt::ZERO,
+                            width: page.style.size.width,
+                            height: page.style.size.height,
+                        },
+                        kind: FragmentKind::Box {
+                            background: resolved.background_color,
+                            borders: charta_css::Borders::default(),
+                            border_radius: charta_css::CornerRadii::default(),
+                        },
+                    },
+                );
+            }
+
+            let page_strings = tracking
+                .string_events
+                .get(page_idx)
+                .map_or(&[][..], Vec::as_slice);
+            let page_running = tracking
+                .running_events
+                .get(page_idx)
+                .map_or(&[][..], Vec::as_slice);
+
+            if !resolved.margin_boxes.is_empty() {
+                let eval_cx = PageEvalContext {
+                    display_page: current_display_page,
+                    total_pages,
+                    entry_strings: &entry_strings,
+                    page_strings,
+                    entry_running: &entry_running,
+                    page_running,
+                };
+
+                let mut margin_frags = layout_page_margin_boxes(
+                    page.style,
+                    &resolved.margin_boxes,
+                    &eval_cx,
+                    font_cx,
+                    layout_cx,
+                );
+                page.fragments.append(&mut margin_frags);
+            }
+
+            for ev in page_strings {
+                entry_strings.insert(ev.name.clone(), ev.value.clone());
+            }
+            for ev in page_running {
+                entry_running.insert(ev.name.clone(), ev.block.clone());
+            }
+        }
+        return;
+    }
+
+    // Parallel path for multi-page documents: precompute sequential page-entry state in O(pages),
+    // then shape and lay out every page's margin boxes concurrently with Rayon.
     let mut entry_strings: HashMap<String, String> = HashMap::new();
     let mut entry_running: HashMap<String, BlockNode> = HashMap::new();
     let mut current_display_page: i32 = 0;
+    let mut jobs = Vec::with_capacity(pages.len());
 
-    for (page_idx, page) in pages.iter_mut().enumerate() {
+    for (page_idx, page) in pages.iter().enumerate() {
         let resolved = style_tree.resolve_page(
             page.page_number,
             page.page_name.as_deref(),
             page.is_blank,
         );
 
-        // Update display page counter (honoring `@page` or element `counter-reset: page N`).
         let elem_reset = tracking
             .page_counter_resets
             .get(page_idx)
@@ -295,8 +395,75 @@ pub(crate) fn render_all_page_margin_boxes(
             current_display_page += 1;
         }
 
-        // Paint `@page` background color underneath all page fragments if set.
-        if resolved.background_color.a > 0 {
+        jobs.push(PageMarginJob {
+            page_idx,
+            page_style: page.style,
+            background_color: resolved.background_color,
+            margin_boxes: resolved.margin_boxes,
+            display_page: current_display_page,
+            entry_strings: entry_strings.clone(),
+            entry_running: entry_running.clone(),
+        });
+
+        if let Some(page_strings) = tracking.string_events.get(page_idx) {
+            for ev in page_strings {
+                entry_strings.insert(ev.name.clone(), ev.value.clone());
+            }
+        }
+        if let Some(page_running) = tracking.running_events.get(page_idx) {
+            for ev in page_running {
+                entry_running.insert(ev.name.clone(), ev.block.clone());
+            }
+        }
+    }
+
+    let threads = rayon::current_num_threads().max(1);
+    let chunk_size = (jobs.len() / (threads * 2)).max(8);
+    let chunk_results: Vec<Vec<Vec<Fragment>>> = jobs
+        .par_chunks(chunk_size)
+        .map(|chunk| {
+            worker_sync.with_contexts(|fc, lc| {
+                chunk
+                    .iter()
+                    .map(|job| {
+                        if job.margin_boxes.is_empty() {
+                            return Vec::new();
+                        }
+                        let page_strings = tracking
+                            .string_events
+                            .get(job.page_idx)
+                            .map_or(&[][..], Vec::as_slice);
+                        let page_running = tracking
+                            .running_events
+                            .get(job.page_idx)
+                            .map_or(&[][..], Vec::as_slice);
+                        let eval_cx = PageEvalContext {
+                            display_page: job.display_page,
+                            total_pages,
+                            entry_strings: &job.entry_strings,
+                            page_strings,
+                            entry_running: &job.entry_running,
+                            page_running,
+                        };
+                        layout_page_margin_boxes(
+                            job.page_style,
+                            &job.margin_boxes,
+                            &eval_cx,
+                            fc,
+                            lc,
+                        )
+                    })
+                    .collect()
+            })
+        })
+        .collect();
+    let mut per_page_frags = Vec::with_capacity(jobs.len());
+    for chunk in chunk_results {
+        per_page_frags.extend(chunk);
+    }
+
+    for ((page, job), mut margin_frags) in pages.iter_mut().zip(jobs).zip(per_page_frags) {
+        if job.background_color.a > 0 {
             page.fragments.insert(
                 0,
                 Fragment {
@@ -307,50 +474,14 @@ pub(crate) fn render_all_page_margin_boxes(
                         height: page.style.size.height,
                     },
                     kind: FragmentKind::Box {
-                        background: resolved.background_color,
+                        background: job.background_color,
                         borders: charta_css::Borders::default(),
                         border_radius: charta_css::CornerRadii::default(),
                     },
                 },
             );
         }
-
-        let page_strings = tracking
-            .string_events
-            .get(page_idx)
-            .map_or(&[][..], Vec::as_slice);
-        let page_running = tracking
-            .running_events
-            .get(page_idx)
-            .map_or(&[][..], Vec::as_slice);
-
-        if !resolved.margin_boxes.is_empty() {
-            let eval_cx = PageEvalContext {
-                display_page: current_display_page,
-                total_pages,
-                entry_strings: &entry_strings,
-                page_strings,
-                entry_running: &entry_running,
-                page_running,
-            };
-
-            let mut margin_frags = layout_page_margin_boxes(
-                page.style,
-                &resolved.margin_boxes,
-                &eval_cx,
-                font_cx,
-                layout_cx,
-            );
-            page.fragments.append(&mut margin_frags);
-        }
-
-        // Advance carried-over state to the last assignment on this page.
-        for ev in page_strings {
-            entry_strings.insert(ev.name.clone(), ev.value.clone());
-        }
-        for ev in page_running {
-            entry_running.insert(ev.name.clone(), ev.block.clone());
-        }
+        page.fragments.append(&mut margin_frags);
     }
 }
 

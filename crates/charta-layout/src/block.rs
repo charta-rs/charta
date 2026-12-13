@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::path::Path;
+use std::time::Instant;
 
 use charta_css::{
     BookmarkLevel, BookmarkState, BorderSide, BorderStyle, Borders, BoxSizing, BreakRule, Color,
@@ -28,8 +29,8 @@ use crate::taffy_layout::{
     measure_flex_grid_height, measure_flex_grid_min_start_height,
 };
 use crate::{
-    BookmarkItem, Fragment, FragmentKind, LayoutDocument, LayoutError, NamedAnchor, PageFragment,
-    Rect, ShapedLine,
+    BookmarkItem, Fragment, FragmentKind, LayoutDocument, LayoutError, LayoutTimings, NamedAnchor,
+    PageFragment, Rect, ShapedLine, WorkerFontSync,
 };
 
 /// Resolved bookmark metadata attached to a layout node before pagination assigns page/y.
@@ -532,12 +533,14 @@ pub(crate) struct Paginator<'a> {
     pub(crate) page_has_content: bool,
     pub(crate) active_boxes: Vec<ActiveBox>,
     pub(crate) font_cx: &'a mut ParleyFontContext,
+    pub(crate) worker_sync: WorkerFontSync,
     pub(crate) layout_cx: LayoutContext<TextBrush>,
     pub(crate) tracking: PageTrackingState,
     pub(crate) anchors: Vec<NamedAnchor>,
     pub(crate) anchor_map: HashMap<String, (usize, Pt, Pt)>,
     pub(crate) bookmarks: Vec<BookmarkItem>,
     pub(crate) explicit_links: Vec<(usize, Rect, String)>,
+    pub(crate) timings: LayoutTimings,
 }
 
 impl<'a> Paginator<'a> {
@@ -545,6 +548,7 @@ impl<'a> Paginator<'a> {
         style_tree: &'a StyleTree,
         max_pages: usize,
         font_cx: &'a mut ParleyFontContext,
+        worker_sync: WorkerFontSync,
     ) -> Result<Self, LayoutError> {
         if max_pages == 0 {
             return Err(LayoutError::PageBudgetExceeded { limit: 0 });
@@ -569,12 +573,14 @@ impl<'a> Paginator<'a> {
             page_has_content: false,
             active_boxes: Vec::new(),
             font_cx,
+            worker_sync,
             layout_cx: LayoutContext::new(),
             tracking: PageTrackingState::default(),
             anchors: Vec::new(),
             anchor_map: HashMap::new(),
             bookmarks: Vec::new(),
             explicit_links: Vec::new(),
+            timings: LayoutTimings::default(),
         })
     }
 
@@ -1650,9 +1656,17 @@ pub(crate) fn layout_tree(
     doc: &Document,
     style_tree: &StyleTree,
     font_cx: &mut ParleyFontContext,
+    worker_sync: WorkerFontSync,
     max_pages: usize,
+    max_nesting_depth: usize,
     base_dir: Option<&Path>,
-) -> Result<LayoutDocument, LayoutError> {
+) -> Result<(LayoutDocument, LayoutTimings), LayoutError> {
+    let total_start = Instant::now();
+    if doc.max_depth() > max_nesting_depth {
+        return Err(LayoutError::NestingDepthExceeded {
+            limit: max_nesting_depth,
+        });
+    }
     let title = doc
         .descendants(doc.root())
         .find(|&id| {
@@ -1662,34 +1676,60 @@ pub(crate) fn layout_tree(
         .map(|id| collapse_ws(&doc.text_content(id)))
         .filter(|t| !t.is_empty());
 
+    let t_block_tree = Instant::now();
     let root = build_block_tree(doc, style_tree, base_dir);
-    let mut paginator = Paginator::new(style_tree, max_pages, font_cx)?;
+    let block_tree_us = duration_to_us(t_block_tree.elapsed());
 
+    let mut paginator = Paginator::new(style_tree, max_pages, font_cx, worker_sync)?;
+    paginator.timings.block_tree_us = block_tree_us;
+
+    let t_paginate = Instant::now();
     let (origin_x, _) = paginator.content_origin();
     let content_w = paginator.current_page().style.content_width();
     paginator.layout_block(&root, origin_x, content_w, true)?;
+    let paginate_total_us = duration_to_us(t_paginate.elapsed());
+    let table_total_us = paginator.timings.table_sizing_us
+        + paginator.timings.table_cell_layout_us
+        + paginator.timings.table_emit_us;
+    paginator.timings.paginate_other_us = paginate_total_us.saturating_sub(table_total_us);
 
     // Phase 2: render all 16 `@page` margin boxes with exact `counter(pages)`,
     // `string-set`, and `running()` state, then extract & resolve PDF link annotations.
+    let t_margin = Instant::now();
     render_all_page_margin_boxes(
         &mut paginator.pages,
         style_tree,
         &paginator.tracking,
         paginator.font_cx,
+        &paginator.worker_sync,
         &mut paginator.layout_cx,
     );
+    paginator.timings.margin_boxes_us = duration_to_us(t_margin.elapsed());
+
+    let t_links = Instant::now();
     extract_page_links_and_resolve(
         &mut paginator.pages,
         &paginator.explicit_links,
         &paginator.anchor_map,
     );
+    paginator.timings.links_us = duration_to_us(t_links.elapsed());
+    paginator.timings.total_us = duration_to_us(total_start.elapsed());
 
-    Ok(LayoutDocument {
-        pages: paginator.pages,
-        bookmarks: paginator.bookmarks,
-        anchors: paginator.anchors,
-        title,
-    })
+    let timings = paginator.timings;
+    Ok((
+        LayoutDocument {
+            pages: paginator.pages,
+            bookmarks: paginator.bookmarks,
+            anchors: paginator.anchors,
+            title,
+        },
+        timings,
+    ))
+}
+
+#[inline]
+pub(crate) fn duration_to_us(d: std::time::Duration) -> u64 {
+    u64::try_from(d.as_micros()).unwrap_or(u64::MAX)
 }
 
 /// Computes outer `(min_content, max_content)` widths of a replaced element (`<img>` / `<svg>`).

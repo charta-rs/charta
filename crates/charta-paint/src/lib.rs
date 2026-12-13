@@ -7,6 +7,7 @@ use charta_css::{BorderSide, BorderStyle, Borders, Color, CornerRadii, PageSize,
 use charta_layout::{
     FragmentKind, ImageSource, LayoutDocument, LinkAnnotation, PageFragment, Rect, ShapedGlyphRun,
 };
+use rayon::prelude::*;
 
 /// A backend-agnostic drawing primitive on a single page (top-left origin, PDF points).
 #[derive(Debug, Clone, PartialEq)]
@@ -122,10 +123,19 @@ pub fn paint_page(page: &PageFragment) -> PageDisplayList {
     }
 }
 
+/// Minimum page count before `paint_document` fans out across Rayon worker threads.
+const PARALLEL_PAINT_THRESHOLD: usize = 4;
+
 /// Converts every page in a [`LayoutDocument`] into a [`PageDisplayList`].
+///
+/// Uses Rayon parallelism for multi-page documents while preserving exact page order.
 #[must_use]
 pub fn paint_document(layout: &LayoutDocument) -> Vec<PageDisplayList> {
-    layout.pages.iter().map(paint_page).collect()
+    if layout.pages.len() >= PARALLEL_PAINT_THRESHOLD {
+        layout.pages.par_iter().map(paint_page).collect()
+    } else {
+        layout.pages.iter().map(paint_page).collect()
+    }
 }
 
 fn emit_box_borders(

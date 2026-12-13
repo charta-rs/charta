@@ -9,6 +9,13 @@ pub mod parser;
 pub mod selector;
 pub mod values;
 
+use std::sync::{Arc, OnceLock};
+
+fn default_font_family() -> Arc<[String]> {
+    static DEFAULT: OnceLock<Arc<[String]>> = OnceLock::new();
+    Arc::clone(DEFAULT.get_or_init(|| Arc::from([String::from("sans-serif")])))
+}
+
 pub use cascade::{MarginBoxStyle, ResolvedPageStyle, StyleTree, resolve_styles};
 pub use parser::{
     Declaration, MarginBoxRule, PagePseudo, PageRule, PageSelector, Property, StyleRule,
@@ -852,7 +859,7 @@ pub struct ComputedStyle {
     pub aspect_ratio: Option<f32>,
     pub color: Color,
     pub background_color: Color,
-    pub font_family: Vec<String>,
+    pub font_family: Arc<[String]>,
     pub font_size: Pt,
     pub font_weight: u16,
     pub font_style: FontStyle,
@@ -927,7 +934,7 @@ impl Default for ComputedStyle {
             aspect_ratio: None,
             color: Color::BLACK,
             background_color: Color::TRANSPARENT,
-            font_family: vec![String::from("sans-serif")],
+            font_family: default_font_family(),
             font_size: Pt(12.0),
             font_weight: 400,
             font_style: FontStyle::Normal,

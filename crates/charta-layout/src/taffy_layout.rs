@@ -1357,7 +1357,7 @@ fn to_taffy_grid_entry(entry: &CssGridTrackEntry) -> GridTemplateComponent<Strin
         CssGridTrackEntry::Single(sz) => GridTemplateComponent::Single(to_taffy_track_size(*sz)),
         CssGridTrackEntry::Repeat(count, tracks) => {
             let rep_count = match count {
-                CssGridRepeatCount::Count(n) => RepetitionCount::Count(*n),
+                CssGridRepeatCount::Count(n) => RepetitionCount::Count((*n).clamp(1, 1_000)),
                 CssGridRepeatCount::AutoFill => RepetitionCount::AutoFill,
                 CssGridRepeatCount::AutoFit => RepetitionCount::AutoFit,
             };
@@ -1373,8 +1373,8 @@ fn to_taffy_grid_entry(entry: &CssGridTrackEntry) -> GridTemplateComponent<Strin
 fn to_taffy_grid_placement(p: CssGridLinePlacement) -> GridPlacement<String> {
     match p {
         CssGridLinePlacement::Auto => GridPlacement::Auto,
-        CssGridLinePlacement::Line(n) => GridPlacement::from_line_index(n),
-        CssGridLinePlacement::Span(n) => GridPlacement::Span(n),
+        CssGridLinePlacement::Line(n) => GridPlacement::from_line_index(n.clamp(-1_000, 1_000)),
+        CssGridLinePlacement::Span(n) => GridPlacement::Span(n.clamp(1, 1_000)),
     }
 }
 

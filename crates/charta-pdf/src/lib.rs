@@ -137,6 +137,8 @@ pub fn emit_pdf_with_metadata(
     }
 
     let mut font_cache: HashMap<FontCacheKey, Font> = HashMap::new();
+    let mut blob_hashes: HashMap<u64, u64> = HashMap::new();
+    let mut static_font_cache: HashMap<(u64, u32), Font> = HashMap::new();
     let page_count = pages.len();
 
     for page_dl in pages {
@@ -228,7 +230,12 @@ pub fn emit_pdf_with_metadata(
                     if run.color.a == 0 || run.glyphs.is_empty() || run.font_size.raw() <= 0.0 {
                         continue;
                     }
-                    let font = resolve_krilla_font(&run.font, &mut font_cache)?;
+                    let font = resolve_krilla_font(
+                        &run.font,
+                        &mut blob_hashes,
+                        &mut static_font_cache,
+                        &mut font_cache,
+                    )?;
                     let font_size = run.font_size.raw();
                     let inv_font_size = 1.0 / font_size;
                     let glyphs: Vec<PdfGlyph<'_>> = run
@@ -414,12 +421,40 @@ fn build_pdf_outline(bookmarks: &[BookmarkItem], page_count: usize) -> Option<Ou
     if count > 0 { Some(outline) } else { None }
 }
 
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for chunk in bytes.chunks(8) {
+        let mut word = 0_u64;
+        for (i, &b) in chunk.iter().enumerate() {
+            word |= u64::from(b) << (i * 8);
+        }
+        hash ^= word;
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash ^= bytes.len() as u64;
+    hash.wrapping_mul(0x0100_0000_01b3)
+}
+
 fn resolve_krilla_font(
     font_ref: &FontRef,
+    blob_hashes: &mut HashMap<u64, u64>,
+    static_cache: &mut HashMap<(u64, u32), Font>,
     cache: &mut HashMap<FontCacheKey, Font>,
 ) -> Result<Font, PdfError> {
+    // Fast path for non-variable fonts (avoids allocating `Vec` for cache key on every glyph run).
+    if font_ref.variations.is_empty()
+        && let Some(existing) = static_cache.get(&(font_ref.id, font_ref.index))
+    {
+        return Ok(existing.clone());
+    }
+
+    // Deduplicate identical font files loaded across independent worker FontContexts by content hash.
+    let content_hash = *blob_hashes
+        .entry(font_ref.id)
+        .or_insert_with(|| fnv1a_64(font_ref.data.as_ref().as_ref()));
+
     let key: FontCacheKey = (
-        font_ref.id,
+        content_hash,
         font_ref.index,
         font_ref
             .variations
@@ -429,6 +464,9 @@ fn resolve_krilla_font(
     );
 
     if let Some(existing) = cache.get(&key) {
+        if font_ref.variations.is_empty() {
+            static_cache.insert((font_ref.id, font_ref.index), existing.clone());
+        }
         return Ok(existing.clone());
     }
 
@@ -444,6 +482,9 @@ fn resolve_krilla_font(
         index: font_ref.index,
     })?;
 
+    if font_ref.variations.is_empty() {
+        static_cache.insert((font_ref.id, font_ref.index), font.clone());
+    }
     cache.insert(key, font.clone());
     Ok(font)
 }

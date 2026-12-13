@@ -1,9 +1,14 @@
 /target
+**/target/
 Cargo.lock
 **/*.pdf
+*.whl
+.pytest_cache/
 benchmarks/out/
 benchmarks/corpus/02_financial_report.html
 benchmarks/.venv/
+fuzz/artifacts/
+fuzz/corpus/
 __pycache__/
 *.pyc
 .DS_Store
