@@ -26,6 +26,8 @@ charta-pdf = { path = "crates/charta-pdf" }
 charta = { path = "crates/charta" }
 
 # Shared external dependencies
+cssparser = "0.36"
+html5ever = "0.39"
 thiserror = "2"
 
 [workspace.lints.rust]

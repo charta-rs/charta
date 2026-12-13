@@ -6,6 +6,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+html5ever.workspace = true
 thiserror.workspace = true
 
 [lints]

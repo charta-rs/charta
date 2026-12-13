@@ -4,11 +4,15 @@
 //! traversal), every node lives contiguously in a `Vec<Node>` and is referenced
 //! by a compact, `Copy` [`NodeId`].
 
+mod parser;
+
 use thiserror::Error;
+
+pub use parser::{parse_html, parse_html_with_max_nodes};
 
 /// A typed index into a [`Document`]'s node arena.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct NodeId(u32);
+pub struct NodeId(pub(crate) u32);
 
 impl NodeId {
     /// Returns the raw zero-based index into the arena.
@@ -55,11 +59,23 @@ impl ElementData {
         self.attr("id")
     }
 
+    /// Returns the element's inline `style` attribute, if present.
+    #[must_use]
+    pub fn inline_style(&self) -> Option<&str> {
+        self.attr("style")
+    }
+
     /// Returns an iterator over whitespace-separated CSS class names.
     pub fn classes(&self) -> impl Iterator<Item = &str> {
         self.attr("class")
             .into_iter()
             .flat_map(str::split_whitespace)
+    }
+
+    /// Returns `true` if the element carries the exact CSS class name.
+    #[must_use]
+    pub fn has_class(&self, class_name: &str) -> bool {
+        self.classes().any(|c| c == class_name)
     }
 }
 
@@ -67,9 +83,19 @@ impl ElementData {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NodeData {
     Document,
+    Doctype {
+        name: String,
+        public_id: String,
+        system_id: String,
+    },
+    DocumentFragment,
     Element(ElementData),
     Text(String),
     Comment(String),
+    ProcessingInstruction {
+        target: String,
+        data: String,
+    },
 }
 
 /// A single node stored inside the flat arena.
@@ -120,10 +146,32 @@ impl Document {
         }
     }
 
+    /// Parses an HTML5 document string into a flat arena [`Document`] using `html5ever`.
+    ///
+    /// # Errors
+    /// Returns [`DomError::NodeBudgetExceeded`] if the document exceeds [`Self::DEFAULT_MAX_NODES`].
+    pub fn parse_html(html: &str) -> Result<Self, DomError> {
+        parse_html(html)
+    }
+
+    /// Parses an HTML5 document string with a custom node budget.
+    ///
+    /// # Errors
+    /// Returns [`DomError::NodeBudgetExceeded`] if the document exceeds `max_nodes`.
+    pub fn parse_html_with_max_nodes(html: &str, max_nodes: usize) -> Result<Self, DomError> {
+        parse_html_with_max_nodes(html, max_nodes)
+    }
+
     /// Returns the [`NodeId`] of the root document node.
     #[must_use]
     pub const fn root(&self) -> NodeId {
         NodeId(0)
+    }
+
+    /// Returns the configured maximum node budget for this document.
+    #[must_use]
+    pub const fn max_nodes(&self) -> usize {
+        self.max_nodes
     }
 
     /// Returns the total number of allocated nodes (including the root).
@@ -142,6 +190,25 @@ impl Document {
     #[must_use]
     pub fn get(&self, id: NodeId) -> &Node {
         &self.nodes[id.index()]
+    }
+
+    /// Retrieves a mutable reference to a node by its [`NodeId`].
+    pub fn get_mut(&mut self, id: NodeId) -> &mut Node {
+        &mut self.nodes[id.index()]
+    }
+
+    /// Returns the [`ElementData`] if `id` is an element node.
+    #[must_use]
+    pub fn element(&self, id: NodeId) -> Option<&ElementData> {
+        match &self.get(id).data {
+            NodeData::Element(el) => Some(el),
+            _ => None,
+        }
+    }
+
+    /// Returns an iterator over every allocated [`NodeId`] in arena order.
+    pub fn node_ids(&self) -> impl Iterator<Item = NodeId> {
+        (0..self.nodes.len()).map(|i| NodeId(i as u32))
     }
 
     /// Allocates a detached node in the arena.
@@ -166,8 +233,33 @@ impl Document {
         Ok(id)
     }
 
-    /// Appends `child` as the last child of `parent`.
+    /// Detaches `node` from its current parent and siblings, if any.
+    pub fn remove_from_parent(&mut self, node: NodeId) {
+        let Some(parent) = self.nodes[node.index()].parent.take() else {
+            return;
+        };
+        let prev = self.nodes[node.index()].prev_sibling.take();
+        let next = self.nodes[node.index()].next_sibling.take();
+
+        if let Some(prev_id) = prev {
+            self.nodes[prev_id.index()].next_sibling = next;
+        } else {
+            self.nodes[parent.index()].first_child = next;
+        }
+
+        if let Some(next_id) = next {
+            self.nodes[next_id.index()].prev_sibling = prev;
+        } else {
+            self.nodes[parent.index()].last_child = prev;
+        }
+    }
+
+    /// Appends `child` as the last child of `parent`, detaching it from any old parent first.
     pub fn append_child(&mut self, parent: NodeId, child: NodeId) {
+        if self.nodes[child.index()].parent.is_some() {
+            self.remove_from_parent(child);
+        }
+
         let prev_last = self.nodes[parent.index()].last_child;
         self.nodes[child.index()].parent = Some(parent);
         self.nodes[child.index()].prev_sibling = prev_last;
@@ -181,6 +273,82 @@ impl Document {
         self.nodes[parent.index()].last_child = Some(child);
     }
 
+    /// Inserts `new_node` immediately before `sibling` under `sibling`'s parent.
+    ///
+    /// If `sibling` has no parent, this is a no-op.
+    pub fn insert_before(&mut self, sibling: NodeId, new_node: NodeId) {
+        if sibling == new_node {
+            return;
+        }
+        let Some(parent) = self.nodes[sibling.index()].parent else {
+            return;
+        };
+        if self.nodes[new_node.index()].parent.is_some() {
+            self.remove_from_parent(new_node);
+        }
+
+        let prev = self.nodes[sibling.index()].prev_sibling;
+        self.nodes[new_node.index()].parent = Some(parent);
+        self.nodes[new_node.index()].prev_sibling = prev;
+        self.nodes[new_node.index()].next_sibling = Some(sibling);
+        self.nodes[sibling.index()].prev_sibling = Some(new_node);
+
+        if let Some(prev_id) = prev {
+            self.nodes[prev_id.index()].next_sibling = Some(new_node);
+        } else {
+            self.nodes[parent.index()].first_child = Some(new_node);
+        }
+    }
+
+    /// Moves all direct children of `old_parent` to the end of `new_parent`.
+    pub fn reparent_children(&mut self, old_parent: NodeId, new_parent: NodeId) {
+        if old_parent == new_parent {
+            return;
+        }
+        while let Some(child) = self.nodes[old_parent.index()].first_child {
+            self.append_child(new_parent, child);
+        }
+    }
+
+    /// Appends text to `parent`, coalescing into the last child if it is already a text node.
+    ///
+    /// # Errors
+    /// Returns [`DomError::NodeBudgetExceeded`] if a new text node must be allocated and exceeds `max_nodes`.
+    pub fn append_text(&mut self, parent: NodeId, text: &str) -> Result<NodeId, DomError> {
+        if let Some(last) = self.nodes[parent.index()].last_child
+            && let NodeData::Text(existing) = &mut self.nodes[last.index()].data
+        {
+            existing.push_str(text);
+            return Ok(last);
+        }
+        let id = self.alloc(NodeData::Text(text.to_owned()))?;
+        self.append_child(parent, id);
+        Ok(id)
+    }
+
+    /// Inserts text immediately before `sibling`, coalescing into the previous sibling if it is a text node.
+    ///
+    /// # Errors
+    /// Returns [`DomError::NodeBudgetExceeded`] if a new text node must be allocated and exceeds `max_nodes`.
+    pub fn insert_text_before(
+        &mut self,
+        sibling: NodeId,
+        text: &str,
+    ) -> Result<Option<NodeId>, DomError> {
+        if self.nodes[sibling.index()].parent.is_none() {
+            return Ok(None);
+        }
+        if let Some(prev) = self.nodes[sibling.index()].prev_sibling
+            && let NodeData::Text(existing) = &mut self.nodes[prev.index()].data
+        {
+            existing.push_str(text);
+            return Ok(Some(prev));
+        }
+        let id = self.alloc(NodeData::Text(text.to_owned()))?;
+        self.insert_before(sibling, id);
+        Ok(Some(id))
+    }
+
     /// Iterates over the direct children of `parent`.
     #[must_use]
     pub fn children(&self, parent: NodeId) -> ChildrenIter<'_> {
@@ -188,6 +356,56 @@ impl Document {
             doc: self,
             next: self.get(parent).first_child,
         }
+    }
+
+    /// Iterates over all descendants of `root` (including `root` itself) in pre-order.
+    ///
+    /// Traversal is iterative using arena links, avoiding recursion stack overflow
+    /// on deeply nested HTML documents.
+    #[must_use]
+    pub const fn descendants(&self, root: NodeId) -> DescendantsIter<'_> {
+        DescendantsIter {
+            doc: self,
+            root,
+            next: Some(root),
+        }
+    }
+
+    /// Returns the first `<body>` element in the document, if present.
+    #[must_use]
+    pub fn body(&self) -> Option<NodeId> {
+        self.descendants(self.root())
+            .find(|&id| self.element(id).is_some_and(|el| el.tag.eq_ignore_ascii_case("body")))
+    }
+
+    /// Concatenates all descendant text node contents beneath `root`.
+    #[must_use]
+    pub fn text_content(&self, root: NodeId) -> String {
+        let mut out = String::new();
+        for id in self.descendants(root) {
+            if let NodeData::Text(text) = &self.get(id).data {
+                out.push_str(text);
+            }
+        }
+        out
+    }
+
+    /// Extracts the CSS text of all `<style>` elements in document order.
+    #[must_use]
+    pub fn style_sheets(&self) -> Vec<String> {
+        let mut sheets = Vec::new();
+        for id in self.descendants(self.root()) {
+            if self
+                .element(id)
+                .is_some_and(|el| el.tag.eq_ignore_ascii_case("style"))
+            {
+                let css = self.text_content(id);
+                if !css.trim().is_empty() {
+                    sheets.push(css);
+                }
+            }
+        }
+        sheets
     }
 }
 
@@ -209,6 +427,44 @@ impl Iterator for ChildrenIter<'_> {
     fn next(&mut self) -> Option<Self::Item> {
         let current = self.next?;
         self.next = self.doc.get(current).next_sibling;
+        Some(current)
+    }
+}
+
+/// Non-recursive pre-order iterator over a subtree starting at `root`.
+pub struct DescendantsIter<'a> {
+    doc: &'a Document,
+    root: NodeId,
+    next: Option<NodeId>,
+}
+
+impl Iterator for DescendantsIter<'_> {
+    type Item = NodeId;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let current = self.next?;
+        let node = self.doc.get(current);
+        if let Some(first_child) = node.first_child {
+            self.next = Some(first_child);
+        } else {
+            let mut cursor = current;
+            loop {
+                if cursor == self.root {
+                    self.next = None;
+                    break;
+                }
+                if let Some(sibling) = self.doc.get(cursor).next_sibling {
+                    self.next = Some(sibling);
+                    break;
+                }
+                if let Some(parent) = self.doc.get(cursor).parent {
+                    cursor = parent;
+                } else {
+                    self.next = None;
+                    break;
+                }
+            }
+        }
         Some(current)
     }
 }
@@ -241,6 +497,8 @@ mod tests {
 
         if let NodeData::Element(el) = &doc.get(div).data {
             assert_eq!(el.classes().collect::<Vec<_>>(), vec!["card", "primary"]);
+            assert!(el.has_class("primary"));
+            assert!(!el.has_class("secondary"));
         } else {
             panic!("expected element node");
         }
@@ -254,5 +512,63 @@ mod tests {
             doc.alloc(NodeData::Text("too many".into())),
             Err(DomError::NodeBudgetExceeded { limit: 2 })
         );
+    }
+
+    #[test]
+    fn parses_html5_document_with_styles_and_entities() {
+        let html = r#"<!DOCTYPE html>
+            <html>
+              <head>
+                <style>@page { size: A4; } h1 { color: #112233; }</style>
+              </head>
+              <body>
+                <h1 id="title" class="hero main">Hello &amp; Welcome</h1>
+                <p>Unclosed paragraph
+                <p>Second paragraph</p>
+              </body>
+            </html>"#;
+
+        let doc = Document::parse_html(html).unwrap();
+        let styles = doc.style_sheets();
+        assert_eq!(styles.len(), 1);
+        assert!(styles[0].contains("@page { size: A4; }"));
+
+        let body = doc.body().expect("body element should exist");
+        let body_children: Vec<NodeId> = doc
+            .children(body)
+            .filter(|&id| doc.element(id).is_some())
+            .collect();
+        assert_eq!(body_children.len(), 3);
+
+        let h1 = doc.element(body_children[0]).unwrap();
+        assert_eq!(h1.tag, "h1");
+        assert_eq!(h1.id(), Some("title"));
+        assert!(h1.has_class("hero"));
+        assert_eq!(doc.text_content(body_children[0]), "Hello & Welcome");
+
+        // HTML5 parser auto-closes the first <p> when the second <p> opens.
+        assert_eq!(doc.element(body_children[1]).unwrap().tag, "p");
+        assert_eq!(doc.element(body_children[2]).unwrap().tag, "p");
+        assert_eq!(doc.text_content(body_children[2]), "Second paragraph");
+    }
+
+    #[test]
+    fn handles_foster_parenting_and_malformed_markup() {
+        // Text directly inside <table> triggers HTML5 foster parenting (`append_based_on_parent_node`).
+        let html = "<table>oops<tr><td>cell</td></tr></table>";
+        let doc = Document::parse_html(html).unwrap();
+        let body = doc.body().unwrap();
+        let text = doc.text_content(body);
+        assert!(text.contains("oops"));
+        assert!(text.contains("cell"));
+    }
+
+    #[test]
+    fn html5_parser_enforces_node_budget() {
+        let html = "<div><span>a</span><span>b</span><span>c</span><span>d</span></div>";
+        for limit in 1..=8 {
+            let err = Document::parse_html_with_max_nodes(html, limit).unwrap_err();
+            assert_eq!(err, DomError::NodeBudgetExceeded { limit });
+        }
     }
 }
