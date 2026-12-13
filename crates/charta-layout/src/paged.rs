@@ -13,6 +13,7 @@ use charta_css::{
 };
 use charta_dom::{Document, NodeId};
 use parley::{FontContext as ParleyFontContext, LayoutContext};
+#[cfg(feature = "parallel")]
 use rayon::prelude::*;
 
 use crate::block::{BlockChild, BlockNode, has_visible_box};
@@ -263,9 +264,11 @@ impl PageEvalContext<'_> {
 }
 
 /// Minimum physical page count before Phase 2 margin box layout fans out across Rayon threads.
+#[cfg(feature = "parallel")]
 const PARALLEL_MARGIN_PAGES_THRESHOLD: usize = 16;
 
 /// Precomputed per-page state used when laying out margin boxes concurrently with Rayon.
+#[cfg(feature = "parallel")]
 struct PageMarginJob {
     page_idx: usize,
     page_style: PageStyle,
@@ -288,8 +291,15 @@ pub(crate) fn render_all_page_margin_boxes(
     layout_cx: &mut LayoutContext<TextBrush>,
 ) {
     let total_pages = i32::try_from(pages.len()).unwrap_or(i32::MAX);
+    #[cfg(not(feature = "parallel"))]
+    let _ = worker_sync;
 
-    if pages.len() < PARALLEL_MARGIN_PAGES_THRESHOLD {
+    #[cfg(feature = "parallel")]
+    let run_sequential = pages.len() < PARALLEL_MARGIN_PAGES_THRESHOLD;
+    #[cfg(not(feature = "parallel"))]
+    let run_sequential = true;
+
+    if run_sequential {
         let mut entry_strings: HashMap<String, String> = HashMap::new();
         let mut entry_running: HashMap<String, BlockNode> = HashMap::new();
         let mut current_display_page: i32 = 0;
@@ -367,12 +377,15 @@ pub(crate) fn render_all_page_margin_boxes(
                 entry_running.insert(ev.name.clone(), ev.block.clone());
             }
         }
+        #[cfg(feature = "parallel")]
         return;
     }
 
     // Parallel path for multi-page documents: precompute sequential page-entry state in O(pages),
     // then shape and lay out every page's margin boxes concurrently with Rayon.
-    let mut entry_strings: HashMap<String, String> = HashMap::new();
+    #[cfg(feature = "parallel")]
+    {
+        let mut entry_strings: HashMap<String, String> = HashMap::new();
     let mut entry_running: HashMap<String, BlockNode> = HashMap::new();
     let mut current_display_page: i32 = 0;
     let mut jobs = Vec::with_capacity(pages.len());
@@ -482,6 +495,7 @@ pub(crate) fn render_all_page_margin_boxes(
             );
         }
         page.fragments.append(&mut margin_frags);
+    }
     }
 }
 

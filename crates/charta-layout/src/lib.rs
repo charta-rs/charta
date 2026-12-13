@@ -14,6 +14,7 @@ mod paged;
 mod table;
 mod taffy_layout;
 
+#[cfg(feature = "parallel")]
 use std::cell::RefCell;
 use std::fmt;
 use std::ops::Range;
@@ -23,7 +24,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use charta_css::{Borders, Color, CornerRadii, PageStyle, Pt, StyleTree};
 use charta_dom::Document;
-use parley::fontique::Blob;
+use parley::fontique::{Blob, Collection, CollectionOptions, FamilyId, GenericFamily, SourceCache};
 use thiserror::Error;
 
 use crate::fonts::OwnedFontOverride;
@@ -44,14 +45,54 @@ pub enum LayoutError {
 
 static CUSTOM_FONT_EPOCH: AtomicU64 = AtomicU64::new(0);
 
+/// Generic CSS font families populated as fallbacks when a font database has no OS system fonts.
+const FALLBACK_GENERIC_FAMILIES: [GenericFamily; 9] = [
+    GenericFamily::SansSerif,
+    GenericFamily::Serif,
+    GenericFamily::Monospace,
+    GenericFamily::SystemUi,
+    GenericFamily::UiSansSerif,
+    GenericFamily::UiSerif,
+    GenericFamily::UiMonospace,
+    GenericFamily::Cursive,
+    GenericFamily::Fantasy,
+];
+
+fn make_parley_font_context(use_system_fonts: bool) -> parley::FontContext {
+    let options = CollectionOptions {
+        shared: false,
+        system_fonts: use_system_fonts && cfg!(feature = "system-fonts"),
+    };
+    parley::FontContext {
+        collection: Collection::new(options),
+        source_cache: SourceCache::default(),
+    }
+}
+
+fn populate_empty_generic_families(collection: &mut Collection, registered: &[FamilyId]) {
+    if registered.is_empty() {
+        return;
+    }
+    for generic in FALLBACK_GENERIC_FAMILIES {
+        if collection.generic_families(generic).next().is_none() {
+            collection.set_generic_families(generic, registered.iter().copied());
+        }
+    }
+}
+
 /// Custom font snapshot shared with Rayon worker threads so each worker can maintain
 /// its own lock-free, uncontended `parley::FontContext` + `LayoutContext`.
 #[derive(Default, Clone)]
 pub(crate) struct WorkerFontSync {
+    #[cfg(feature = "parallel")]
     epoch: u64,
+    #[cfg(feature = "parallel")]
+    use_system_fonts: bool,
+    #[cfg(feature = "parallel")]
     custom_fonts: Arc<Vec<(Blob<u8>, Option<OwnedFontOverride>)>>,
 }
 
+#[cfg(feature = "parallel")]
 impl WorkerFontSync {
     pub(crate) fn with_contexts<R>(
         &self,
@@ -61,6 +102,7 @@ impl WorkerFontSync {
             font_cx: parley::FontContext,
             layout_cx: parley::LayoutContext<inline::TextBrush>,
             synced_epoch: u64,
+            use_system_fonts: bool,
         }
 
         thread_local! {
@@ -71,18 +113,24 @@ impl WorkerFontSync {
             let mut slot = cell.borrow_mut();
             let needs_init = match slot.as_ref() {
                 None => true,
-                Some(w) => w.synced_epoch != self.epoch,
+                Some(w) => {
+                    w.synced_epoch != self.epoch || w.use_system_fonts != self.use_system_fonts
+                }
             };
             if needs_init {
-                let mut font_cx = parley::FontContext::new();
+                let mut font_cx = make_parley_font_context(self.use_system_fonts);
                 for (blob, info_override) in self.custom_fonts.iter() {
                     let ov = info_override.as_ref().map(OwnedFontOverride::as_fontique);
-                    let _ = font_cx.collection.register_fonts(blob.clone(), ov);
+                    let registered = font_cx.collection.register_fonts(blob.clone(), ov);
+                    let family_ids: Vec<FamilyId> =
+                        registered.into_iter().map(|(id, _)| id).collect();
+                    populate_empty_generic_families(&mut font_cx.collection, &family_ids);
                 }
                 *slot = Some(LocalWorker {
                     font_cx,
                     layout_cx: parley::LayoutContext::new(),
                     synced_epoch: self.epoch,
+                    use_system_fonts: self.use_system_fonts,
                 });
             }
             let worker = slot.as_mut().expect("worker initialized");
@@ -95,28 +143,78 @@ impl WorkerFontSync {
 ///
 /// Construct once per [`charta::Engine`] and reuse across documents to avoid
 /// repeated system font discovery.
-#[derive(Default, Clone)]
+#[derive(Clone)]
 pub struct FontContext {
     inner: parley::FontContext,
     custom_fonts: Arc<Vec<(Blob<u8>, Option<OwnedFontOverride>)>>,
     custom_epoch: u64,
+    use_system_fonts: bool,
+}
+
+impl Default for FontContext {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl fmt::Debug for FontContext {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("FontContext").finish_non_exhaustive()
+        f.debug_struct("FontContext")
+            .field("use_system_fonts", &self.use_system_fonts)
+            .field("custom_fonts", &self.custom_fonts.len())
+            .finish_non_exhaustive()
     }
 }
 
 impl FontContext {
-    /// Creates a new [`FontContext`], discovering installed system fonts.
+    /// Creates a new [`FontContext`], discovering installed system fonts when the
+    /// `system-fonts` Cargo feature is enabled.
     #[must_use]
     pub fn new() -> Self {
+        let use_system_fonts = cfg!(feature = "system-fonts");
         Self {
-            inner: parley::FontContext::new(),
+            inner: make_parley_font_context(use_system_fonts),
             custom_fonts: Arc::new(Vec::new()),
             custom_epoch: 0,
+            use_system_fonts,
         }
+    }
+
+    /// Creates an empty [`FontContext`] with OS system font discovery disabled.
+    ///
+    /// Only fonts explicitly registered via [`Self::register_font`],
+    /// [`Self::register_font_with_family`], or CSS `@font-face` rules will be available.
+    /// This produces identical, OS-independent font resolution on native servers and `wasm32`.
+    #[must_use]
+    pub fn new_without_system_fonts() -> Self {
+        Self {
+            inner: make_parley_font_context(false),
+            custom_fonts: Arc::new(Vec::new()),
+            custom_epoch: 0,
+            use_system_fonts: false,
+        }
+    }
+
+    /// Returns `true` if this font context was initialized with OS system font discovery enabled.
+    #[must_use]
+    pub fn uses_system_fonts(&self) -> bool {
+        self.use_system_fonts
+    }
+
+    /// Returns the number of custom font files registered in this context.
+    #[must_use]
+    pub fn custom_font_count(&self) -> usize {
+        self.custom_fonts.len()
+    }
+
+    /// Returns shared byte slices of all registered custom SFNT font binaries
+    /// (for forwarding to inline `<svg><text>` rendering).
+    #[must_use]
+    pub fn custom_font_bytes(&self) -> Vec<Arc<[u8]>> {
+        self.custom_fonts
+            .iter()
+            .map(|(blob, _)| Arc::<[u8]>::from(blob.data()))
+            .collect()
     }
 
     /// Registers an in-memory OpenType/TrueType/WOFF/WOFF2 font file (`.ttf`, `.otf`, `.ttc`,
@@ -148,7 +246,9 @@ impl FontContext {
     ) {
         let blob: Blob<u8> = sfnt.into();
         let ov = info_override.as_ref().map(OwnedFontOverride::as_fontique);
-        let _ = self.inner.collection.register_fonts(blob.clone(), ov);
+        let registered = self.inner.collection.register_fonts(blob.clone(), ov);
+        let family_ids: Vec<FamilyId> = registered.into_iter().map(|(id, _)| id).collect();
+        populate_empty_generic_families(&mut self.inner.collection, &family_ids);
         Arc::make_mut(&mut self.custom_fonts).push((blob, info_override));
         self.custom_epoch = CUSTOM_FONT_EPOCH.fetch_add(1, Ordering::Relaxed) + 1;
     }
@@ -156,10 +256,17 @@ impl FontContext {
     /// Creates a fresh isolated [`FontContext`] containing all custom fonts already registered
     /// on `self`, without sharing mutable `fontique` collection state.
     pub(crate) fn isolated_copy(&self) -> Self {
-        let mut isolated = Self::new();
+        let mut isolated = Self {
+            inner: make_parley_font_context(self.use_system_fonts),
+            custom_fonts: Arc::new(Vec::new()),
+            custom_epoch: 0,
+            use_system_fonts: self.use_system_fonts,
+        };
         for (blob, info_override) in self.custom_fonts.iter() {
             let ov = info_override.as_ref().map(OwnedFontOverride::as_fontique);
-            let _ = isolated.inner.collection.register_fonts(blob.clone(), ov);
+            let registered = isolated.inner.collection.register_fonts(blob.clone(), ov);
+            let family_ids: Vec<FamilyId> = registered.into_iter().map(|(id, _)| id).collect();
+            populate_empty_generic_families(&mut isolated.inner.collection, &family_ids);
             Arc::make_mut(&mut isolated.custom_fonts).push((blob.clone(), info_override.clone()));
         }
         if !self.custom_fonts.is_empty() {
@@ -174,10 +281,19 @@ impl FontContext {
     }
 
     /// Returns a cheap cloneable sync token for Rayon worker threads.
+    #[cfg_attr(not(feature = "parallel"), allow(clippy::unused_self))]
     pub(crate) fn worker_sync(&self) -> WorkerFontSync {
-        WorkerFontSync {
-            epoch: self.custom_epoch,
-            custom_fonts: Arc::clone(&self.custom_fonts),
+        #[cfg(feature = "parallel")]
+        {
+            WorkerFontSync {
+                epoch: self.custom_epoch,
+                use_system_fonts: self.use_system_fonts,
+                custom_fonts: Arc::clone(&self.custom_fonts),
+            }
+        }
+        #[cfg(not(feature = "parallel"))]
+        {
+            WorkerFontSync {}
         }
     }
 }
@@ -352,6 +468,9 @@ pub struct LayoutDocument {
     pub bookmarks: Vec<BookmarkItem>,
     pub anchors: Vec<NamedAnchor>,
     pub title: Option<String>,
+    /// Decoded SFNT binaries of custom & `@font-face` fonts active during layout
+    /// (forwarded to the PDF backend so inline `<svg><text>` can render without system fonts).
+    pub custom_fonts: Vec<Arc<[u8]>>,
 }
 
 /// Microsecond timing breakdown of the layout pass for profiling & flamegraphs.
@@ -442,8 +561,9 @@ pub fn layout_document_profiled_with_depth(
         Some(isolated)
     };
     let active_font_cx = scoped_font_cx.as_mut().unwrap_or(font_cx);
+    let custom_fonts = active_font_cx.custom_font_bytes();
     let worker_sync = active_font_cx.worker_sync();
-    block::layout_tree(
+    let (mut layout, timings) = block::layout_tree(
         doc,
         style_tree,
         active_font_cx.as_parley_mut(),
@@ -451,7 +571,9 @@ pub fn layout_document_profiled_with_depth(
         max_pages,
         max_nesting_depth,
         base_dir,
-    )
+    )?;
+    layout.custom_fonts = custom_fonts;
+    Ok((layout, timings))
 }
 
 #[cfg(test)]

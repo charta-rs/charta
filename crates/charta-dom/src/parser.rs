@@ -72,9 +72,9 @@ struct SinkState {
     /// Parallel table of `html5ever` `QualName`s indexed by `NodeId::index()`,
     /// dropped automatically when parsing finishes.
     qual_names: Vec<Option<QualName>>,
-    /// Tracks `QualName`s for open overflow elements (cleaned up in `pop`) so
-    /// `html5ever`'s stack of open elements stays consistent within the current chunk
-    /// after the budget is exceeded.
+    /// Tracks `QualName`s for overflow elements created during the final 4 KiB chunk after
+    /// the budget trips so `html5ever` invariants (`head_elem`, active formatting elements,
+    /// open elements stack) remain valid until chunk abort drops `SinkState`.
     overflow_qual_names: HashMap<NodeId, QualName>,
     /// Maps `<template>` element `NodeId` to its content `DocumentFragment` `NodeId`.
     template_contents: HashMap<NodeId, NodeId>,
@@ -304,11 +304,10 @@ impl TreeSink for ArenaSink {
         }
     }
 
-    fn pop(&self, node: &Self::Handle) {
-        let mut state = self.state.borrow_mut();
-        if !state.overflow_qual_names.is_empty() {
-            state.overflow_qual_names.remove(node);
-        }
+    fn pop(&self, _node: &Self::Handle) {
+        // Keep `overflow_qual_names` intact until the current 4 KiB chunk finishes and
+        // `SinkState` is dropped: `html5ever` still queries `elem_name` on popped handles
+        // such as `head_elem` and active formatting elements.
     }
 
     fn get_template_contents(&self, target: &Self::Handle) -> Self::Handle {

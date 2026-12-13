@@ -25,7 +25,7 @@ HTML + CSS Input
 5. charta-pdf     ──► Pure-Rust Krilla PDF Backend (subset fonts, vectors, SVG/PNG/JPEG, links, outlines)
        │
        ▼
-charta (Rust crate) + charta-cli (CLI + flamegraphs) + PyO3 Python Wheel (`from charta import HTML`)
+charta (Rust crate) + charta-cli (CLI + flamegraphs) + PyO3 Python Wheel + charta-wasm (Browser / Edge / WASM)
 ```
 
 ## Quick Start
@@ -51,6 +51,19 @@ pdf_bytes = HTML(string="<h1>Hello Charta</h1>").write_pdf()
 HTML("invoice.html").write_pdf("invoice.pdf", stylesheets=[CSS(string="@page { size: A4; }")])
 ```
 
+### WebAssembly (Browser, Cloudflare Workers, Deno, Node, or Universal WASM)
+```bash
+wasm-pack build crates/charta-wasm --target web --release
+```
+```js
+import init, { ChartaEngine } from "./pkg/charta_wasm.js";
+
+await init();
+const engine = new ChartaEngine();
+engine.registerFont(new Uint8Array(await fetch("/fonts/Inter.woff2").then(r => r.arrayBuffer())));
+const pdfBytes = engine.renderHtml("<h1>Hello from WASM</h1>");
+```
+
 ## Design Pillars
 
 1. **Fragmentation-First Pagination:** Native CSS Fragmentation Level 3 layout rather than slicing an infinite viewport after layout.
@@ -66,3 +79,4 @@ HTML("invoice.html").write_pdf("invoice.pdf", stylesheets=[CSS(string="@page { s
 - [x] **Phase 3:** CSS Paged Media mastery (16 `@page` margin boxes, named pages, `running()`, `string-set`, `counter(pages)`, `orphans`/`widows`, links & `/Outlines` bookmarks)
 - [x] **Phase 4:** Profiling & SVG flamegraphs, lock-free Rayon parallelism, fuzzing & depth hardening, and PyO3 drop-in Python wheel (`from charta import HTML`)
 - [x] **Phase 5a:** Modern CSS & Web Fonts (`@font-face` TTF/OTF/WOFF/WOFF2 + data URIs, CSS custom properties `--*`/`var()`, and `calc()`/`min()`/`max()`/`clamp()`)
+- [x] **Phase 5b:** Pure-Rust WebAssembly (`charta-wasm` browser/edge `wasm-bindgen` + zero-import `raw-abi`, ~2.02 MiB gzipped, byte-for-byte SHA-256 identical to native `x86_64`)

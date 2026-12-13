@@ -5,14 +5,18 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[features]
+default = ["system-fonts"]
+system-fonts = ["usvg/system-fonts", "usvg/memmap-fonts"]
+
 [dependencies]
-charta-css.workspace = true
-charta-layout.workspace = true
-charta-paint.workspace = true
+charta-css = { workspace = true, default-features = false }
+charta-layout = { workspace = true, default-features = false }
+charta-paint = { workspace = true, default-features = false }
 krilla.workspace = true
 krilla-svg.workspace = true
 thiserror.workspace = true
-usvg.workspace = true
+usvg = { workspace = true, default-features = false, features = ["text"] }
 
 [lints]
 workspace = true

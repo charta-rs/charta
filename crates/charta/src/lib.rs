@@ -6,7 +6,6 @@ mod profile;
 
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
-use std::time::Instant;
 
 use charta_css::parser::parse_stylesheet_into;
 use charta_css::{PageStyle, StyleTree, Stylesheet, resolve_styles};
@@ -17,6 +16,7 @@ use charta_layout::{
 };
 use charta_paint::paint_document;
 use charta_pdf::{PdfDocumentMetadata, PdfError, emit_pdf_with_metadata};
+#[cfg(feature = "parallel")]
 use rayon::prelude::*;
 use thiserror::Error;
 
@@ -92,6 +92,24 @@ impl Engine {
         Self {
             default_options,
             font_cx: Mutex::new(FontContext::new()),
+        }
+    }
+
+    /// Creates a new [`Engine`] with OS system font discovery disabled.
+    ///
+    /// Only explicitly registered fonts and CSS `@font-face` rules will be used, producing
+    /// identical, OS-independent PDF output across native servers and `wasm32`.
+    #[must_use]
+    pub fn new_without_system_fonts() -> Self {
+        Self::with_options_without_system_fonts(RenderOptions::default())
+    }
+
+    /// Creates a new [`Engine`] with custom [`RenderOptions`] and OS system font discovery disabled.
+    #[must_use]
+    pub fn with_options_without_system_fonts(default_options: RenderOptions) -> Self {
+        Self {
+            default_options,
+            font_cx: Mutex::new(FontContext::new_without_system_fonts()),
         }
     }
 
@@ -194,13 +212,13 @@ impl Engine {
         html: &str,
         options: &RenderOptions,
     ) -> Result<(Vec<u8>, RenderProfile), ChartaError> {
-        let total_start = Instant::now();
+        let total_start = Stopwatch::start();
 
-        let t_dom = Instant::now();
+        let t_dom = Stopwatch::start();
         let doc = Document::parse_html_with_max_nodes(html, options.limits.max_dom_nodes)?;
-        let dom_parse_us = duration_to_us(t_dom.elapsed());
+        let dom_parse_us = t_dom.elapsed_us();
 
-        let t_css_parse = Instant::now();
+        let t_css_parse = Stopwatch::start();
         let mut stylesheet = Stylesheet::default();
         for css in doc.style_sheets() {
             parse_stylesheet_into(&css, &mut stylesheet);
@@ -208,13 +226,14 @@ impl Engine {
         for css in &options.extra_stylesheets {
             parse_stylesheet_into(css, &mut stylesheet);
         }
-        let css_parse_us = duration_to_us(t_css_parse.elapsed());
+        let css_parse_us = t_css_parse.elapsed_us();
 
-        let t_cascade = Instant::now();
+        let t_cascade = Stopwatch::start();
         let style_tree = resolve_styles(&doc, &stylesheet, options.default_page);
-        let css_cascade_us = duration_to_us(t_cascade.elapsed());
+        let css_cascade_us = t_cascade.elapsed_us();
 
         let mut font_cx = self.clone_font_context();
+        let svg_disable_system_fonts = !font_cx.uses_system_fonts();
         let (layout, layout_timings) = layout_document_profiled_with_depth(
             &doc,
             &style_tree,
@@ -224,18 +243,20 @@ impl Engine {
             options.base_dir.as_deref(),
         )?;
 
-        let t_paint = Instant::now();
+        let t_paint = Stopwatch::start();
         let display_lists = paint_document(&layout);
-        let paint_us = duration_to_us(t_paint.elapsed());
+        let paint_us = t_paint.elapsed_us();
 
-        let t_pdf = Instant::now();
+        let t_pdf = Stopwatch::start();
         let metadata = PdfDocumentMetadata {
             title: layout.title.clone(),
             bookmarks: layout.bookmarks.clone(),
             anchors: layout.anchors.clone(),
+            svg_fonts: layout.custom_fonts.clone(),
+            svg_disable_system_fonts,
         };
         let pdf_bytes = emit_pdf_with_metadata(&display_lists, &metadata)?;
-        let pdf_emit_us = duration_to_us(t_pdf.elapsed());
+        let pdf_emit_us = t_pdf.elapsed_us();
 
         let profile = RenderProfile {
             dom_parse_us,
@@ -244,7 +265,7 @@ impl Engine {
             layout: layout_timings,
             paint_us,
             pdf_emit_us,
-            total_us: duration_to_us(total_start.elapsed()),
+            total_us: total_start.elapsed_us(),
             dom_nodes: doc.len(),
             pages: layout.pages.len(),
             pdf_bytes: pdf_bytes.len(),
@@ -252,7 +273,8 @@ impl Engine {
         Ok((pdf_bytes, profile))
     }
 
-    /// Renders a batch of HTML documents in parallel across Rayon worker threads,
+    /// Renders a batch of HTML documents in parallel across Rayon worker threads
+    /// (or sequentially when the `parallel` feature is disabled),
     /// returning each document's PDF bytes (or error) in exact input order.
     #[must_use]
     pub fn render_batch<S: AsRef<str> + Sync>(
@@ -260,16 +282,51 @@ impl Engine {
         htmls: &[S],
         options: &RenderOptions,
     ) -> Vec<Result<Vec<u8>, ChartaError>> {
-        htmls
-            .par_iter()
-            .map(|html| self.render_html_with(html.as_ref(), options))
-            .collect()
+        #[cfg(feature = "parallel")]
+        {
+            htmls
+                .par_iter()
+                .map(|html| self.render_html_with(html.as_ref(), options))
+                .collect()
+        }
+        #[cfg(not(feature = "parallel"))]
+        {
+            htmls
+                .iter()
+                .map(|html| self.render_html_with(html.as_ref(), options))
+                .collect()
+        }
     }
 }
 
-#[inline]
-fn duration_to_us(d: std::time::Duration) -> u64 {
-    u64::try_from(d.as_micros()).unwrap_or(u64::MAX)
+/// Platform-portable microsecond stopwatch (no-op on `wasm32-unknown-unknown` where
+/// `std::time::Instant::now()` is unsupported).
+#[derive(Clone, Copy)]
+struct Stopwatch {
+    #[cfg(not(target_arch = "wasm32"))]
+    start: std::time::Instant,
+}
+
+impl Stopwatch {
+    #[inline]
+    fn start() -> Self {
+        Self {
+            #[cfg(not(target_arch = "wasm32"))]
+            start: std::time::Instant::now(),
+        }
+    }
+
+    #[inline]
+    fn elapsed_us(self) -> u64 {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            u64::try_from(self.start.elapsed().as_micros()).unwrap_or(u64::MAX)
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            0
+        }
+    }
 }
 
 /// Convenience one-shot helper for rendering HTML to PDF bytes using a shared default [`Engine`].
@@ -955,5 +1012,63 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn renders_hermetically_without_system_fonts_including_generic_fallback_and_svg() {
+        let host = Engine::new();
+        let probe = host
+            .layout_html_with("<p>Probe</p>", &RenderOptions::default())
+            .unwrap();
+        let font_bytes: Vec<u8> = probe.pages[0]
+            .fragments
+            .iter()
+            .find_map(|f| match &f.kind {
+                FragmentKind::TextLine { runs, .. } => {
+                    runs.first().map(|r| r.font.data.as_ref().as_ref().to_vec())
+                }
+                _ => None,
+            })
+            .expect("expected host system font bytes");
+
+        // Hermetic engine (zero OS system fonts — identical to wasm32).
+        let hermetic = Engine::new_without_system_fonts();
+        hermetic.register_font(font_bytes.clone());
+
+        let html = r##"
+            <style>
+              @page { size: A4; margin: 20mm; @bottom-center { content: "Page " counter(page); } }
+              body { font-family: sans-serif; font-size: 11pt; }
+            </style>
+            <h1>Hermetic PDF</h1>
+            <p>Rendered with zero OS system fonts via automatic generic-family fallback.</p>
+            <svg width="160" height="40" viewBox="0 0 160 40" xmlns="http://www.w3.org/2000/svg">
+              <rect x="0" y="0" width="160" height="40" fill="#0f172a" rx="4" />
+              <text x="80" y="25" font-size="12" text-anchor="middle" fill="#ffffff">WASM SVG</text>
+            </svg>
+        "##;
+
+        let layout = hermetic
+            .layout_html_with(html, &RenderOptions::default())
+            .unwrap();
+        assert_eq!(layout.pages.len(), 1);
+        let saw_text_run = layout.pages[0].fragments.iter().any(|f| {
+            matches!(
+                &f.kind,
+                FragmentKind::TextLine { runs, .. }
+                if runs.iter().any(|r| r.text.contains("Hermetic PDF") && r.font.data.as_ref().as_ref() == font_bytes.as_slice())
+            )
+        });
+        assert!(
+            saw_text_run,
+            "expected generic sans-serif text to shape with registered custom font"
+        );
+
+        let pdf1 = hermetic.render_html(html).unwrap();
+        let pdf2 = hermetic.render_html(html).unwrap();
+        assert_valid_pdf(&pdf1, "hermetic pdf");
+        assert_eq!(pdf1, pdf2, "hermetic PDF must be byte-for-byte deterministic");
+        let lossy = String::from_utf8_lossy(&pdf1);
+        assert!(lossy.contains("/FontDescriptor"));
     }
 }

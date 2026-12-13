@@ -3,7 +3,6 @@
 
 use std::collections::HashMap;
 use std::path::Path;
-use std::time::Instant;
 
 use charta_css::{
     BookmarkLevel, BookmarkState, BorderSide, BorderStyle, Borders, BoxSizing, BreakRule, Color,
@@ -1661,7 +1660,7 @@ pub(crate) fn layout_tree(
     max_nesting_depth: usize,
     base_dir: Option<&Path>,
 ) -> Result<(LayoutDocument, LayoutTimings), LayoutError> {
-    let total_start = Instant::now();
+    let total_start = Stopwatch::start();
     if doc.max_depth() > max_nesting_depth {
         return Err(LayoutError::NestingDepthExceeded {
             limit: max_nesting_depth,
@@ -1676,18 +1675,18 @@ pub(crate) fn layout_tree(
         .map(|id| collapse_ws(&doc.text_content(id)))
         .filter(|t| !t.is_empty());
 
-    let t_block_tree = Instant::now();
+    let t_block_tree = Stopwatch::start();
     let root = build_block_tree(doc, style_tree, base_dir);
-    let block_tree_us = duration_to_us(t_block_tree.elapsed());
+    let block_tree_us = t_block_tree.elapsed_us();
 
     let mut paginator = Paginator::new(style_tree, max_pages, font_cx, worker_sync)?;
     paginator.timings.block_tree_us = block_tree_us;
 
-    let t_paginate = Instant::now();
+    let t_paginate = Stopwatch::start();
     let (origin_x, _) = paginator.content_origin();
     let content_w = paginator.current_page().style.content_width();
     paginator.layout_block(&root, origin_x, content_w, true)?;
-    let paginate_total_us = duration_to_us(t_paginate.elapsed());
+    let paginate_total_us = t_paginate.elapsed_us();
     let table_total_us = paginator.timings.table_sizing_us
         + paginator.timings.table_cell_layout_us
         + paginator.timings.table_emit_us;
@@ -1695,7 +1694,7 @@ pub(crate) fn layout_tree(
 
     // Phase 2: render all 16 `@page` margin boxes with exact `counter(pages)`,
     // `string-set`, and `running()` state, then extract & resolve PDF link annotations.
-    let t_margin = Instant::now();
+    let t_margin = Stopwatch::start();
     render_all_page_margin_boxes(
         &mut paginator.pages,
         style_tree,
@@ -1704,16 +1703,16 @@ pub(crate) fn layout_tree(
         &paginator.worker_sync,
         &mut paginator.layout_cx,
     );
-    paginator.timings.margin_boxes_us = duration_to_us(t_margin.elapsed());
+    paginator.timings.margin_boxes_us = t_margin.elapsed_us();
 
-    let t_links = Instant::now();
+    let t_links = Stopwatch::start();
     extract_page_links_and_resolve(
         &mut paginator.pages,
         &paginator.explicit_links,
         &paginator.anchor_map,
     );
-    paginator.timings.links_us = duration_to_us(t_links.elapsed());
-    paginator.timings.total_us = duration_to_us(total_start.elapsed());
+    paginator.timings.links_us = t_links.elapsed_us();
+    paginator.timings.total_us = total_start.elapsed_us();
 
     let timings = paginator.timings;
     Ok((
@@ -1722,14 +1721,40 @@ pub(crate) fn layout_tree(
             bookmarks: paginator.bookmarks,
             anchors: paginator.anchors,
             title,
+            custom_fonts: Vec::new(),
         },
         timings,
     ))
 }
 
-#[inline]
-pub(crate) fn duration_to_us(d: std::time::Duration) -> u64 {
-    u64::try_from(d.as_micros()).unwrap_or(u64::MAX)
+/// Platform-portable microsecond stopwatch (no-op on `wasm32-unknown-unknown` where
+/// `std::time::Instant::now()` is unsupported).
+#[derive(Clone, Copy)]
+pub(crate) struct Stopwatch {
+    #[cfg(not(target_arch = "wasm32"))]
+    start: std::time::Instant,
+}
+
+impl Stopwatch {
+    #[inline]
+    pub(crate) fn start() -> Self {
+        Self {
+            #[cfg(not(target_arch = "wasm32"))]
+            start: std::time::Instant::now(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn elapsed_us(self) -> u64 {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            u64::try_from(self.start.elapsed().as_micros()).unwrap_or(u64::MAX)
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            0
+        }
+    }
 }
 
 /// Computes outer `(min_content, max_content)` widths of a replaced element (`<img>` / `<svg>`).

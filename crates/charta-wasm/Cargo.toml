@@ -1,0 +1,39 @@
+[package]
+name = "charta-wasm"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+rust-version = "1.85"
+description = "Pure-Rust WebAssembly (browser, edge, and universal WASM) HTML+CSS Paged Media to PDF engine"
+
+[workspace]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = ["js"]
+# JavaScript / TypeScript bindings via `wasm-bindgen` (Browsers, Cloudflare Workers, Deno, Bun, Node.js).
+js = ["dep:wasm-bindgen"]
+# Zero-import linear-memory ABI for universal WASM hosts (wasmtime, wazero, wasmer, Python, Go, Rust).
+raw-abi = []
+
+[dependencies]
+charta = { path = "../charta", default-features = false }
+charta-css = { path = "../charta-css", default-features = false }
+wasm-bindgen = { version = "0.2", optional = true }
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+cast_precision_loss = "allow"
+cast_possible_truncation = "allow"
+cast_sign_loss = "allow"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

@@ -5,10 +5,14 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[features]
+default = ["parallel"]
+parallel = ["dep:rayon", "charta-css/parallel", "charta-layout/parallel"]
+
 [dependencies]
-charta-css.workspace = true
-charta-layout.workspace = true
-rayon.workspace = true
+charta-css = { workspace = true, default-features = false }
+charta-layout = { workspace = true, default-features = false }
+rayon = { workspace = true, optional = true }
 
 [lints]
 workspace = true

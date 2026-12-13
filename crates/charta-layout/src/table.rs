@@ -8,7 +8,6 @@
 //!   atomic row clusters, `<caption>`, and nested blocks/tables inside cells.
 
 use std::path::Path;
-use std::time::Instant;
 
 use charta_css::{
     BorderCollapse, BorderSide, BorderStyle, Borders, BreakRule, CaptionSide, Color, ComputedStyle,
@@ -16,10 +15,11 @@ use charta_css::{
 };
 use charta_dom::{Document, NodeId};
 use parley::{FontContext as ParleyFontContext, LayoutContext};
+#[cfg(feature = "parallel")]
 use rayon::prelude::*;
 
 use crate::block::{
-    BlockChild, BlockNode, Paginator, build_block_element, collapse_margins, duration_to_us,
+    BlockChild, BlockNode, Paginator, Stopwatch, build_block_element, collapse_margins,
     has_visible_box, layout_replaced_unpaginated, measure_replaced_intrinsic_widths,
 };
 use crate::inline::{PreparedInline, TextBrush, shape_inline_items};
@@ -304,8 +304,10 @@ fn collect_col(
 }
 
 /// Minimum row count before section row building fans out across Rayon threads.
+#[cfg(feature = "parallel")]
 const PARALLEL_ROWS_THRESHOLD: usize = 64;
 /// Minimum cell count before cell measurement/layout fans out across Rayon threads.
+#[cfg(feature = "parallel")]
 const PARALLEL_CELLS_THRESHOLD: usize = 32;
 
 fn build_section(
@@ -340,20 +342,35 @@ fn build_section(
         }
     }
 
-    let raw_rows = if !has_loose && items.len() >= PARALLEL_ROWS_THRESHOLD {
-        let row_ids: Vec<NodeId> = items
-            .into_iter()
-            .filter_map(|it| match it {
-                SectionItem::Row(id) => Some(id),
-                SectionItem::LooseCell(_) => None,
-            })
-            .collect();
-        row_ids
-            .par_iter()
-            .map(|&row_id| {
-                build_raw_row(doc, style_tree, row_id, preserve_ws, base_dir, active_href)
-            })
-            .collect()
+    #[cfg(feature = "parallel")]
+    let use_parallel_rows = !has_loose && items.len() >= PARALLEL_ROWS_THRESHOLD;
+    #[cfg(not(feature = "parallel"))]
+    let use_parallel_rows = {
+        let _ = has_loose;
+        false
+    };
+
+    let raw_rows = if use_parallel_rows {
+        #[cfg(feature = "parallel")]
+        {
+            let row_ids: Vec<NodeId> = items
+                .into_iter()
+                .filter_map(|it| match it {
+                    SectionItem::Row(id) => Some(id),
+                    SectionItem::LooseCell(_) => None,
+                })
+                .collect();
+            row_ids
+                .par_iter()
+                .map(|&row_id| {
+                    build_raw_row(doc, style_tree, row_id, preserve_ws, base_dir, active_href)
+                })
+                .collect()
+        }
+        #[cfg(not(feature = "parallel"))]
+        {
+            unreachable!()
+        }
     } else {
         let mut raw_rows = Vec::with_capacity(items.len());
         let mut loose_cells = Vec::new();
@@ -858,6 +875,9 @@ fn compute_auto_column_metrics(
 
     for (kind, section_idx, sec) in all_sections {
         let cache_slice = cache.section_slice_mut(kind, section_idx);
+        #[cfg(not(feature = "parallel"))]
+        let _ = worker_sync;
+        #[cfg(feature = "parallel")]
         let measured: Vec<(f32, f32)> =
             if sec.cells.len() >= PARALLEL_CELLS_THRESHOLD && let Some(ws) = worker_sync {
                 let threads = rayon::current_num_threads().max(1);
@@ -894,6 +914,15 @@ fn compute_auto_column_metrics(
                     })
                     .collect()
             };
+        #[cfg(not(feature = "parallel"))]
+        let measured: Vec<(f32, f32)> = sec
+            .cells
+            .iter()
+            .zip(cache_slice.iter_mut())
+            .map(|(cell, slot)| {
+                measure_cell_intrinsic_widths(cell, is_collapse, slot, font_cx, layout_cx)
+            })
+            .collect();
 
         for (cell, (c_min, c_max)) in sec.cells.iter().zip(measured) {
             if cell.colspan == 1 {
@@ -1347,6 +1376,7 @@ impl LaidOutSection {
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_lines)]
 fn layout_section_cells(
     section: &TableSection,
     kind: SectionKind,
@@ -1389,6 +1419,9 @@ fn layout_section_cells(
         (laid, total_cell_h)
     };
 
+    #[cfg(not(feature = "parallel"))]
+    let _ = worker_sync;
+    #[cfg(feature = "parallel")]
     let cell_results: Vec<(LaidOutCell, f32)> =
         if section.cells.len() >= PARALLEL_CELLS_THRESHOLD && let Some(ws) = worker_sync {
             let threads = rayon::current_num_threads().max(1);
@@ -1420,6 +1453,13 @@ fn layout_section_cells(
                 .map(|(cell, slot)| compute_cell(cell, slot, font_cx, layout_cx))
                 .collect()
         };
+    #[cfg(not(feature = "parallel"))]
+    let cell_results: Vec<(LaidOutCell, f32)> = section
+        .cells
+        .iter()
+        .zip(cache_slice.iter_mut())
+        .map(|(cell, slot)| compute_cell(cell, slot, font_cx, layout_cx))
+        .collect();
 
     let mut laid_out_cells = Vec::with_capacity(section.cells.len());
     let mut row_heights = vec![0.0_f32; section.rows.len()];
@@ -2757,7 +2797,7 @@ pub(crate) fn layout_table_paginated(
     let is_collapse = table.style.border_collapse == BorderCollapse::Collapse;
     let mut cache = PreparedTableCache::new_empty(table);
     let worker_sync = paginator.worker_sync.clone();
-    let t_sizing = Instant::now();
+    let t_sizing = Stopwatch::start();
     let geom = resolve_table_horizontal_geometry(
         table,
         container_x,
@@ -2767,9 +2807,9 @@ pub(crate) fn layout_table_paginated(
         Some(&worker_sync),
         &mut paginator.layout_cx,
     );
-    paginator.timings.table_sizing_us += duration_to_us(t_sizing.elapsed());
+    paginator.timings.table_sizing_us += t_sizing.elapsed_us();
 
-    let t_cells = Instant::now();
+    let t_cells = Stopwatch::start();
     let laid = layout_all_sections(
         table,
         &geom,
@@ -2780,8 +2820,8 @@ pub(crate) fn layout_table_paginated(
         &mut paginator.layout_cx,
     );
     drop(cache);
-    paginator.timings.table_cell_layout_us += duration_to_us(t_cells.elapsed());
-    let t_emit = Instant::now();
+    paginator.timings.table_cell_layout_us += t_cells.elapsed_us();
+    let t_emit = Stopwatch::start();
 
     // Collect repeating header & footer rows.
     let mut header_rows = Vec::new();
@@ -3008,12 +3048,15 @@ pub(crate) fn layout_table_paginated(
         paginator.new_page()?;
     }
     // Release laid-out body cell fragments in parallel on large tables.
+    #[cfg(feature = "parallel")]
     laid.body.into_par_iter().for_each(|sec| {
         if sec.cells.len() >= PARALLEL_CELLS_THRESHOLD {
             sec.cells.into_par_iter().for_each(drop);
         }
     });
-    paginator.timings.table_emit_us += duration_to_us(t_emit.elapsed());
+    #[cfg(not(feature = "parallel"))]
+    drop(laid.body);
+    paginator.timings.table_emit_us += t_emit.elapsed_us();
 
     Ok(())
 }

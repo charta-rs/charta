@@ -5,6 +5,7 @@ use std::sync::{Arc, OnceLock};
 
 use charta_dom::{Document, NodeData, NodeId};
 use cssparser::{Parser, ParserInput};
+#[cfg(feature = "parallel")]
 use rayon::prelude::*;
 
 use crate::parser::{
@@ -186,6 +187,7 @@ impl StyleTree {
 }
 
 /// Minimum DOM node count before selector matching fans out across Rayon threads.
+#[cfg(feature = "parallel")]
 const PARALLEL_CASCADE_THRESHOLD: usize = 256;
 
 /// Resolves `@page` styles and cascaded [`ComputedStyle`]s for every node in `doc`.
@@ -218,12 +220,15 @@ pub fn resolve_styles(
     };
 
     // Match selectors for all elements (in parallel with Rayon on medium/large documents).
+    #[cfg(feature = "parallel")]
     let matched_all: Vec<Option<Vec<OrderedDecl<'_>>>> = if doc.len() >= PARALLEL_CASCADE_THRESHOLD
     {
         (0..doc.len()).into_par_iter().map(match_node).collect()
     } else {
         (0..doc.len()).map(match_node).collect()
     };
+    #[cfg(not(feature = "parallel"))]
+    let matched_all: Vec<Option<Vec<OrderedDecl<'_>>>> = (0..doc.len()).map(match_node).collect();
 
     let default_root = ComputedStyle::default();
     let mut styles = vec![ComputedStyle::default(); doc.len()];

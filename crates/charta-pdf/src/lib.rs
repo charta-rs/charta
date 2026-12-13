@@ -36,6 +36,11 @@ pub struct PdfDocumentMetadata {
     pub title: Option<String>,
     pub bookmarks: Vec<BookmarkItem>,
     pub anchors: Vec<NamedAnchor>,
+    /// Extra in-memory SFNT font binaries (from `Engine::register_font` or `@font-face`)
+    /// made available to inline `<svg><text>` rendering.
+    pub svg_fonts: Vec<Arc<[u8]>>,
+    /// When `true`, inline `<svg>` rendering will not load OS system fonts into `usvg::fontdb`.
+    pub svg_disable_system_fonts: bool,
 }
 
 /// Errors emitted while serializing PDF bytes.
@@ -139,6 +144,7 @@ pub fn emit_pdf_with_metadata(
     let mut font_cache: HashMap<FontCacheKey, Font> = HashMap::new();
     let mut blob_hashes: HashMap<u64, u64> = HashMap::new();
     let mut static_font_cache: HashMap<(u64, u32), Font> = HashMap::new();
+    let mut custom_svg_fontdb: Option<Arc<usvg::fontdb::Database>> = None;
     let page_count = pages.len();
 
     for page_dl in pages {
@@ -303,8 +309,9 @@ pub fn emit_pdf_with_metadata(
                             }
                         }
                         ImageSource::Svg(bytes) => {
+                            let fontdb = resolve_svg_fontdb(metadata, &mut custom_svg_fontdb);
                             let opts = usvg::Options {
-                                fontdb: Arc::clone(shared_svg_fontdb()),
+                                fontdb,
                                 ..usvg::Options::default()
                             };
                             if let Ok(tree) = usvg::Tree::from_data(bytes, &opts) {
@@ -492,10 +499,52 @@ fn resolve_krilla_font(
 fn shared_svg_fontdb() -> &'static Arc<usvg::fontdb::Database> {
     static FONTDB: OnceLock<Arc<usvg::fontdb::Database>> = OnceLock::new();
     FONTDB.get_or_init(|| {
-        let mut db = usvg::fontdb::Database::new();
-        db.load_system_fonts();
+        #[cfg(all(feature = "system-fonts", not(target_arch = "wasm32")))]
+        let db = {
+            let mut db = usvg::fontdb::Database::new();
+            db.load_system_fonts();
+            db
+        };
+        #[cfg(not(all(feature = "system-fonts", not(target_arch = "wasm32"))))]
+        let db = usvg::fontdb::Database::new();
         Arc::new(db)
     })
+}
+
+fn resolve_svg_fontdb(
+    metadata: &PdfDocumentMetadata,
+    cache: &mut Option<Arc<usvg::fontdb::Database>>,
+) -> Arc<usvg::fontdb::Database> {
+    if metadata.svg_fonts.is_empty() && !metadata.svg_disable_system_fonts {
+        return Arc::clone(shared_svg_fontdb());
+    }
+    Arc::clone(cache.get_or_insert_with(|| {
+        let mut db = usvg::fontdb::Database::new();
+        #[cfg(all(feature = "system-fonts", not(target_arch = "wasm32")))]
+        if !metadata.svg_disable_system_fonts {
+            db.load_system_fonts();
+        }
+        let mut first_family: Option<String> = None;
+        for blob in &metadata.svg_fonts {
+            let ids = db.load_font_source(usvg::fontdb::Source::Binary(Arc::new(blob.to_vec())));
+            if first_family.is_none()
+                && let Some(face) = ids.first().and_then(|id| db.face(*id))
+                && let Some((name, _)) = face.families.first()
+            {
+                first_family = Some(name.clone());
+            }
+        }
+        if let Some(fam) = first_family {
+            if metadata.svg_disable_system_fonts
+                || !cfg!(all(feature = "system-fonts", not(target_arch = "wasm32")))
+            {
+                db.set_sans_serif_family(fam.clone());
+                db.set_serif_family(fam.clone());
+                db.set_monospace_family(fam);
+            }
+        }
+        Arc::new(db)
+    }))
 }
 
 /// Builds a CSS rounded-rectangle path using cubic Bezier quarter-circle arcs,
@@ -766,6 +815,7 @@ mod tests {
                 x: Pt(40.0),
                 y: Pt(60.0),
             }],
+            ..PdfDocumentMetadata::default()
         };
 
         let pages = [p1, p2];

@@ -1,0 +1,79 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Charta WASM — Browser HTML to PDF Demo</title>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 900px; margin: 2rem auto; padding: 0 1rem; }
+    textarea { width: 100%; height: 220px; font-family: monospace; font-size: 13px; }
+    iframe { width: 100%; height: 520px; border: 1px solid #cbd5e1; margin-top: 1rem; }
+    .controls { display: flex; gap: 0.75rem; align-items: center; margin: 0.75rem 0; }
+  </style>
+</head>
+<body>
+  <h1>Charta WASM — Client-Side PDF Engine</h1>
+  <p>Load any local <code>.ttf</code>/<code>.otf</code>/<code>.woff</code>/<code>.woff2</code> font and render HTML+CSS Paged Media directly to PDF in the browser.</p>
+
+  <div class="controls">
+    <label>Font file: <input id="fontFile" type="file" accept=".ttf,.otf,.ttc,.woff,.woff2" /></label>
+    <button id="renderBtn" disabled>Render PDF</button>
+    <span id="status">Loading WASM...</span>
+  </div>
+
+  <textarea id="htmlInput">&lt;style&gt;
+  :root { --accent: #1d4ed8; --pad: 12pt; }
+  @page {
+    size: A4;
+    margin: 20mm;
+    @bottom-center { content: "Page " counter(page) " of " counter(pages); font-size: 9pt; }
+  }
+  h1 { color: var(--accent); border-bottom: 1.5pt solid var(--accent); padding-bottom: 6pt; }
+  .card { width: calc(100% - 2pt); padding: var(--pad); border: 1pt solid #cbd5e1; border-radius: 6pt; }
+&lt;/style&gt;
+&lt;h1&gt;Invoice #2026-0042&lt;/h1&gt;
+&lt;div class="card"&gt;
+  &lt;p&gt;Generated 100% client-side in WebAssembly with pure-Rust Charta.&lt;/p&gt;
+&lt;/div&gt;</textarea>
+
+  <iframe id="preview"></iframe>
+
+  <script type="module">
+    // Built with: wasm-pack build crates/charta-wasm --target web --release
+    import init, { ChartaEngine, version } from "../pkg/charta_wasm.js";
+
+    const status = document.getElementById("status");
+    const renderBtn = document.getElementById("renderBtn");
+    const fontFile = document.getElementById("fontFile");
+    const htmlInput = document.getElementById("htmlInput");
+    const preview = document.getElementById("preview");
+
+    await init();
+    const engine = new ChartaEngine();
+    engine.setLimits(100_000, 500, 64);
+    status.textContent = `Ready (charta-wasm v${version()}) — choose a font file or render with @font-face.`;
+    renderBtn.disabled = false;
+
+    fontFile.addEventListener("change", async (e) => {
+      const file = e.target.files?.[0];
+      if (!file) return;
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      engine.registerFont(bytes);
+      status.textContent = `Registered ${file.name} (${bytes.byteLength} bytes)`;
+    });
+
+    renderBtn.addEventListener("click", () => {
+      const t0 = performance.now();
+      try {
+        const res = engine.renderHtmlProfiled(htmlInput.value, []);
+        const ms = (performance.now() - t0).toFixed(1);
+        const blob = new Blob([res.pdf], { type: "application/pdf" });
+        preview.src = URL.createObjectURL(blob);
+        status.textContent = `Rendered ${res.pages} page(s), ${res.pdfBytes} bytes in ${ms} ms`;
+        res.free();
+      } catch (err) {
+        status.textContent = `Error: ${err}`;
+      }
+    });
+  </script>
+</body>
+</html>

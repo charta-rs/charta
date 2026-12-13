@@ -5,13 +5,26 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[features]
+default = ["parallel", "system-fonts"]
+parallel = [
+    "dep:rayon",
+    "charta-css/parallel",
+    "charta-layout/parallel",
+    "charta-paint/parallel",
+]
+system-fonts = [
+    "charta-layout/system-fonts",
+    "charta-pdf/system-fonts",
+]
+
 [dependencies]
-charta-css.workspace = true
+charta-css = { workspace = true, default-features = false }
 charta-dom.workspace = true
-charta-layout.workspace = true
-charta-paint.workspace = true
-charta-pdf.workspace = true
-rayon.workspace = true
+charta-layout = { workspace = true, default-features = false }
+charta-paint = { workspace = true, default-features = false }
+charta-pdf = { workspace = true, default-features = false }
+rayon = { workspace = true, optional = true }
 thiserror.workspace = true
 
 [dev-dependencies]

@@ -11,6 +11,7 @@ members = [
 ]
 exclude = [
     "crates/charta-py",
+    "crates/charta-wasm",
     "fuzz",
 ]
 

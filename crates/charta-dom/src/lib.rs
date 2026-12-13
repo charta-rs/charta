@@ -686,5 +686,17 @@ mod tests {
             let err = Document::parse_html_with_max_nodes(html, limit).unwrap_err();
             assert_eq!(err, DomError::NodeBudgetExceeded { limit });
         }
+
+        // Regression test: complex HTML with <head>, <style>, <strong>, <a>, <svg>, and <table>
+        // must never panic inside html5ever regardless of which node trips the budget.
+        let complex = r##"<!DOCTYPE html><html><head><title>T</title><style>a{color:red}</style></head>
+            <body><h1>H</h1><div><strong>R</strong><a href="#d">L</a></div>
+            <svg width="10" height="10"><rect /><text>X</text></svg>
+            <table><thead><tr><th>A</th></tr></thead><tbody><tr><td>B</td></tr></tbody></table>
+            </body></html>"##;
+        for limit in 1..=25 {
+            let err = Document::parse_html_with_max_nodes(complex, limit).unwrap_err();
+            assert_eq!(err, DomError::NodeBudgetExceeded { limit });
+        }
     }
 }

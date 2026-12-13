@@ -5,10 +5,14 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[features]
+default = ["parallel"]
+parallel = ["dep:rayon"]
+
 [dependencies]
 charta-dom.workspace = true
 cssparser.workspace = true
-rayon.workspace = true
+rayon = { workspace = true, optional = true }
 
 [lints]
 workspace = true
