@@ -6,6 +6,7 @@
 //! `break-before`, `break-after`, `break-inside: avoid`, `orphans`, `widows`,
 //! and explicit page budgets.
 
+pub mod accessibility;
 mod block;
 mod fonts;
 mod inline;
@@ -28,6 +29,10 @@ use parley::fontique::{Blob, Collection, CollectionOptions, FamilyId, GenericFam
 use thiserror::Error;
 
 use crate::fonts::OwnedFontOverride;
+pub use accessibility::{
+    ArtifactKind, DocumentMetadata, FragmentTag, ListNumbering, StructNode, StructNodeId,
+    StructRole, StructTree, TableHeaderScope, TextDirection, extract_document_metadata,
+};
 pub use media::ImageSource;
 
 /// Default maximum DOM nesting depth accepted by layout before returning
@@ -370,6 +375,10 @@ pub struct ShapedGlyphRun {
     pub glyphs: Vec<ShapedGlyph>,
     /// Optional `<a href="...">` target covering this glyph run.
     pub link_href: Option<String>,
+    /// Optional logical structure element owning this glyph run (for Tagged PDF / PDF/UA).
+    pub struct_node: Option<StructNodeId>,
+    /// Optional enclosing `StructRole::Link` element when this run lies inside `<a href="...">`.
+    pub link_struct_node: Option<StructNodeId>,
 }
 
 /// A single wrapped, shaped text line produced by the inline formatter.
@@ -406,6 +415,8 @@ pub enum FragmentKind {
 pub struct Fragment {
     pub rect: Rect,
     pub kind: FragmentKind,
+    /// Semantic structure or artifact tag (populated when accessibility tagging is enabled).
+    pub tag: FragmentTag,
 }
 
 /// Target of a clickable PDF link annotation.
@@ -428,6 +439,8 @@ pub struct LinkAnnotation {
     pub rect: Rect,
     pub target: LinkTarget,
     pub alt_text: Option<String>,
+    /// Optional `StructRole::Link` structure element owning this annotation.
+    pub struct_node: Option<StructNodeId>,
 }
 
 /// A named anchor target (`id="..."`) resolved to its physical page and coordinates.
@@ -468,6 +481,10 @@ pub struct LayoutDocument {
     pub bookmarks: Vec<BookmarkItem>,
     pub anchors: Vec<NamedAnchor>,
     pub title: Option<String>,
+    /// Document-level PDF/XMP metadata extracted from HTML `<html>` and `<head>`.
+    pub metadata: DocumentMetadata,
+    /// Logical PDF structure tree (populated when accessibility tagging is enabled).
+    pub struct_tree: StructTree,
     /// Decoded SFNT binaries of custom & `@font-face` fonts active during layout
     /// (forwarded to the PDF backend so inline `<svg><text>` can render without system fonts).
     pub custom_fonts: Vec<Arc<[u8]>>,
@@ -553,6 +570,32 @@ pub fn layout_document_profiled_with_depth(
     max_nesting_depth: usize,
     base_dir: Option<&Path>,
 ) -> Result<(LayoutDocument, LayoutTimings), LayoutError> {
+    layout_document_profiled_with_options(
+        doc,
+        style_tree,
+        font_cx,
+        max_pages,
+        max_nesting_depth,
+        base_dir,
+        false,
+    )
+}
+
+/// Performs fragmentation-first layout with explicit resource budgets and optional
+/// semantic accessibility structure tree generation (`enable_tagging`).
+///
+/// # Errors
+/// Returns [`LayoutError::PageBudgetExceeded`] or [`LayoutError::NestingDepthExceeded`]
+/// if configured budgets are exceeded.
+pub fn layout_document_profiled_with_options(
+    doc: &Document,
+    style_tree: &StyleTree,
+    font_cx: &mut FontContext,
+    max_pages: usize,
+    max_nesting_depth: usize,
+    base_dir: Option<&Path>,
+    enable_tagging: bool,
+) -> Result<(LayoutDocument, LayoutTimings), LayoutError> {
     let mut scoped_font_cx = if style_tree.font_faces().is_empty() {
         None
     } else {
@@ -571,6 +614,7 @@ pub fn layout_document_profiled_with_depth(
         max_pages,
         max_nesting_depth,
         base_dir,
+        enable_tagging,
     )?;
     layout.custom_fonts = custom_fonts;
     Ok((layout, timings))

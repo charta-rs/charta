@@ -11,8 +11,8 @@ use charta_css::parser::parse_stylesheet_into;
 use charta_css::{PageStyle, StyleTree, Stylesheet, resolve_styles};
 use charta_dom::{Document, DomError};
 use charta_layout::{
-    DEFAULT_MAX_NESTING_DEPTH, FontContext, LayoutDocument, LayoutError,
-    layout_document_profiled_with_depth,
+    DEFAULT_MAX_NESTING_DEPTH, DocumentMetadata, FontContext, LayoutDocument, LayoutError,
+    layout_document_profiled_with_options,
 };
 use charta_paint::paint_document;
 use charta_pdf::{PdfDocumentMetadata, PdfError, emit_pdf_with_metadata};
@@ -22,7 +22,13 @@ use thiserror::Error;
 
 pub use charta_css::{ComputedStyle, Edges, PageSize};
 pub use charta_dom::Document as DomDocument;
-pub use charta_layout::{FontContext as Fonts, LayoutTimings};
+pub use charta_layout::{
+    ArtifactKind, DocumentMetadata as PdfMetadata, FontContext as Fonts, FragmentTag,
+    LayoutTimings, ListNumbering, StructNode, StructNodeId, StructRole, StructTree,
+    TableHeaderScope, TextDirection,
+};
+pub use charta_pdf::PdfStandard as Conformance;
+pub use charta_pdf::PdfStandard;
 pub use profile::RenderProfile;
 
 /// Hard resource budgets protecting multi-tenant servers from untrusted input.
@@ -53,6 +59,12 @@ pub struct RenderOptions {
     pub base_dir: Option<PathBuf>,
     /// Additional author CSS stylesheets applied after `<style>` elements in the document.
     pub extra_stylesheets: Vec<String>,
+    /// Target PDF conformance / accessibility standard (`Standard`, `Tagged`, or `PdfUa1`).
+    pub pdf_standard: PdfStandard,
+    /// Emit XMP `/Metadata` stream even when `pdf_standard` is [`PdfStandard::Standard`].
+    pub xmp_metadata: bool,
+    /// Explicit PDF/XMP metadata overrides (non-empty fields override values extracted from HTML).
+    pub metadata: DocumentMetadata,
 }
 
 /// Top-level error type returned by Charta.
@@ -169,13 +181,14 @@ impl Engine {
     ) -> Result<LayoutDocument, ChartaError> {
         let (doc, style_tree) = self.parse_and_style(html, options)?;
         let mut font_cx = self.clone_font_context();
-        let (layout, _) = layout_document_profiled_with_depth(
+        let (layout, _) = layout_document_profiled_with_options(
             &doc,
             &style_tree,
             &mut font_cx,
             options.limits.max_pages,
             options.limits.max_nesting_depth,
             options.base_dir.as_deref(),
+            options.pdf_standard.enables_tagging(),
         )?;
         Ok(layout)
     }
@@ -234,13 +247,14 @@ impl Engine {
 
         let mut font_cx = self.clone_font_context();
         let svg_disable_system_fonts = !font_cx.uses_system_fonts();
-        let (layout, layout_timings) = layout_document_profiled_with_depth(
+        let (layout, layout_timings) = layout_document_profiled_with_options(
             &doc,
             &style_tree,
             &mut font_cx,
             options.limits.max_pages,
             options.limits.max_nesting_depth,
             options.base_dir.as_deref(),
+            options.pdf_standard.enables_tagging(),
         )?;
 
         let t_paint = Stopwatch::start();
@@ -248,11 +262,16 @@ impl Engine {
         let paint_us = t_paint.elapsed_us();
 
         let t_pdf = Stopwatch::start();
+        let merged_meta = merge_document_metadata(&layout.metadata, &options.metadata);
         let metadata = PdfDocumentMetadata {
-            title: layout.title.clone(),
-            bookmarks: layout.bookmarks.clone(),
-            anchors: layout.anchors.clone(),
-            svg_fonts: layout.custom_fonts.clone(),
+            title: merged_meta.title.clone().or_else(|| layout.title.clone()),
+            document_metadata: merged_meta,
+            standard: options.pdf_standard,
+            xmp_metadata: options.xmp_metadata,
+            struct_tree: layout.struct_tree,
+            bookmarks: layout.bookmarks,
+            anchors: layout.anchors,
+            svg_fonts: layout.custom_fonts,
             svg_disable_system_fonts,
         };
         let pdf_bytes = emit_pdf_with_metadata(&display_lists, &metadata)?;
@@ -296,6 +315,49 @@ impl Engine {
                 .map(|html| self.render_html_with(html.as_ref(), options))
                 .collect()
         }
+    }
+}
+
+fn merge_document_metadata(
+    extracted: &DocumentMetadata,
+    overrides: &DocumentMetadata,
+) -> DocumentMetadata {
+    DocumentMetadata {
+        title: overrides
+            .title
+            .as_ref()
+            .filter(|s| !s.is_empty())
+            .cloned()
+            .or_else(|| extracted.title.clone()),
+        description: overrides
+            .description
+            .as_ref()
+            .filter(|s| !s.is_empty())
+            .cloned()
+            .or_else(|| extracted.description.clone()),
+        authors: if overrides.authors.is_empty() {
+            extracted.authors.clone()
+        } else {
+            overrides.authors.clone()
+        },
+        keywords: if overrides.keywords.is_empty() {
+            extracted.keywords.clone()
+        } else {
+            overrides.keywords.clone()
+        },
+        language: overrides
+            .language
+            .as_ref()
+            .filter(|s| !s.is_empty())
+            .cloned()
+            .or_else(|| extracted.language.clone()),
+        creator: overrides
+            .creator
+            .as_ref()
+            .filter(|s| !s.is_empty())
+            .cloned()
+            .or_else(|| extracted.creator.clone()),
+        text_direction: overrides.text_direction.or(extracted.text_direction),
     }
 }
 

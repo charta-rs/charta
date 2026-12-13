@@ -5,35 +5,78 @@
 //! deterministic PDF documents.
 
 use std::collections::{HashMap, HashSet};
+use std::num::{NonZeroU16, NonZeroU32};
 use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 
 use charta_css::{BorderStyle, Color, CornerRadii};
 use charta_layout::{
-    BookmarkItem, FontRef, ImageSource, LinkTarget, NamedAnchor, Rect, ShapedGlyph,
+    ArtifactKind, BookmarkItem, DocumentMetadata, FontRef, FragmentTag, ImageSource, LinkTarget,
+    ListNumbering as LayoutListNumbering, NamedAnchor, Rect, ShapedGlyph, StructNodeId, StructRole,
+    StructTree, TableHeaderScope as LayoutTableHeaderScope, TextDirection as LayoutTextDirection,
 };
 use charta_paint::{DrawCommand, PageDisplayList};
 use krilla::action::LinkAction;
 use krilla::annotation::{Annotation, LinkAnnotation as KrillaLinkAnnotation, Target};
 use krilla::color::rgb;
+use krilla::configure::{Accessibility, Configuration, ConfigurationBuilder, ValidationError};
 use krilla::destination::{NamedDestination, XyzDestination};
+use krilla::error::KrillaError;
 use krilla::geom::{Path, PathBuilder, Point, Rect as KrillaRect, Size as KrillaSize, Transform};
 use krilla::image::Image as KrillaImage;
-use krilla::metadata::Metadata;
+use krilla::metadata::{Metadata, TextDirection as KrillaTextDirection};
 use krilla::num::NormalizedF32;
 use krilla::outline::{Outline, OutlineNode};
 use krilla::page::PageSettings;
 use krilla::paint::{Fill, FillRule, LineCap, LineJoin, Stroke, StrokeDash};
 use krilla::surface::Location;
+use krilla::tagging::{
+    Artifact, ArtifactType, ContentTag, Identifier, ListNumbering as KrillaListNumbering,
+    Node as TagNode, SpanTag, TableHeaderScope as KrillaTableHeaderScope, Tag as KrillaTag,
+    TagGroup, TagId, TagKind, TagTree,
+};
 use krilla::text::{Font, Glyph, GlyphId, Tag};
 use krilla::{Data, Document, SerializeSettings};
 use krilla_svg::{SurfaceExt, SvgSettings};
 use thiserror::Error;
 
-/// Document-level PDF metadata, bookmarks (outline), and named anchor destinations.
+/// Target PDF conformance / accessibility profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PdfStandard {
+    /// Standard untagged PDF 1.7 (default; fastest and smallest output).
+    #[default]
+    Standard,
+    /// Tagged PDF 1.7 with logical structure tree (`/StructTreeRoot`), XMP metadata,
+    /// and language/table/list/link semantics, without strict PDF/UA-1 error rejection.
+    Tagged,
+    /// Strict PDF/UA-1 (ISO 14289-1) validated by `krilla`'s `Accessibility::UA1` validator:
+    /// emits `pdfuaid:part=1` XMP metadata, `DisplayDocTitle=true`, `/MarkInfo`, `/Tabs /S`,
+    /// `/Outlines`, `/Lang`, and rejects non-compliant documents (e.g., missing `<title>` or
+    /// missing `alt` text on non-decorative figures).
+    PdfUa1,
+}
+
+impl PdfStandard {
+    /// Returns `true` when logical structure tagging is enabled (`Tagged` or `PdfUa1`).
+    #[must_use]
+    pub const fn enables_tagging(self) -> bool {
+        matches!(self, Self::Tagged | Self::PdfUa1)
+    }
+}
+
+/// Document-level PDF metadata, accessibility structure tree, bookmarks (outline),
+/// and named anchor destinations.
 #[derive(Debug, Clone, Default)]
 pub struct PdfDocumentMetadata {
     pub title: Option<String>,
+    /// Rich PDF & XMP metadata extracted from HTML `<head>`/`<html>` (plus optional overrides).
+    pub document_metadata: DocumentMetadata,
+    /// Target PDF conformance / accessibility standard.
+    pub standard: PdfStandard,
+    /// Explicitly emit XMP `/Metadata` stream even in [`PdfStandard::Standard`] mode.
+    pub xmp_metadata: bool,
+    /// Logical PDF structure tree built during layout (used when `standard.enables_tagging()`).
+    pub struct_tree: StructTree,
     pub bookmarks: Vec<BookmarkItem>,
     pub anchors: Vec<NamedAnchor>,
     /// Extra in-memory SFNT font binaries (from `Engine::register_font` or `@font-face`)
@@ -56,6 +99,8 @@ pub enum PdfError {
     },
     #[error("failed to load embedded font (id={font_id}, index={index})")]
     FontLoadFailed { font_id: u64, index: u32 },
+    #[error("PDF/UA validation failed: {}", .0.join("; "))]
+    Validation(Vec<String>),
     #[error("PDF serialization failed: {0}")]
     Serialization(String),
 }
@@ -123,23 +168,30 @@ pub fn emit_pdf_with_metadata(
         return Err(PdfError::EmptyDocument);
     }
 
+    let tagging_enabled = metadata.standard.enables_tagging();
+    let emit_xmp = tagging_enabled || metadata.xmp_metadata;
+    let configuration = match metadata.standard {
+        PdfStandard::Standard | PdfStandard::Tagged => Configuration::default(),
+        PdfStandard::PdfUa1 => ConfigurationBuilder::new()
+            .with_accessibility_validator(Accessibility::UA1)
+            .finish()
+            .map_err(|err| PdfError::Serialization(format!("{err:?}")))?,
+    };
+
     let settings = SerializeSettings {
         compress_content_streams: true,
-        xmp_metadata: false,
-        enable_tagging: false,
+        xmp_metadata: emit_xmp,
+        enable_tagging: tagging_enabled,
+        configuration,
         ..SerializeSettings::default()
     };
 
     let mut document = Document::new_with(settings);
-    if let Some(title) = &metadata.title
-        && !title.is_empty()
-    {
-        document.set_metadata(
-            Metadata::new()
-                .title(title.clone())
-                .producer(String::from("Charta")),
-        );
+    if let Some(krilla_meta) = build_krilla_metadata(metadata, emit_xmp) {
+        document.set_metadata(krilla_meta);
     }
+
+    let mut tag_collector = TagLeafCollector::new(tagging_enabled, metadata.struct_tree.nodes.len());
 
     let mut font_cache: HashMap<FontCacheKey, Font> = HashMap::new();
     let mut blob_hashes: HashMap<u64, u64> = HashMap::new();
@@ -162,7 +214,7 @@ pub fn emit_pdf_with_metadata(
 
         for cmd in &page_dl.commands {
             match cmd {
-                DrawCommand::FillRect { rect, color } => {
+                DrawCommand::FillRect { rect, color, tag } => {
                     if color.a == 0 {
                         continue;
                     }
@@ -177,19 +229,42 @@ pub fn emit_pdf_with_metadata(
                     let mut pb = PathBuilder::new();
                     pb.push_rect(krect);
                     if let Some(path) = pb.finish() {
+                        if tagging_enabled {
+                            surface.start_tagged(make_artifact_content_tag(*tag, Some(krect)));
+                        }
                         surface.set_fill(Some(make_fill(*color)));
                         surface.set_stroke(None);
                         surface.draw_path(&path);
+                        if tagging_enabled {
+                            surface.end_tagged();
+                        }
                     }
                 }
-                DrawCommand::FillRoundedRect { rect, radii, color } => {
+                DrawCommand::FillRoundedRect {
+                    rect,
+                    radii,
+                    color,
+                    tag,
+                } => {
                     if color.a == 0 {
                         continue;
                     }
                     if let Some(path) = build_rounded_rect_path(*rect, *radii) {
+                        if tagging_enabled {
+                            let krect = KrillaRect::from_xywh(
+                                rect.x.raw(),
+                                rect.y.raw(),
+                                rect.width.raw(),
+                                rect.height.raw(),
+                            );
+                            surface.start_tagged(make_artifact_content_tag(*tag, krect));
+                        }
                         surface.set_fill(Some(make_fill(*color)));
                         surface.set_stroke(None);
                         surface.draw_path(&path);
+                        if tagging_enabled {
+                            surface.end_tagged();
+                        }
                     }
                 }
                 DrawCommand::StrokeRoundedRect {
@@ -198,6 +273,7 @@ pub fn emit_pdf_with_metadata(
                     width,
                     style,
                     color,
+                    tag,
                 } => {
                     if color.a == 0
                         || width.raw() <= 0.0
@@ -206,9 +282,21 @@ pub fn emit_pdf_with_metadata(
                         continue;
                     }
                     if let Some(path) = build_rounded_rect_path(*rect, *radii) {
+                        if tagging_enabled {
+                            let krect = KrillaRect::from_xywh(
+                                rect.x.raw(),
+                                rect.y.raw(),
+                                rect.width.raw(),
+                                rect.height.raw(),
+                            );
+                            surface.start_tagged(make_artifact_content_tag(*tag, krect));
+                        }
                         surface.set_fill(None);
                         surface.set_stroke(Some(make_stroke(*color, width.raw(), *style)));
                         surface.draw_path(&path);
+                        if tagging_enabled {
+                            surface.end_tagged();
+                        }
                     }
                 }
                 DrawCommand::StrokeLine {
@@ -219,20 +307,30 @@ pub fn emit_pdf_with_metadata(
                     width,
                     style,
                     color,
+                    tag,
                 } => {
-                    if color.a == 0 || width.raw() <= 0.0 || matches!(*style, BorderStyle::None | BorderStyle::Hidden) {
+                    if color.a == 0
+                        || width.raw() <= 0.0
+                        || matches!(*style, BorderStyle::None | BorderStyle::Hidden)
+                    {
                         continue;
                     }
                     let mut pb = PathBuilder::new();
                     pb.move_to(x1.raw(), y1.raw());
                     pb.line_to(x2.raw(), y2.raw());
                     if let Some(path) = pb.finish() {
+                        if tagging_enabled {
+                            surface.start_tagged(make_artifact_content_tag(*tag, None));
+                        }
                         surface.set_fill(None);
                         surface.set_stroke(Some(make_stroke(*color, width.raw(), *style)));
                         surface.draw_path(&path);
+                        if tagging_enabled {
+                            surface.end_tagged();
+                        }
                     }
                 }
-                DrawCommand::DrawGlyphRun { x, y, run } => {
+                DrawCommand::DrawGlyphRun { x, y, run, tag } => {
                     if run.color.a == 0 || run.glyphs.is_empty() || run.font_size.raw() <= 0.0 {
                         continue;
                     }
@@ -253,6 +351,25 @@ pub fn emit_pdf_with_metadata(
                         })
                         .collect();
 
+                    if tagging_enabled {
+                        match *tag {
+                            FragmentTag::Artifact(kind) => {
+                                surface.start_tagged(ContentTag::Artifact(Artifact::with_kind(
+                                    map_artifact_kind_non_bg(kind),
+                                )));
+                            }
+                            FragmentTag::Struct(sid) => {
+                                let span_tag = make_span_tag(&metadata.struct_tree, sid);
+                                let ident = surface.start_tagged(ContentTag::Span(span_tag));
+                                tag_collector.push_content(Some(sid), ident);
+                            }
+                            FragmentTag::None => {
+                                let ident = surface.start_tagged(ContentTag::Span(SpanTag::empty()));
+                                tag_collector.push_content(None, ident);
+                            }
+                        }
+                    }
+
                     surface.set_fill(Some(make_fill(run.color)));
                     surface.set_stroke(None);
                     surface.draw_glyphs(
@@ -263,15 +380,45 @@ pub fn emit_pdf_with_metadata(
                         font_size,
                         false,
                     );
+
+                    if tagging_enabled {
+                        surface.end_tagged();
+                    }
                 }
                 DrawCommand::DrawImage {
                     rect,
                     clip_rect,
                     source,
+                    tag,
                 } => {
                     let Some(size) = KrillaSize::from_wh(rect.width.raw(), rect.height.raw()) else {
                         continue;
                     };
+
+                    if tagging_enabled {
+                        match *tag {
+                            FragmentTag::Artifact(kind) => {
+                                let krect = KrillaRect::from_xywh(
+                                    rect.x.raw(),
+                                    rect.y.raw(),
+                                    rect.width.raw(),
+                                    rect.height.raw(),
+                                );
+                                surface.start_tagged(make_artifact_content_tag(
+                                    FragmentTag::Artifact(kind),
+                                    krect,
+                                ));
+                            }
+                            FragmentTag::Struct(sid) => {
+                                let ident = surface.start_tagged(ContentTag::Other);
+                                tag_collector.push_content(Some(sid), ident);
+                            }
+                            FragmentTag::None => {
+                                let ident = surface.start_tagged(ContentTag::Other);
+                                tag_collector.push_content(None, ident);
+                            }
+                        }
+                    }
 
                     let mut pushed_clip = false;
                     if let Some(clip) = clip_rect
@@ -324,6 +471,10 @@ pub fn emit_pdf_with_metadata(
                     if pushed_clip {
                         surface.pop();
                     }
+
+                    if tagging_enabled {
+                        surface.end_tagged();
+                    }
                 }
             }
         }
@@ -353,11 +504,28 @@ pub fn emit_pdf_with_metadata(
                     )
                 }
             };
-            let annot = Annotation::new_link(
-                KrillaLinkAnnotation::new(krect, target),
-                link.alt_text.clone(),
-            );
-            page.add_annotation(annot);
+            let alt_text = link.alt_text.clone().filter(|s| !s.is_empty()).or_else(|| {
+                if tagging_enabled {
+                    Some(match &link.target {
+                        LinkTarget::Uri(uri) => uri.clone(),
+                        LinkTarget::Internal {
+                            anchor: Some(name), ..
+                        } => format!("Jump to {name}"),
+                        LinkTarget::Internal { page_index, .. } => {
+                            format!("Jump to page {}", page_index + 1)
+                        }
+                    })
+                } else {
+                    None
+                }
+            });
+            let annot = Annotation::new_link(KrillaLinkAnnotation::new(krect, target), alt_text);
+            if tagging_enabled {
+                let annot_ident = page.add_tagged_annotation(annot);
+                tag_collector.push_annotation(link.struct_node, annot_ident);
+            } else {
+                page.add_annotation(annot);
+            }
         }
 
         page.finish();
@@ -381,11 +549,505 @@ pub fn emit_pdf_with_metadata(
     // Build hierarchical PDF outline (bookmarks) from document-order heading levels.
     if let Some(outline) = build_pdf_outline(&metadata.bookmarks, page_count) {
         document.set_outline(outline);
+    } else if metadata.standard == PdfStandard::PdfUa1 {
+        document.set_outline(Outline::new());
     }
 
-    document
-        .finish()
-        .map_err(|err| PdfError::Serialization(format!("{err:?}")))
+    // Attach logical structure tree when tagging is enabled.
+    if tagging_enabled {
+        let doc_lang = metadata
+            .document_metadata
+            .language
+            .clone()
+            .or_else(|| metadata.struct_tree.lang.clone());
+        let tag_tree = build_krilla_tag_tree(&metadata.struct_tree, &tag_collector, doc_lang);
+        document.set_tag_tree(tag_tree);
+    }
+
+    document.finish().map_err(map_krilla_error)
+}
+
+fn build_krilla_metadata(metadata: &PdfDocumentMetadata, emit_xmp: bool) -> Option<Metadata> {
+    let doc = &metadata.document_metadata;
+    let title = doc
+        .title
+        .as_deref()
+        .or(metadata.title.as_deref())
+        .filter(|s| !s.is_empty());
+    let has_any = title.is_some()
+        || doc.description.is_some()
+        || !doc.authors.is_empty()
+        || !doc.keywords.is_empty()
+        || doc.language.is_some()
+        || doc.creator.is_some()
+        || doc.text_direction.is_some()
+        || emit_xmp;
+
+    if !has_any {
+        return None;
+    }
+
+    let mut meta = Metadata::new().producer(String::from("Charta"));
+    if let Some(t) = title {
+        meta = meta.title(t.to_owned());
+    }
+    if let Some(desc) = &doc.description
+        && !desc.is_empty()
+    {
+        meta = meta.description(desc.clone());
+    }
+    if !doc.authors.is_empty() {
+        meta = meta.authors(doc.authors.clone());
+    }
+    if !doc.keywords.is_empty() {
+        meta = meta.keywords(doc.keywords.clone());
+    }
+    if let Some(lang) = &doc.language
+        && !lang.is_empty()
+    {
+        meta = meta.language(lang.clone());
+    }
+    if let Some(creator) = &doc.creator
+        && !creator.is_empty()
+    {
+        meta = meta.creator(creator.clone());
+    } else if emit_xmp {
+        meta = meta.creator(String::from("Charta"));
+    }
+    if let Some(dir) = doc.text_direction {
+        meta = meta.text_direction(match dir {
+            LayoutTextDirection::LeftToRight => KrillaTextDirection::LeftToRight,
+            LayoutTextDirection::RightToLeft => KrillaTextDirection::RightToLeft,
+        });
+    }
+    Some(meta)
+}
+
+fn map_krilla_error(err: KrillaError) -> PdfError {
+    match err {
+        KrillaError::Validation(errors) => {
+            let messages = errors
+                .into_iter()
+                .map(|(v, _)| format_validation_error(&v))
+                .collect();
+            PdfError::Validation(messages)
+        }
+        other => PdfError::Serialization(format!("{other}")),
+    }
+}
+
+fn format_validation_error(err: &ValidationError) -> String {
+    match err {
+        ValidationError::NoDocumentTitle => {
+            String::from("missing document title (<title> or metadata.title)")
+        }
+        ValidationError::NoDocumentLanguage => {
+            String::from("missing document language (<html lang=\"...\"> or metadata.language)")
+        }
+        ValidationError::MissingAltText(_) => {
+            String::from("figure or formula is missing alternate text (alt/aria-label/<title>)")
+        }
+        ValidationError::MissingHeadingTitle => String::from("heading is missing a title"),
+        ValidationError::MissingDocumentOutline => String::from("document outline is missing"),
+        ValidationError::MissingAnnotationAltText(_) => {
+            String::from("link annotation is missing alternate text")
+        }
+        ValidationError::MissingTagging => String::from("document structure tagging is missing"),
+        ValidationError::ContainsNotDefGlyph(_, _, text) => {
+            format!("font is missing glyph (.notdef) for text {text:?}")
+        }
+        ValidationError::NoCodepointMapping(_, _, _) => {
+            String::from("glyph has no Unicode codepoint mapping")
+        }
+        ValidationError::InvalidCodepointMapping(_, _, ch, _) => {
+            format!("glyph maps to forbidden Unicode codepoint U+{:04X}", *ch as u32)
+        }
+        ValidationError::RestrictedLicense(_) => {
+            String::from("font license forbids embedding for universal accessibility")
+        }
+        other => format!("{other:?}"),
+    }
+}
+
+fn map_artifact_kind_non_bg(kind: ArtifactKind) -> ArtifactType {
+    match kind {
+        ArtifactKind::Header => ArtifactType::Header,
+        ArtifactKind::Footer => ArtifactType::Footer,
+        ArtifactKind::PageNumber => ArtifactType::PageNumber,
+        ArtifactKind::PaginationOther => ArtifactType::PaginationOther,
+        ArtifactKind::Layout | ArtifactKind::Background => ArtifactType::Layout,
+    }
+}
+
+fn make_artifact_content_tag(tag: FragmentTag, bbox: Option<KrillaRect>) -> ContentTag<'static> {
+    let artifact = match tag {
+        FragmentTag::Artifact(ArtifactKind::Background) => match bbox {
+            Some(rect) => Artifact::new(ArtifactType::Background, Some(rect)),
+            None => Artifact::with_kind(ArtifactType::Layout),
+        },
+        FragmentTag::Artifact(kind) => Artifact::with_kind(map_artifact_kind_non_bg(kind)),
+        FragmentTag::Struct(_) | FragmentTag::None => Artifact::with_kind(ArtifactType::Layout),
+    };
+    ContentTag::Artifact(artifact)
+}
+
+fn make_span_tag(struct_tree: &StructTree, sid: StructNodeId) -> SpanTag<'_> {
+    let Some(node) = struct_tree.get(sid) else {
+        return SpanTag::empty();
+    };
+    SpanTag::empty()
+        .with_lang(node.lang.as_deref())
+        .with_expanded(node.expanded.as_deref())
+        .with_actual_text(node.actual_text.as_deref())
+}
+
+/// Collects `krilla` content MCID & annotation `Identifier`s emitted across all pages
+/// while preserving exact paint/reading sequence numbers.
+struct TagLeafCollector {
+    next_seq: u64,
+    content_leaves: Vec<Vec<(u64, Identifier)>>,
+    annot_leaves: Vec<Vec<Identifier>>,
+    orphan_content: Vec<(u64, Identifier)>,
+    orphan_annots: Vec<Identifier>,
+}
+
+impl TagLeafCollector {
+    fn new(enabled: bool, struct_node_count: usize) -> Self {
+        if !enabled {
+            return Self {
+                next_seq: 0,
+                content_leaves: Vec::new(),
+                annot_leaves: Vec::new(),
+                orphan_content: Vec::new(),
+                orphan_annots: Vec::new(),
+            };
+        }
+        Self {
+            next_seq: 1,
+            content_leaves: vec![Vec::new(); struct_node_count],
+            annot_leaves: vec![Vec::new(); struct_node_count],
+            orphan_content: Vec::new(),
+            orphan_annots: Vec::new(),
+        }
+    }
+
+    fn push_content(&mut self, sid: Option<StructNodeId>, ident: Identifier) {
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        if let Some(id) = sid
+            && let Some(slot) = self.content_leaves.get_mut(id.index())
+        {
+            slot.push((seq, ident));
+        } else {
+            self.orphan_content.push((seq, ident));
+        }
+    }
+
+    fn push_annotation(&mut self, sid: Option<StructNodeId>, ident: Identifier) {
+        if let Some(id) = sid
+            && let Some(slot) = self.annot_leaves.get_mut(id.index())
+        {
+            slot.push(ident);
+        } else {
+            self.orphan_annots.push(ident);
+        }
+    }
+}
+
+fn build_krilla_tag_tree(
+    struct_tree: &StructTree,
+    collector: &TagLeafCollector,
+    doc_lang: Option<String>,
+) -> TagTree {
+    let mut tree = TagTree::new().with_lang(doc_lang.filter(|l| !l.is_empty()));
+
+    if let Some(root_id) = struct_tree.root() {
+        let n = struct_tree.nodes.len();
+        // Pass 1: mark every structure node that has at least one descendant leaf identifier.
+        let mut has_content = vec![false; n];
+        mark_surviving_nodes(struct_tree, collector, root_id, &mut has_content);
+
+        // Collect unique surviving element IDs so `TH`/`TD` `headers="..."` only references
+        // `TagId`s that actually appear in the serialized tree (and never duplicates an ID).
+        let mut seen_ids: HashSet<&str> = HashSet::new();
+        let mut assign_id = vec![false; n];
+        for (idx, node) in struct_tree.nodes.iter().enumerate() {
+            if has_content[idx]
+                && let Some(raw_id) = node.id.as_deref()
+                && !raw_id.is_empty()
+                && seen_ids.insert(raw_id)
+            {
+                assign_id[idx] = true;
+            }
+        }
+
+        // Pass 2: assemble root children directly into `TagTree` (krilla already wraps the root
+        // in a `Document` structure element).
+        let root_children = build_node_children(
+            struct_tree,
+            collector,
+            root_id,
+            &has_content,
+            &assign_id,
+            &seen_ids,
+        );
+        for (_, child) in root_children {
+            tree.push(child);
+        }
+    }
+
+    // Attach any untagged/orphan content leaves or annotations so every emitted `Identifier`
+    // has exactly one parent in the tag tree.
+    for (_, ident) in &collector.orphan_content {
+        let mut p = TagGroup::new(KrillaTag::P);
+        p.push(*ident);
+        tree.push(p);
+    }
+    for annot_ident in &collector.orphan_annots {
+        let mut link = TagGroup::new(KrillaTag::Link);
+        link.push(*annot_ident);
+        tree.push(link);
+    }
+
+    tree
+}
+
+fn mark_surviving_nodes(
+    struct_tree: &StructTree,
+    collector: &TagLeafCollector,
+    node_id: StructNodeId,
+    has_content: &mut [bool],
+) -> bool {
+    let idx = node_id.index();
+    let Some(node) = struct_tree.get(node_id) else {
+        return false;
+    };
+    let mut alive = !collector.content_leaves[idx].is_empty()
+        || !collector.annot_leaves[idx].is_empty();
+    for &child_id in &node.children {
+        if mark_surviving_nodes(struct_tree, collector, child_id, has_content) {
+            alive = true;
+        }
+    }
+    has_content[idx] = alive;
+    alive
+}
+
+fn build_node_children(
+    struct_tree: &StructTree,
+    collector: &TagLeafCollector,
+    node_id: StructNodeId,
+    has_content: &[bool],
+    assign_id: &[bool],
+    valid_ids: &HashSet<&str>,
+) -> Vec<(u64, TagNode)> {
+    let idx = node_id.index();
+    let Some(node) = struct_tree.get(node_id) else {
+        return Vec::new();
+    };
+
+    let mut ordered: Vec<(u64, TagNode)> = Vec::new();
+
+    // Link annotations go first inside their owning `Link` group per krilla/PDF/UA best practice.
+    for &annot_id in &collector.annot_leaves[idx] {
+        ordered.push((0, TagNode::Leaf(annot_id)));
+    }
+
+    // Direct content MCIDs owned by this node.
+    for &(seq, ident) in &collector.content_leaves[idx] {
+        ordered.push((seq, TagNode::Leaf(ident)));
+    }
+
+    // Surviving semantic child groups.
+    for &child_id in &node.children {
+        if !has_content[child_id.index()] {
+            continue;
+        }
+        if let Some((min_seq, group)) = build_tag_group(
+            struct_tree,
+            collector,
+            child_id,
+            has_content,
+            assign_id,
+            valid_ids,
+        ) {
+            ordered.push((min_seq, TagNode::Group(group)));
+        }
+    }
+
+    ordered.sort_by_key(|(seq, _)| *seq);
+    ordered
+}
+
+fn build_tag_group(
+    struct_tree: &StructTree,
+    collector: &TagLeafCollector,
+    node_id: StructNodeId,
+    has_content: &[bool],
+    assign_id: &[bool],
+    valid_ids: &HashSet<&str>,
+) -> Option<(u64, TagGroup)> {
+    let idx = node_id.index();
+    let node = struct_tree.get(node_id)?;
+    let children = build_node_children(
+        struct_tree,
+        collector,
+        node_id,
+        has_content,
+        assign_id,
+        valid_ids,
+    );
+    if children.is_empty() {
+        return None;
+    }
+
+    // Sort key in parent: earliest real content sequence number (ignoring seq=0 annotations if
+    // content exists, so `<a href="...">` sorts at its exact inline reading position).
+    let min_seq = children
+        .iter()
+        .filter(|(seq, _)| *seq > 0)
+        .map(|(seq, _)| *seq)
+        .min()
+        .unwrap_or(0);
+
+    let mut tag_kind = build_krilla_tag_kind(node, valid_ids);
+    if assign_id[idx]
+        && let Some(raw_id) = node.id.as_deref()
+    {
+        tag_kind.set_id(Some(TagId::from(raw_id.as_bytes().iter().copied())));
+    }
+    if let Some(lang) = &node.lang
+        && !lang.is_empty()
+    {
+        tag_kind.set_lang(Some(lang.clone()));
+    }
+    if let Some(expanded) = &node.expanded
+        && !expanded.is_empty()
+    {
+        tag_kind.set_expanded(Some(expanded.clone()));
+    }
+    if let Some(actual) = &node.actual_text
+        && !actual.is_empty()
+    {
+        tag_kind.set_actual_text(Some(actual.clone()));
+    }
+    // `Figure` already receives `alt_text` in its constructor; apply `aria-label` to others.
+    if !matches!(node.role, StructRole::Figure)
+        && let Some(alt) = &node.alt_text
+        && !alt.is_empty()
+    {
+        tag_kind.set_alt_text(Some(alt.clone()));
+    }
+
+    let mut group = TagGroup::new(tag_kind);
+    for (_, child) in children {
+        group.push(child);
+    }
+    Some((min_seq, group))
+}
+
+fn build_krilla_tag_kind(
+    node: &charta_layout::StructNode,
+    valid_ids: &HashSet<&str>,
+) -> TagKind {
+    match &node.role {
+        StructRole::Document | StructRole::Div => KrillaTag::Div.into(),
+        StructRole::Part => KrillaTag::Part.into(),
+        StructRole::Article => KrillaTag::Article.into(),
+        StructRole::Section => KrillaTag::Section.into(),
+        StructRole::Heading { level, title } => {
+            let nz = NonZeroU16::new(u16::from((*level).clamp(1, 6)))
+                .unwrap_or(NonZeroU16::MIN);
+            let title_opt = (!title.is_empty()).then(|| title.clone());
+            KrillaTag::Hn(nz, title_opt).into()
+        }
+        StructRole::Paragraph => KrillaTag::P.into(),
+        StructRole::BlockQuote => KrillaTag::BlockQuote.into(),
+        StructRole::Caption => KrillaTag::Caption.into(),
+        StructRole::List { numbering } => KrillaTag::L(map_list_numbering(*numbering)).into(),
+        StructRole::ListItem => KrillaTag::LI.into(),
+        StructRole::ListLabel => KrillaTag::Lbl.into(),
+        StructRole::ListBody => KrillaTag::LBody.into(),
+        StructRole::Table { summary } => KrillaTag::Table.with_summary(summary.clone()).into(),
+        StructRole::THead => KrillaTag::THead.into(),
+        StructRole::TBody => KrillaTag::TBody.into(),
+        StructRole::TFoot => KrillaTag::TFoot.into(),
+        StructRole::TR => KrillaTag::TR.into(),
+        StructRole::TH {
+            scope,
+            col_span,
+            row_span,
+            headers,
+        } => {
+            let mut tag = KrillaTag::TH(map_th_scope(*scope));
+            if *col_span > 1 {
+                tag = tag.with_col_span(NonZeroU32::new(*col_span));
+            }
+            if *row_span > 1 {
+                tag = tag.with_row_span(NonZeroU32::new(*row_span));
+            }
+            let valid_refs = collect_valid_header_ids(headers, valid_ids);
+            if !valid_refs.is_empty() {
+                tag = tag.with_headers(Some(valid_refs));
+            }
+            tag.into()
+        }
+        StructRole::TD {
+            col_span,
+            row_span,
+            headers,
+        } => {
+            let mut tag = KrillaTag::TD;
+            if *col_span > 1 {
+                tag = tag.with_col_span(NonZeroU32::new(*col_span));
+            }
+            if *row_span > 1 {
+                tag = tag.with_row_span(NonZeroU32::new(*row_span));
+            }
+            let valid_refs = collect_valid_header_ids(headers, valid_ids);
+            if !valid_refs.is_empty() {
+                tag = tag.with_headers(Some(valid_refs));
+            }
+            tag.into()
+        }
+        StructRole::Figure => KrillaTag::Figure(node.alt_text.clone()).into(),
+        StructRole::Code => KrillaTag::Code.into(),
+        StructRole::InlineQuote => KrillaTag::InlineQuote.into(),
+        StructRole::Strong => KrillaTag::Strong.into(),
+        StructRole::Em => KrillaTag::Em.into(),
+        StructRole::Span => KrillaTag::Span.into(),
+        StructRole::Link { .. } => KrillaTag::Link.into(),
+    }
+}
+
+fn collect_valid_header_ids(headers: &[String], valid_ids: &HashSet<&str>) -> Vec<TagId> {
+    headers
+        .iter()
+        .filter(|h| valid_ids.contains(h.as_str()))
+        .map(|h| TagId::from(h.as_bytes().iter().copied()))
+        .collect()
+}
+
+const fn map_list_numbering(n: LayoutListNumbering) -> KrillaListNumbering {
+    match n {
+        LayoutListNumbering::None => KrillaListNumbering::None,
+        LayoutListNumbering::Disc => KrillaListNumbering::Disc,
+        LayoutListNumbering::Circle => KrillaListNumbering::Circle,
+        LayoutListNumbering::Square => KrillaListNumbering::Square,
+        LayoutListNumbering::Decimal => KrillaListNumbering::Decimal,
+        LayoutListNumbering::LowerRoman => KrillaListNumbering::LowerRoman,
+        LayoutListNumbering::UpperRoman => KrillaListNumbering::UpperRoman,
+        LayoutListNumbering::LowerAlpha => KrillaListNumbering::LowerAlpha,
+        LayoutListNumbering::UpperAlpha => KrillaListNumbering::UpperAlpha,
+    }
+}
+
+const fn map_th_scope(s: LayoutTableHeaderScope) -> KrillaTableHeaderScope {
+    match s {
+        LayoutTableHeaderScope::Row => KrillaTableHeaderScope::Row,
+        LayoutTableHeaderScope::Column => KrillaTableHeaderScope::Column,
+        LayoutTableHeaderScope::Both => KrillaTableHeaderScope::Both,
+    }
 }
 
 fn build_pdf_outline(bookmarks: &[BookmarkItem], page_count: usize) -> Option<Outline> {
@@ -678,6 +1340,7 @@ mod tests {
                         height: Pt(40.0),
                     },
                     color: Color::rgb(37, 99, 235),
+                    tag: FragmentTag::None,
                 },
                 DrawCommand::FillRoundedRect {
                     rect: Rect {
@@ -688,6 +1351,7 @@ mod tests {
                     },
                     radii: CornerRadii::uniform(Pt(6.0)),
                     color: Color::rgb(241, 245, 249),
+                    tag: FragmentTag::None,
                 },
                 DrawCommand::StrokeRoundedRect {
                     rect: Rect {
@@ -700,6 +1364,7 @@ mod tests {
                     width: Pt(1.0),
                     style: BorderStyle::Solid,
                     color: Color::rgb(148, 163, 184),
+                    tag: FragmentTag::None,
                 },
                 DrawCommand::DrawImage {
                     rect: Rect {
@@ -712,6 +1377,7 @@ mod tests {
                     source: ImageSource::Svg(Arc::new(
                         br##"<svg xmlns="http://www.w3.org/2000/svg" width="120" height="60" viewBox="0 0 120 60"><rect x="4" y="4" width="112" height="52" rx="6" fill="#2563eb"/></svg>"##.to_vec(),
                     )),
+                    tag: FragmentTag::None,
                 },
                 DrawCommand::StrokeLine {
                     x1: Pt(36.0),
@@ -721,6 +1387,7 @@ mod tests {
                     width: Pt(1.5),
                     style: BorderStyle::Dashed,
                     color: Color::BLACK,
+                    tag: FragmentTag::None,
                 },
             ],
         };
@@ -756,6 +1423,7 @@ mod tests {
                     },
                     target: LinkTarget::Uri(String::from("https://charta.dev")),
                     alt_text: Some(String::from("Charta Website")),
+                    struct_node: None,
                 },
                 LinkAnnotation {
                     rect: Rect {
@@ -771,6 +1439,7 @@ mod tests {
                         anchor: Some(String::from("chapter-2")),
                     },
                     alt_text: None,
+                    struct_node: None,
                 },
             ],
         };

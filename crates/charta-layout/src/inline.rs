@@ -11,7 +11,7 @@ use parley::{
     TextStyle, WhiteSpaceCollapse,
 };
 
-use crate::{FontRef, ShapedGlyph, ShapedGlyphRun, ShapedLine};
+use crate::{FontRef, ShapedGlyph, ShapedGlyphRun, ShapedLine, StructNodeId};
 
 /// Brush payload attached to `parley` style spans.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -19,6 +19,8 @@ pub(crate) struct TextBrush {
     pub color: Color,
     /// `0` = no link; `n >= 1` indexes `link_table[n - 1]`.
     pub link_id: u32,
+    pub struct_node: Option<StructNodeId>,
+    pub link_struct_node: Option<StructNodeId>,
 }
 
 impl Default for TextBrush {
@@ -26,6 +28,8 @@ impl Default for TextBrush {
         Self {
             color: Color::BLACK,
             link_id: 0,
+            struct_node: None,
+            link_struct_node: None,
         }
     }
 }
@@ -39,6 +43,8 @@ pub(crate) enum InlineItem {
         style: ComputedStyle,
         preserve_whitespace: bool,
         link_href: Option<String>,
+        struct_node: Option<StructNodeId>,
+        link_struct_node: Option<StructNodeId>,
     },
     /// An explicit `<br>` hard line break.
     LineBreak { style: ComputedStyle },
@@ -72,7 +78,7 @@ impl PreparedInline {
         }
 
         let root_families = to_parley_families(&block_style.font_family);
-        let root_text_style = make_text_style(block_style, &root_families, false, 0);
+        let root_text_style = make_text_style(block_style, &root_families, false, 0, None, None);
 
         // `scale = 1.0`, `quantize = false`: PDF output is vector-space points, not pixel-snapped.
         let mut builder = layout_cx.tree_builder(font_cx, 1.0, false, &root_text_style);
@@ -85,6 +91,8 @@ impl PreparedInline {
                     style,
                     preserve_whitespace,
                     link_href,
+                    struct_node,
+                    link_struct_node,
                 } => {
                     if text.is_empty() {
                         continue;
@@ -100,7 +108,14 @@ impl PreparedInline {
                         0
                     };
                     let families = to_parley_families(&style.font_family);
-                    let span_style = make_text_style(style, &families, *preserve_whitespace, link_id);
+                    let span_style = make_text_style(
+                        style,
+                        &families,
+                        *preserve_whitespace,
+                        link_id,
+                        *struct_node,
+                        *link_struct_node,
+                    );
                     let transformed = apply_text_transform(text, style.text_transform);
                     builder.push_style_span(span_style);
                     builder.push_text(&transformed);
@@ -108,7 +123,8 @@ impl PreparedInline {
                 }
                 InlineItem::LineBreak { style } => {
                     let families = to_parley_families(&style.font_family);
-                    let mut span_style = make_text_style(style, &families, false, 0);
+                    let mut span_style =
+                        make_text_style(style, &families, false, 0, None, None);
                     span_style.white_space_collapse = WhiteSpaceCollapse::PreserveBreaks;
                     builder.push_style_span(span_style);
                     builder.push_text("\n");
@@ -189,6 +205,8 @@ fn make_text_style<'a>(
     families: &'a [FontFamilyName<'a>],
     preserve_whitespace: bool,
     link_id: u32,
+    struct_node: Option<StructNodeId>,
+    link_struct_node: Option<StructNodeId>,
 ) -> TextStyle<'a, 'static, TextBrush> {
     TextStyle {
         font_family: FontFamily::List(Cow::Borrowed(families)),
@@ -204,6 +222,8 @@ fn make_text_style<'a>(
         brush: TextBrush {
             color: style.color,
             link_id,
+            struct_node,
+            link_struct_node,
         },
         white_space_collapse: if preserve_whitespace {
             WhiteSpaceCollapse::Preserve
@@ -258,6 +278,8 @@ struct AtomEntry {
     style_index: u16,
     color: Color,
     link_id: u32,
+    struct_node: Option<StructNodeId>,
+    link_struct_node: Option<StructNodeId>,
     text_range: Range<usize>,
     glyphs: Vec<parley::Glyph>,
     advance: f32,
@@ -295,6 +317,7 @@ fn extract_shaped_lines(
     shaped_lines
 }
 
+#[allow(clippy::too_many_lines)]
 fn extract_run_groups(
     run: &parley::Run<'_, TextBrush>,
     text: &str,
@@ -329,10 +352,14 @@ fn extract_run_groups(
         let group_style = atom_entries[group_start].style_index;
         let group_color = atom_entries[group_start].color;
         let group_link_id = atom_entries[group_start].link_id;
+        let group_struct_node = atom_entries[group_start].struct_node;
+        let group_link_struct_node = atom_entries[group_start].link_struct_node;
         let mut group_end = group_start + 1;
         while group_end < atom_entries.len()
             && atom_entries[group_end].style_index == group_style
             && atom_entries[group_end].link_id == group_link_id
+            && atom_entries[group_end].struct_node == group_struct_node
+            && atom_entries[group_end].link_struct_node == group_link_struct_node
         {
             group_end += 1;
         }
@@ -403,6 +430,8 @@ fn extract_run_groups(
                     text: run_text,
                     glyphs: shaped_glyphs,
                     link_href,
+                    struct_node: group_struct_node,
+                    link_struct_node: group_link_struct_node,
                 });
             }
         }
@@ -425,6 +454,8 @@ fn merge_visual_atoms(
         let brush = cluster.style().brush;
         let color = brush.color;
         let link_id = brush.link_id;
+        let struct_node = brush.struct_node;
+        let link_struct_node = brush.link_struct_node;
         let mut byte_start = cluster.text_range().start;
         let mut byte_end = cluster.text_range().end;
         let mut glyphs: Vec<parley::Glyph> = cluster.glyphs().collect();
@@ -463,6 +494,8 @@ fn merge_visual_atoms(
             style_index,
             color,
             link_id,
+            struct_node,
+            link_struct_node,
             text_range: byte_start..byte_end,
             glyphs,
             advance: effective_advance,

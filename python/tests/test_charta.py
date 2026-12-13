@@ -150,3 +150,44 @@ def test_modern_css_vars_calc_and_font_face() -> None:
     pdf2 = HTML(string=html).write_pdf()
     assert_valid_pdf(pdf1)
     assert pdf1 == pdf2
+
+
+def test_pdf_ua1_and_tagged_metadata() -> None:
+    html = """<!DOCTYPE html>
+    <html lang="en-US">
+      <head>
+        <title>Accessible Python Invoice</title>
+        <meta name="author" content="Charta Python" />
+      </head>
+      <body>
+        <h1>Invoice #9001</h1>
+        <table>
+          <thead><tr><th>Item</th><th>Price</th></tr></thead>
+          <tbody><tr><td>Engine License</td><td>$499</td></tr></tbody>
+        </table>
+      </body>
+    </html>"""
+    pdf1 = HTML(string=html).write_pdf(pdf_standard="pdf/ua-1")
+    pdf2 = HTML(string=html).write_pdf(pdf_standard="ua1")
+    assert_valid_pdf(pdf1)
+    assert pdf1 == pdf2
+    assert b"pdfuaid:part>1</pdfuaid:part" in pdf1
+    assert b"/StructTreeRoot" in pdf1
+    assert b"/DisplayDocTitle true" in pdf1
+    assert b"Accessible Python Invoice" in pdf1
+
+    # Missing title in PDF/UA-1 raises ChartaError; override fixes it.
+    with pytest.raises(ChartaError, match="title"):
+        HTML(string="<p>No title</p>").write_pdf(pdf_standard="pdf/ua-1")
+
+    pdf_override = HTML(string="<p>No title</p>").write_pdf(
+        pdf_standard="pdf/ua-1",
+        title="Override Title",
+        language="en",
+        author="QA Bot",
+    )
+    assert_valid_pdf(pdf_override)
+    assert b"Override Title" in pdf_override
+
+    with pytest.raises(ValueError, match="unsupported pdf_standard"):
+        HTML(string="<p>Bad mode</p>").write_pdf(pdf_standard="pdf-x-99")

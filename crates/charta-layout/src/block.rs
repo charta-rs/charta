@@ -11,6 +11,7 @@ use charta_css::{
 use charta_dom::{Document, NodeData, NodeId};
 use parley::{FontContext as ParleyFontContext, LayoutContext};
 
+use crate::accessibility::{DomTagMap, build_struct_tree, extract_document_metadata};
 use crate::inline::{InlineItem, TextBrush, shape_inline_items};
 use crate::media::{
     ReplacedNode, build_img_node, build_svg_node, compute_object_fit, resolve_replaced_content_size,
@@ -28,8 +29,9 @@ use crate::taffy_layout::{
     measure_flex_grid_height, measure_flex_grid_min_start_height,
 };
 use crate::{
-    BookmarkItem, Fragment, FragmentKind, LayoutDocument, LayoutError, LayoutTimings, NamedAnchor,
-    PageFragment, Rect, ShapedLine, WorkerFontSync,
+    ArtifactKind, BookmarkItem, Fragment, FragmentKind, FragmentTag, LayoutDocument, LayoutError,
+    LayoutTimings, NamedAnchor, PageFragment, Rect, ShapedLine, StructNodeId, StructTree,
+    WorkerFontSync,
 };
 
 /// Resolved bookmark metadata attached to a layout node before pagination assigns page/y.
@@ -44,6 +46,7 @@ pub(crate) struct PendingBookmark {
 #[derive(Debug, Clone)]
 pub(crate) struct BlockNode {
     pub id: Option<String>,
+    pub tag: FragmentTag,
     pub style: ComputedStyle,
     pub is_hr: bool,
     pub string_sets: Vec<(String, String)>,
@@ -66,6 +69,7 @@ pub(crate) enum BlockChild {
     Inline {
         items: Vec<InlineItem>,
         style: ComputedStyle,
+        tag: FragmentTag,
         anchors: Vec<String>,
         string_sets: Vec<(String, String)>,
     },
@@ -115,9 +119,11 @@ pub(crate) fn build_block_tree(
     doc: &Document,
     style_tree: &StyleTree,
     base_dir: Option<&Path>,
+    tag_map: &DomTagMap,
 ) -> BlockNode {
     let start = doc.body().unwrap_or_else(|| doc.root());
     let root_style = style_tree.get(start).clone();
+    let root_tag = tag_map.tag_for(start);
     let mut children = Vec::new();
     let mut pending_inlines = Vec::new();
     let mut pending_anchors = Vec::new();
@@ -129,9 +135,11 @@ pub(crate) fn build_block_tree(
             style_tree,
             child_id,
             &root_style,
+            root_tag,
             false,
             base_dir,
             None,
+            tag_map,
             &mut pending_inlines,
             &mut pending_anchors,
             &mut pending_string_sets,
@@ -143,11 +151,13 @@ pub(crate) fn build_block_tree(
         &mut pending_anchors,
         &mut pending_string_sets,
         &root_style,
+        root_tag,
         &mut children,
     );
 
     BlockNode {
         id: doc.element(start).and_then(|el| el.id()).map(ToString::to_string),
+        tag: root_tag,
         style: root_style,
         is_hr: false,
         string_sets: Vec::new(),
@@ -162,9 +172,11 @@ fn collect_node(
     style_tree: &StyleTree,
     node_id: NodeId,
     container_style: &ComputedStyle,
+    container_tag: FragmentTag,
     preserve_ws: bool,
     base_dir: Option<&Path>,
     active_href: Option<&str>,
+    tag_map: &DomTagMap,
     pending_inlines: &mut Vec<InlineItem>,
     pending_anchors: &mut Vec<String>,
     pending_string_sets: &mut Vec<(String, String)>,
@@ -182,6 +194,7 @@ fn collect_node(
                     pending_anchors,
                     pending_string_sets,
                     container_style,
+                    container_tag,
                     out_children,
                 );
                 let mut block = build_block_element(
@@ -191,6 +204,7 @@ fn collect_node(
                     preserve_ws || el.tag.eq_ignore_ascii_case("pre"),
                     base_dir,
                     active_href,
+                    tag_map,
                 );
                 block.style.position = Position::Static;
                 out_children.push(BlockChild::RunningElement {
@@ -218,6 +232,7 @@ fn collect_node(
                     pending_anchors,
                     pending_string_sets,
                     container_style,
+                    container_tag,
                     out_children,
                 );
                 let mut hr_style = style.clone();
@@ -236,6 +251,7 @@ fn collect_node(
                 }
                 out_children.push(BlockChild::Block(BlockNode {
                     id: el.id().map(ToString::to_string),
+                    tag: FragmentTag::Artifact(ArtifactKind::Layout),
                     style: hr_style,
                     is_hr: true,
                     string_sets: Vec::new(),
@@ -250,9 +266,11 @@ fn collect_node(
                     pending_anchors,
                     pending_string_sets,
                     container_style,
+                    container_tag,
                     out_children,
                 );
-                if let Some(replaced) = build_img_node(doc, style_tree, node_id, base_dir, next_href)
+                if let Some(replaced) =
+                    build_img_node(doc, style_tree, node_id, base_dir, next_href, tag_map)
                 {
                     out_children.push(BlockChild::Replaced(replaced));
                 }
@@ -264,9 +282,12 @@ fn collect_node(
                     pending_anchors,
                     pending_string_sets,
                     container_style,
+                    container_tag,
                     out_children,
                 );
-                if let Some(replaced) = build_svg_node(doc, style_tree, node_id, next_href) {
+                if let Some(replaced) =
+                    build_svg_node(doc, style_tree, node_id, next_href, tag_map)
+                {
                     out_children.push(BlockChild::Replaced(replaced));
                 }
                 return;
@@ -285,9 +306,11 @@ fn collect_node(
                     doc,
                     style_tree,
                     node_id,
+                    container_tag,
                     child_preserve,
                     base_dir,
                     next_href,
+                    tag_map,
                     pending_inlines,
                     pending_anchors,
                     pending_string_sets,
@@ -299,6 +322,7 @@ fn collect_node(
                     pending_anchors,
                     pending_string_sets,
                     container_style,
+                    container_tag,
                     out_children,
                 );
                 let fg = build_flex_grid_node(
@@ -308,6 +332,7 @@ fn collect_node(
                     child_preserve,
                     base_dir,
                     next_href,
+                    tag_map,
                 );
                 out_children.push(BlockChild::FlexGrid(Box::new(fg)));
             } else if style.display == Display::Table {
@@ -316,6 +341,7 @@ fn collect_node(
                     pending_anchors,
                     pending_string_sets,
                     container_style,
+                    container_tag,
                     out_children,
                 );
                 let table = build_table_node(
@@ -325,6 +351,7 @@ fn collect_node(
                     child_preserve,
                     base_dir,
                     next_href,
+                    tag_map,
                 );
                 out_children.push(BlockChild::Table(table));
             } else {
@@ -333,6 +360,7 @@ fn collect_node(
                     pending_anchors,
                     pending_string_sets,
                     container_style,
+                    container_tag,
                     out_children,
                 );
                 let block = build_block_element(
@@ -342,17 +370,24 @@ fn collect_node(
                     child_preserve,
                     base_dir,
                     next_href,
+                    tag_map,
                 );
                 out_children.push(BlockChild::Block(block));
             }
         }
         NodeData::Text(raw) => {
             if !raw.is_empty() {
+                let struct_node = match tag_map.tag_for(node_id) {
+                    FragmentTag::Struct(sid) => Some(sid),
+                    _ => None,
+                };
                 pending_inlines.push(InlineItem::Text {
                     text: raw.clone(),
                     style: style.clone(),
                     preserve_whitespace: preserve_ws,
                     link_href: active_href.map(ToString::to_string),
+                    struct_node,
+                    link_struct_node: tag_map.link_node_for(node_id),
                 });
             }
         }
@@ -363,9 +398,11 @@ fn collect_node(
                     style_tree,
                     child_id,
                     container_style,
+                    container_tag,
                     preserve_ws,
                     base_dir,
                     active_href,
+                    tag_map,
                     pending_inlines,
                     pending_anchors,
                     pending_string_sets,
@@ -384,9 +421,11 @@ fn collect_inline_subtree(
     doc: &Document,
     style_tree: &StyleTree,
     elem_id: NodeId,
+    container_tag: FragmentTag,
     preserve_ws: bool,
     base_dir: Option<&Path>,
     active_href: Option<&str>,
+    tag_map: &DomTagMap,
     pending_inlines: &mut Vec<InlineItem>,
     pending_anchors: &mut Vec<String>,
     pending_string_sets: &mut Vec<(String, String)>,
@@ -399,9 +438,11 @@ fn collect_inline_subtree(
             style_tree,
             child_id,
             elem_style,
+            container_tag,
             preserve_ws,
             base_dir,
             active_href,
+            tag_map,
             pending_inlines,
             pending_anchors,
             pending_string_sets,
@@ -417,8 +458,10 @@ pub(crate) fn build_block_element(
     preserve_ws: bool,
     base_dir: Option<&Path>,
     active_href: Option<&str>,
+    tag_map: &DomTagMap,
 ) -> BlockNode {
     let style = style_tree.get(elem_id).clone();
+    let elem_tag = tag_map.tag_for(elem_id);
     let el = doc.element(elem_id);
     let next_href = if el.is_some_and(|e| e.tag.eq_ignore_ascii_case("a")) {
         el.and_then(|e| e.attr("href")).or(active_href)
@@ -436,6 +479,8 @@ pub(crate) fn build_block_element(
             style: style.clone(),
             preserve_whitespace: true,
             link_href: None,
+            struct_node: tag_map.list_label_for(elem_id),
+            link_struct_node: None,
         });
     }
 
@@ -445,9 +490,11 @@ pub(crate) fn build_block_element(
             style_tree,
             child_id,
             &style,
+            elem_tag,
             preserve_ws,
             base_dir,
             next_href,
+            tag_map,
             &mut pending_inlines,
             &mut pending_anchors,
             &mut pending_string_sets,
@@ -459,6 +506,7 @@ pub(crate) fn build_block_element(
         &mut pending_anchors,
         &mut pending_string_sets,
         &style,
+        elem_tag,
         &mut children,
     );
 
@@ -467,6 +515,7 @@ pub(crate) fn build_block_element(
 
     BlockNode {
         id: el.and_then(|e| e.id()).map(ToString::to_string),
+        tag: elem_tag,
         style,
         is_hr: false,
         string_sets,
@@ -480,6 +529,7 @@ fn flush_inlines(
     pending_anchors: &mut Vec<String>,
     pending_string_sets: &mut Vec<(String, String)>,
     block_style: &ComputedStyle,
+    block_tag: FragmentTag,
     out_children: &mut Vec<BlockChild>,
 ) {
     if pending.is_empty() && pending_anchors.is_empty() && pending_string_sets.is_empty() {
@@ -497,6 +547,7 @@ fn flush_inlines(
         out_children.push(BlockChild::Inline {
             items: std::mem::take(pending),
             style: block_style.clone(),
+            tag: block_tag,
             anchors: std::mem::take(pending_anchors),
             string_sets: std::mem::take(pending_string_sets),
         });
@@ -538,7 +589,7 @@ pub(crate) struct Paginator<'a> {
     pub(crate) anchors: Vec<NamedAnchor>,
     pub(crate) anchor_map: HashMap<String, (usize, Pt, Pt)>,
     pub(crate) bookmarks: Vec<BookmarkItem>,
-    pub(crate) explicit_links: Vec<(usize, Rect, String)>,
+    pub(crate) explicit_links: Vec<(usize, Rect, String, Option<StructNodeId>)>,
     pub(crate) timings: LayoutTimings,
 }
 
@@ -747,6 +798,7 @@ impl<'a> Paginator<'a> {
                         borders,
                         border_radius: radii,
                     },
+                    tag: FragmentTag::Artifact(ArtifactKind::Layout),
                 };
             }
 
@@ -774,6 +826,7 @@ impl<'a> Paginator<'a> {
                                 borders,
                                 border_radius: CornerRadii::default(),
                             },
+                            tag: FragmentTag::Artifact(ArtifactKind::Layout),
                         },
                     );
                 }
@@ -795,6 +848,7 @@ impl<'a> Paginator<'a> {
                             borders: Borders::default(),
                             border_radius: CornerRadii::default(),
                         },
+                        tag: FragmentTag::Artifact(ArtifactKind::Layout),
                     },
                 );
                 active.fragment_index = insert_idx;
@@ -871,6 +925,7 @@ impl<'a> Paginator<'a> {
                     borders,
                     border_radius: radii,
                 },
+                tag: FragmentTag::Artifact(ArtifactKind::Layout),
             };
         }
 
@@ -922,6 +977,7 @@ impl<'a> Paginator<'a> {
                     borders: Borders::default(),
                     border_radius: CornerRadii::default(),
                 },
+                tag: FragmentTag::Artifact(ArtifactKind::Layout),
             });
             active.fragment_index = frag_idx;
             active.slice_start_y = Pt::ZERO;
@@ -1128,6 +1184,7 @@ impl<'a> Paginator<'a> {
                 borders: Borders::default(),
                 border_radius: CornerRadii::default(),
             },
+            tag: FragmentTag::Artifact(ArtifactKind::Layout),
         });
         self.active_boxes.push(ActiveBox {
             x,
@@ -1181,6 +1238,7 @@ impl<'a> Paginator<'a> {
                     borders,
                     border_radius: radii,
                 },
+                tag: FragmentTag::Artifact(ArtifactKind::Layout),
             };
         }
     }
@@ -1220,8 +1278,12 @@ impl<'a> Paginator<'a> {
         if let Some(href) = &replaced.link_href
             && let Some(first_frag) = frags.first()
         {
-            self.explicit_links
-                .push((self.current_page_idx, first_frag.rect, href.clone()));
+            self.explicit_links.push((
+                self.current_page_idx,
+                first_frag.rect,
+                href.clone(),
+                replaced.link_struct_node,
+            ));
         }
         self.current_page_mut().fragments.extend(frags);
         self.cursor_y = Pt(self.cursor_y.raw() + total_h);
@@ -1343,21 +1405,31 @@ impl<'a> Paginator<'a> {
                 BlockChild::Inline {
                     items,
                     style,
+                    tag,
                     anchors,
                     string_sets,
                 } => {
-                    self.layout_inline_block(items, style, anchors, string_sets, cur_x, cur_w)?;
+                    self.layout_inline_block(
+                        items,
+                        style,
+                        *tag,
+                        anchors,
+                        string_sets,
+                        cur_x,
+                        cur_w,
+                    )?;
                 }
             }
         }
         Ok(())
     }
 
-    #[allow(clippy::too_many_lines)]
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
     fn layout_inline_block(
         &mut self,
         items: &[InlineItem],
         style: &ComputedStyle,
+        inline_tag: FragmentTag,
         anchors: &[String],
         string_sets: &[(String, String)],
         content_x: Pt,
@@ -1423,7 +1495,7 @@ impl<'a> Paginator<'a> {
                         );
                     }
                 }
-                self.place_lines(&lines[idx..], content_x, content_width);
+                self.place_lines(&lines[idx..], content_x, content_width, inline_tag);
                 break;
             }
 
@@ -1470,7 +1542,7 @@ impl<'a> Paginator<'a> {
                 recorded_meta = true;
             }
 
-            self.place_lines(&lines[idx..idx + take], content_x, content_width);
+            self.place_lines(&lines[idx..idx + take], content_x, content_width, inline_tag);
             idx += take;
             if idx < lines.len() {
                 self.new_page()?;
@@ -1480,7 +1552,13 @@ impl<'a> Paginator<'a> {
         Ok(())
     }
 
-    fn place_lines(&mut self, lines: &[ShapedLine], content_x: Pt, content_width: Pt) {
+    fn place_lines(
+        &mut self,
+        lines: &[ShapedLine],
+        content_x: Pt,
+        content_width: Pt,
+        tag: FragmentTag,
+    ) {
         let (_, origin_y) = self.content_origin();
         for line in lines {
             let line_y = Pt(origin_y.raw() + self.cursor_y.raw());
@@ -1495,6 +1573,7 @@ impl<'a> Paginator<'a> {
                     runs: line.runs.clone(),
                     baseline: line.baseline,
                 },
+                tag,
             });
             self.cursor_y = Pt(self.cursor_y.raw() + line.height.raw());
             self.page_has_content = true;
@@ -1651,6 +1730,7 @@ impl<'a> Paginator<'a> {
 }
 
 /// Executes full fragmentation-first layout on a parsed DOM and resolved [`StyleTree`].
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn layout_tree(
     doc: &Document,
     style_tree: &StyleTree,
@@ -1659,6 +1739,7 @@ pub(crate) fn layout_tree(
     max_pages: usize,
     max_nesting_depth: usize,
     base_dir: Option<&Path>,
+    enable_tagging: bool,
 ) -> Result<(LayoutDocument, LayoutTimings), LayoutError> {
     let total_start = Stopwatch::start();
     if doc.max_depth() > max_nesting_depth {
@@ -1666,17 +1747,17 @@ pub(crate) fn layout_tree(
             limit: max_nesting_depth,
         });
     }
-    let title = doc
-        .descendants(doc.root())
-        .find(|&id| {
-            doc.element(id)
-                .is_some_and(|el| el.tag.eq_ignore_ascii_case("title"))
-        })
-        .map(|id| collapse_ws(&doc.text_content(id)))
-        .filter(|t| !t.is_empty());
+    let metadata = extract_document_metadata(doc);
+    let title = metadata.title.clone();
+
+    let (struct_tree, tag_map) = if enable_tagging {
+        build_struct_tree(doc, style_tree, metadata.language.as_deref())
+    } else {
+        (StructTree::default(), DomTagMap::disabled())
+    };
 
     let t_block_tree = Stopwatch::start();
-    let root = build_block_tree(doc, style_tree, base_dir);
+    let root = build_block_tree(doc, style_tree, base_dir, &tag_map);
     let block_tree_us = t_block_tree.elapsed_us();
 
     let mut paginator = Paginator::new(style_tree, max_pages, font_cx, worker_sync)?;
@@ -1710,6 +1791,7 @@ pub(crate) fn layout_tree(
         &mut paginator.pages,
         &paginator.explicit_links,
         &paginator.anchor_map,
+        &struct_tree,
     );
     paginator.timings.links_us = t_links.elapsed_us();
     paginator.timings.total_us = total_start.elapsed_us();
@@ -1721,6 +1803,8 @@ pub(crate) fn layout_tree(
             bookmarks: paginator.bookmarks,
             anchors: paginator.anchors,
             title,
+            metadata,
+            struct_tree,
             custom_fonts: Vec::new(),
         },
         timings,
@@ -1837,6 +1921,7 @@ pub(crate) fn layout_replaced_unpaginated(
                 borders: style.borders,
                 border_radius: style.border_radius,
             },
+            tag: FragmentTag::Artifact(ArtifactKind::Layout),
         });
     }
 
@@ -1858,6 +1943,7 @@ pub(crate) fn layout_replaced_unpaginated(
             source: replaced.source.clone(),
             clip_rect,
         },
+        tag: replaced.tag,
     });
 
     (border_box_h, out)

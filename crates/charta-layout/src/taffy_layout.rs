@@ -27,6 +27,7 @@ use taffy::{
     TrackSizingFunction,
 };
 
+use crate::accessibility::DomTagMap;
 use crate::block::{
     BlockChild, BlockNode, Paginator, build_block_element, has_visible_box,
     layout_replaced_unpaginated, measure_replaced_intrinsic_widths,
@@ -38,7 +39,7 @@ use crate::table::{
     layout_unpaginated_table, measure_block_intrinsic_widths, measure_table_intrinsic_widths,
     translate_fragments,
 };
-use crate::{Fragment, FragmentKind, LayoutError, Rect};
+use crate::{ArtifactKind, Fragment, FragmentKind, FragmentTag, LayoutError, Rect};
 
 /// A CSS Flexbox or CSS Grid container node ready for `taffy` layout & fragmentation.
 #[derive(Debug, Clone)]
@@ -85,8 +86,10 @@ pub(crate) fn build_flex_grid_node(
     preserve_ws: bool,
     base_dir: Option<&Path>,
     active_href: Option<&str>,
+    tag_map: &DomTagMap,
 ) -> FlexGridNode {
     let style = style_tree.get(elem_id).clone();
+    let container_tag = tag_map.tag_for(elem_id);
     let el_data = doc.element(elem_id);
     let next_href = if el_data.is_some_and(|e| e.tag.eq_ignore_ascii_case("a")) {
         el_data.and_then(|e| e.attr("href")).or(active_href)
@@ -103,7 +106,7 @@ pub(crate) fn build_flex_grid_node(
                 if child_style.display == CssDisplay::None {
                     continue;
                 }
-                flush_anonymous_text_item(&mut pending_text, &style, &mut children);
+                flush_anonymous_text_item(&mut pending_text, &style, container_tag, &mut children);
                 let child_preserve = preserve_ws || el.tag.eq_ignore_ascii_case("pre");
                 let child_href = if el.tag.eq_ignore_ascii_case("a") {
                     el.attr("href").or(next_href)
@@ -113,12 +116,14 @@ pub(crate) fn build_flex_grid_node(
 
                 if el.tag.eq_ignore_ascii_case("img") {
                     if let Some(replaced) =
-                        build_img_node(doc, style_tree, child_id, base_dir, child_href)
+                        build_img_node(doc, style_tree, child_id, base_dir, child_href, tag_map)
                     {
                         children.push(FlexGridItem::Replaced(replaced));
                     }
                 } else if el.tag.eq_ignore_ascii_case("svg") {
-                    if let Some(replaced) = build_svg_node(doc, style_tree, child_id, child_href) {
+                    if let Some(replaced) =
+                        build_svg_node(doc, style_tree, child_id, child_href, tag_map)
+                    {
                         children.push(FlexGridItem::Replaced(replaced));
                     }
                 } else if is_flex_or_grid(child_style.display) {
@@ -129,6 +134,7 @@ pub(crate) fn build_flex_grid_node(
                         child_preserve,
                         base_dir,
                         child_href,
+                        tag_map,
                     );
                     children.push(FlexGridItem::FlexGrid(Box::new(nested)));
                 } else if child_style.display == CssDisplay::Table {
@@ -139,6 +145,7 @@ pub(crate) fn build_flex_grid_node(
                         child_preserve,
                         base_dir,
                         child_href,
+                        tag_map,
                     );
                     children.push(FlexGridItem::Table(table));
                 } else {
@@ -150,23 +157,30 @@ pub(crate) fn build_flex_grid_node(
                         child_preserve,
                         base_dir,
                         child_href,
+                        tag_map,
                     );
                     children.push(FlexGridItem::Block(block));
                 }
             }
             NodeData::Text(raw) if preserve_ws || !raw.trim().is_empty() => {
                 let text_style = style_tree.get(child_id).clone();
+                let struct_node = match tag_map.tag_for(child_id) {
+                    FragmentTag::Struct(sid) => Some(sid),
+                    _ => None,
+                };
                 pending_text.push(InlineItem::Text {
                     text: raw.clone(),
                     style: text_style,
                     preserve_whitespace: preserve_ws,
                     link_href: next_href.map(ToString::to_string),
+                    struct_node,
+                    link_struct_node: tag_map.link_node_for(child_id),
                 });
             }
             _ => {}
         }
     }
-    flush_anonymous_text_item(&mut pending_text, &style, &mut children);
+    flush_anonymous_text_item(&mut pending_text, &style, container_tag, &mut children);
 
     // Stable sort by CSS `order` property (default 0 preserves DOM order).
     children.sort_by_key(|item| item.style().order);
@@ -181,6 +195,7 @@ pub(crate) fn build_flex_grid_node(
 fn flush_anonymous_text_item(
     pending: &mut Vec<InlineItem>,
     container_style: &ComputedStyle,
+    container_tag: FragmentTag,
     out: &mut Vec<FlexGridItem>,
 ) {
     if pending.is_empty() {
@@ -212,6 +227,7 @@ fn flush_anonymous_text_item(
         anon_style.display = CssDisplay::Block;
         out.push(FlexGridItem::Block(BlockNode {
             id: None,
+            tag: container_tag,
             style: anon_style.clone(),
             is_hr: false,
             string_sets: Vec::new(),
@@ -219,6 +235,7 @@ fn flush_anonymous_text_item(
             children: vec![BlockChild::Inline {
                 items: std::mem::take(pending),
                 style: anon_style,
+                tag: container_tag,
                 anchors: Vec::new(),
                 string_sets: Vec::new(),
             }],
@@ -971,6 +988,7 @@ fn emit_taffy_node_unsplit_at(
                         borders: fg.style.borders,
                         border_radius: fg.style.border_radius,
                     },
+                    tag: FragmentTag::Artifact(ArtifactKind::Layout),
                 });
             }
             if let Ok(children) = tree.children(node_id) {
@@ -1003,6 +1021,7 @@ fn emit_taffy_node_unsplit_at(
                         borders: block.style.borders,
                         border_radius: block.style.border_radius,
                     },
+                    tag: FragmentTag::Artifact(ArtifactKind::Layout),
                 });
             }
             if !block.is_hr {
@@ -1043,6 +1062,7 @@ fn emit_taffy_node_unsplit_at(
                         borders: replaced.style.borders,
                         border_radius: replaced.style.border_radius,
                     },
+                    tag: FragmentTag::Artifact(ArtifactKind::Layout),
                 });
             }
             let content_rect = Rect {
@@ -1067,6 +1087,7 @@ fn emit_taffy_node_unsplit_at(
                     source: replaced.source.clone(),
                     clip_rect,
                 },
+                tag: replaced.tag,
             });
             let _ = layout_replaced_unpaginated;
         }

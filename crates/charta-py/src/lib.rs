@@ -7,9 +7,9 @@
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
-use charta::{RenderOptions, ResourceLimits};
+use charta::{PdfMetadata, PdfStandard, RenderOptions, ResourceLimits};
 use pyo3::create_exception;
-use pyo3::exceptions::PyRuntimeError;
+use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 
@@ -24,6 +24,26 @@ fn to_py_err(err: charta::ChartaError) -> PyErr {
     PyChartaError::new_err(err.to_string())
 }
 
+fn parse_pdf_standard(raw: Option<&str>) -> PyResult<PdfStandard> {
+    match raw.map(str::trim) {
+        None | Some("") => Ok(PdfStandard::Standard),
+        Some(s) if s.eq_ignore_ascii_case("standard") => Ok(PdfStandard::Standard),
+        Some(s) if s.eq_ignore_ascii_case("tagged") => Ok(PdfStandard::Tagged),
+        Some(s)
+            if s.eq_ignore_ascii_case("pdf/ua-1")
+                || s.eq_ignore_ascii_case("pdf-ua-1")
+                || s.eq_ignore_ascii_case("pdfua1")
+                || s.eq_ignore_ascii_case("ua1") =>
+        {
+            Ok(PdfStandard::PdfUa1)
+        }
+        Some(other) => Err(PyValueError::new_err(format!(
+            "unsupported pdf_standard {other:?}; expected 'standard', 'tagged', or 'pdf/ua-1'"
+        ))),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_options(
     base_limits: ResourceLimits,
     base_dir: Option<String>,
@@ -31,8 +51,21 @@ fn build_options(
     max_dom_nodes: Option<usize>,
     max_pages: Option<usize>,
     max_nesting_depth: Option<usize>,
-) -> RenderOptions {
-    RenderOptions {
+    pdf_standard: Option<String>,
+    title: Option<String>,
+    language: Option<String>,
+    author: Option<String>,
+    description: Option<String>,
+) -> PyResult<RenderOptions> {
+    let standard = parse_pdf_standard(pdf_standard.as_deref())?;
+    let mut metadata = PdfMetadata::default();
+    metadata.title = title;
+    metadata.language = language;
+    if let Some(a) = author.filter(|s| !s.is_empty()) {
+        metadata.authors.push(a);
+    }
+    metadata.description = description;
+    Ok(RenderOptions {
         limits: ResourceLimits {
             max_dom_nodes: max_dom_nodes.unwrap_or(base_limits.max_dom_nodes),
             max_pages: max_pages.unwrap_or(base_limits.max_pages),
@@ -40,8 +73,10 @@ fn build_options(
         },
         base_dir: base_dir.map(PathBuf::from),
         extra_stylesheets: stylesheets.unwrap_or_default(),
+        pdf_standard: standard,
+        metadata,
         ..RenderOptions::default()
-    }
+    })
 }
 
 /// Microsecond-resolution pipeline profile returned by `Engine.render_profiled`.
@@ -175,7 +210,7 @@ impl PyEngine {
     }
 
     /// Renders an HTML string into deterministic PDF bytes with the GIL released.
-    #[pyo3(signature = (html, *, base_dir = None, stylesheets = None, max_dom_nodes = None, max_pages = None, max_nesting_depth = None))]
+    #[pyo3(signature = (html, *, base_dir = None, stylesheets = None, max_dom_nodes = None, max_pages = None, max_nesting_depth = None, pdf_standard = None, title = None, language = None, author = None, description = None))]
     #[allow(clippy::too_many_arguments)]
     fn render<'py>(
         &self,
@@ -186,6 +221,11 @@ impl PyEngine {
         max_dom_nodes: Option<usize>,
         max_pages: Option<usize>,
         max_nesting_depth: Option<usize>,
+        pdf_standard: Option<String>,
+        title: Option<String>,
+        language: Option<String>,
+        author: Option<String>,
+        description: Option<String>,
     ) -> PyResult<Bound<'py, PyBytes>> {
         let opts = build_options(
             self.default_limits,
@@ -194,7 +234,12 @@ impl PyEngine {
             max_dom_nodes,
             max_pages,
             max_nesting_depth,
-        );
+            pdf_standard,
+            title,
+            language,
+            author,
+            description,
+        )?;
         let engine = Arc::clone(&self.inner);
         let pdf = py
             .detach(move || engine.render_html_with(html, &opts))
@@ -203,7 +248,7 @@ impl PyEngine {
     }
 
     /// Renders an HTML string and returns `(pdf_bytes, RenderProfile)` with the GIL released.
-    #[pyo3(signature = (html, *, base_dir = None, stylesheets = None, max_dom_nodes = None, max_pages = None, max_nesting_depth = None))]
+    #[pyo3(signature = (html, *, base_dir = None, stylesheets = None, max_dom_nodes = None, max_pages = None, max_nesting_depth = None, pdf_standard = None, title = None, language = None, author = None, description = None))]
     #[allow(clippy::too_many_arguments)]
     fn render_profiled<'py>(
         &self,
@@ -214,6 +259,11 @@ impl PyEngine {
         max_dom_nodes: Option<usize>,
         max_pages: Option<usize>,
         max_nesting_depth: Option<usize>,
+        pdf_standard: Option<String>,
+        title: Option<String>,
+        language: Option<String>,
+        author: Option<String>,
+        description: Option<String>,
     ) -> PyResult<(Bound<'py, PyBytes>, PyRenderProfile)> {
         let opts = build_options(
             self.default_limits,
@@ -222,7 +272,12 @@ impl PyEngine {
             max_dom_nodes,
             max_pages,
             max_nesting_depth,
-        );
+            pdf_standard,
+            title,
+            language,
+            author,
+            description,
+        )?;
         let engine = Arc::clone(&self.inner);
         let (pdf, profile) = py
             .detach(move || engine.render_html_profiled(html, &opts))
@@ -231,7 +286,7 @@ impl PyEngine {
     }
 
     /// Renders a batch of HTML strings in parallel across Rayon threads with the GIL released.
-    #[pyo3(signature = (htmls, *, base_dir = None, stylesheets = None, max_dom_nodes = None, max_pages = None, max_nesting_depth = None))]
+    #[pyo3(signature = (htmls, *, base_dir = None, stylesheets = None, max_dom_nodes = None, max_pages = None, max_nesting_depth = None, pdf_standard = None, title = None, language = None, author = None, description = None))]
     #[allow(clippy::too_many_arguments)]
     fn render_batch<'py>(
         &self,
@@ -242,6 +297,11 @@ impl PyEngine {
         max_dom_nodes: Option<usize>,
         max_pages: Option<usize>,
         max_nesting_depth: Option<usize>,
+        pdf_standard: Option<String>,
+        title: Option<String>,
+        language: Option<String>,
+        author: Option<String>,
+        description: Option<String>,
     ) -> PyResult<Vec<Bound<'py, PyBytes>>> {
         let opts = build_options(
             self.default_limits,
@@ -250,7 +310,12 @@ impl PyEngine {
             max_dom_nodes,
             max_pages,
             max_nesting_depth,
-        );
+            pdf_standard,
+            title,
+            language,
+            author,
+            description,
+        )?;
         let engine = Arc::clone(&self.inner);
         let results = py.detach(move || engine.render_batch(&htmls, &opts));
         let mut out = Vec::with_capacity(results.len());
@@ -264,7 +329,8 @@ impl PyEngine {
 
 /// One-shot helper using the shared process-wide Charta engine.
 #[pyfunction]
-#[pyo3(signature = (html, *, base_dir = None, stylesheets = None, max_dom_nodes = None, max_pages = None, max_nesting_depth = None))]
+#[pyo3(signature = (html, *, base_dir = None, stylesheets = None, max_dom_nodes = None, max_pages = None, max_nesting_depth = None, pdf_standard = None, title = None, language = None, author = None, description = None))]
+#[allow(clippy::too_many_arguments)]
 fn render<'py>(
     py: Python<'py>,
     html: &str,
@@ -273,6 +339,11 @@ fn render<'py>(
     max_dom_nodes: Option<usize>,
     max_pages: Option<usize>,
     max_nesting_depth: Option<usize>,
+    pdf_standard: Option<String>,
+    title: Option<String>,
+    language: Option<String>,
+    author: Option<String>,
+    description: Option<String>,
 ) -> PyResult<Bound<'py, PyBytes>> {
     let opts = build_options(
         ResourceLimits::default(),
@@ -281,7 +352,12 @@ fn render<'py>(
         max_dom_nodes,
         max_pages,
         max_nesting_depth,
-    );
+        pdf_standard,
+        title,
+        language,
+        author,
+        description,
+    )?;
     let pdf = py
         .detach(move || default_engine().render_html_with(html, &opts))
         .map_err(to_py_err)?;
@@ -290,7 +366,8 @@ fn render<'py>(
 
 /// One-shot profiled helper using the shared process-wide Charta engine.
 #[pyfunction]
-#[pyo3(signature = (html, *, base_dir = None, stylesheets = None, max_dom_nodes = None, max_pages = None, max_nesting_depth = None))]
+#[pyo3(signature = (html, *, base_dir = None, stylesheets = None, max_dom_nodes = None, max_pages = None, max_nesting_depth = None, pdf_standard = None, title = None, language = None, author = None, description = None))]
+#[allow(clippy::too_many_arguments)]
 fn render_profiled<'py>(
     py: Python<'py>,
     html: &str,
@@ -299,6 +376,11 @@ fn render_profiled<'py>(
     max_dom_nodes: Option<usize>,
     max_pages: Option<usize>,
     max_nesting_depth: Option<usize>,
+    pdf_standard: Option<String>,
+    title: Option<String>,
+    language: Option<String>,
+    author: Option<String>,
+    description: Option<String>,
 ) -> PyResult<(Bound<'py, PyBytes>, PyRenderProfile)> {
     let opts = build_options(
         ResourceLimits::default(),
@@ -307,7 +389,12 @@ fn render_profiled<'py>(
         max_dom_nodes,
         max_pages,
         max_nesting_depth,
-    );
+        pdf_standard,
+        title,
+        language,
+        author,
+        description,
+    )?;
     let (pdf, profile) = py
         .detach(move || default_engine().render_html_profiled(html, &opts))
         .map_err(to_py_err)?;
@@ -316,7 +403,8 @@ fn render_profiled<'py>(
 
 /// Parallel batch helper using the shared process-wide Charta engine.
 #[pyfunction]
-#[pyo3(signature = (htmls, *, base_dir = None, stylesheets = None, max_dom_nodes = None, max_pages = None, max_nesting_depth = None))]
+#[pyo3(signature = (htmls, *, base_dir = None, stylesheets = None, max_dom_nodes = None, max_pages = None, max_nesting_depth = None, pdf_standard = None, title = None, language = None, author = None, description = None))]
+#[allow(clippy::too_many_arguments)]
 fn render_batch<'py>(
     py: Python<'py>,
     htmls: Vec<String>,
@@ -325,6 +413,11 @@ fn render_batch<'py>(
     max_dom_nodes: Option<usize>,
     max_pages: Option<usize>,
     max_nesting_depth: Option<usize>,
+    pdf_standard: Option<String>,
+    title: Option<String>,
+    language: Option<String>,
+    author: Option<String>,
+    description: Option<String>,
 ) -> PyResult<Vec<Bound<'py, PyBytes>>> {
     let opts = build_options(
         ResourceLimits::default(),
@@ -333,7 +426,12 @@ fn render_batch<'py>(
         max_dom_nodes,
         max_pages,
         max_nesting_depth,
-    );
+        pdf_standard,
+        title,
+        language,
+        author,
+        description,
+    )?;
     let results = py.detach(move || default_engine().render_batch(&htmls, &opts));
     let mut out = Vec::with_capacity(results.len());
     for res in results {

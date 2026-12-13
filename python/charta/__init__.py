@@ -155,6 +155,11 @@ class HTML:
         max_dom_nodes: int | None = None,
         max_pages: int | None = None,
         max_nesting_depth: int | None = None,
+        pdf_standard: str | None = None,
+        title: str | None = None,
+        language: str | None = None,
+        author: str | None = None,
+        description: str | None = None,
     ) -> bytes: ...
 
     @overload
@@ -167,6 +172,11 @@ class HTML:
         max_dom_nodes: int | None = None,
         max_pages: int | None = None,
         max_nesting_depth: int | None = None,
+        pdf_standard: str | None = None,
+        title: str | None = None,
+        language: str | None = None,
+        author: str | None = None,
+        description: str | None = None,
     ) -> None: ...
 
     def write_pdf(
@@ -178,6 +188,11 @@ class HTML:
         max_dom_nodes: int | None = None,
         max_pages: int | None = None,
         max_nesting_depth: int | None = None,
+        pdf_standard: str | None = None,
+        title: str | None = None,
+        language: str | None = None,
+        author: str | None = None,
+        description: str | None = None,
     ) -> bytes | None:
         """Render the HTML document to PDF bytes, a file path, or a binary file-like object."""
         extra_css = _normalize_stylesheets(stylesheets)
@@ -189,6 +204,11 @@ class HTML:
                 max_dom_nodes=max_dom_nodes,
                 max_pages=max_pages,
                 max_nesting_depth=max_nesting_depth,
+                pdf_standard=pdf_standard,
+                title=title,
+                language=language,
+                author=author,
+                description=description,
             )
         else:
             pdf_bytes = render(
@@ -198,6 +218,11 @@ class HTML:
                 max_dom_nodes=max_dom_nodes,
                 max_pages=max_pages,
                 max_nesting_depth=max_nesting_depth,
+                pdf_standard=pdf_standard,
+                title=title,
+                language=language,
+                author=author,
+                description=description,
             )
 
         if target is None:
@@ -216,6 +241,11 @@ class HTML:
         max_dom_nodes: int | None = None,
         max_pages: int | None = None,
         max_nesting_depth: int | None = None,
+        pdf_standard: str | None = None,
+        title: str | None = None,
+        language: str | None = None,
+        author: str | None = None,
+        description: str | None = None,
     ) -> tuple[bytes, RenderProfile]:
         """Render the HTML document and return ``(pdf_bytes, RenderProfile)``."""
         extra_css = _normalize_stylesheets(stylesheets)
@@ -227,6 +257,11 @@ class HTML:
                 max_dom_nodes=max_dom_nodes,
                 max_pages=max_pages,
                 max_nesting_depth=max_nesting_depth,
+                pdf_standard=pdf_standard,
+                title=title,
+                language=language,
+                author=author,
+                description=description,
             )
         return render_profiled(
             self.html,
@@ -235,4 +270,9 @@ class HTML:
             max_dom_nodes=max_dom_nodes,
             max_pages=max_pages,
             max_nesting_depth=max_nesting_depth,
+            pdf_standard=pdf_standard,
+            title=title,
+            language=language,
+            author=author,
+            description=description,
         )

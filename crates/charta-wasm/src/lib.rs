@@ -10,7 +10,7 @@
 //! (`.ttf`, `.otf`, `.ttc`, `.woff`, or `.woff2`) via `registerFont` / `registerFontWithFamily`
 //! or embed `@font-face` `data:` URIs directly in CSS.
 
-use charta::{Edges, Engine, PageSize, RenderOptions, RenderProfile, ResourceLimits};
+use charta::{Edges, Engine, PageSize, PdfStandard, RenderOptions, RenderProfile, ResourceLimits};
 use charta_css::Pt;
 
 /// Core system-font-free engine state shared by both `js` and `raw-abi` entry points.
@@ -77,6 +77,28 @@ impl CoreWasmEngine {
             max_pages,
             max_nesting_depth,
         };
+    }
+
+    /// Configures target PDF conformance / accessibility standard (`Standard`, `Tagged`, or `PdfUa1`).
+    pub fn set_pdf_standard(&mut self, standard: PdfStandard) {
+        self.options.pdf_standard = standard;
+    }
+
+    /// Configures optional PDF/XMP document metadata overrides.
+    pub fn set_metadata(
+        &mut self,
+        title: Option<String>,
+        language: Option<String>,
+        description: Option<String>,
+        author: Option<String>,
+    ) {
+        self.options.metadata.title = title;
+        self.options.metadata.language = language;
+        self.options.metadata.description = description;
+        self.options.metadata.authors.clear();
+        if let Some(a) = author.filter(|s| !s.is_empty()) {
+            self.options.metadata.authors.push(a);
+        }
     }
 
     /// Renders HTML (plus optional extra CSS stylesheets) into deterministic PDF bytes and stats.
@@ -205,6 +227,44 @@ mod js_api {
         ) {
             self.inner
                 .set_limits(max_dom_nodes, max_pages, max_nesting_depth);
+        }
+
+        /// Sets the target PDF conformance standard (`"standard"`, `"tagged"`, or `"pdf/ua-1"`).
+        ///
+        /// # Errors
+        /// Throws a JS `Error` string if `standard` is not a recognized profile name.
+        #[wasm_bindgen(js_name = setPdfStandard)]
+        pub fn set_pdf_standard(&mut self, standard: &str) -> Result<(), JsValue> {
+            let trimmed = standard.trim();
+            let parsed = if trimmed.eq_ignore_ascii_case("standard") || trimmed.is_empty() {
+                super::PdfStandard::Standard
+            } else if trimmed.eq_ignore_ascii_case("tagged") {
+                super::PdfStandard::Tagged
+            } else if trimmed.eq_ignore_ascii_case("pdf/ua-1")
+                || trimmed.eq_ignore_ascii_case("pdf-ua-1")
+                || trimmed.eq_ignore_ascii_case("pdfua1")
+                || trimmed.eq_ignore_ascii_case("ua1")
+            {
+                super::PdfStandard::PdfUa1
+            } else {
+                return Err(JsValue::from_str(&format!(
+                    "unsupported pdf standard {standard:?}; expected 'standard', 'tagged', or 'pdf/ua-1'"
+                )));
+            };
+            self.inner.set_pdf_standard(parsed);
+            Ok(())
+        }
+
+        /// Sets optional PDF/XMP document metadata overrides (`title`, `language`, `description`, `author`).
+        #[wasm_bindgen(js_name = setMetadata)]
+        pub fn set_metadata(
+            &mut self,
+            title: Option<String>,
+            language: Option<String>,
+            description: Option<String>,
+            author: Option<String>,
+        ) {
+            self.inner.set_metadata(title, language, description, author);
         }
 
         /// Renders an HTML+CSS string into deterministic PDF bytes (`Uint8Array`).
@@ -412,6 +472,28 @@ mod raw_abi {
         engine.set_limits(max_dom_nodes, max_pages, max_nesting_depth);
     }
 
+    /// Sets target PDF standard on a [`CoreWasmEngine`] (`0` = Standard, `1` = Tagged, `2` = PDF/UA-1).
+    ///
+    /// # Safety
+    /// `engine` must be null or a live engine pointer.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn charta_engine_set_pdf_standard(
+        engine: *mut CoreWasmEngine,
+        standard_code: u32,
+    ) {
+        if engine.is_null() {
+            return;
+        }
+        // SAFETY: Validated non-null exclusive engine pointer.
+        let engine = unsafe { &mut *engine };
+        let standard = match standard_code {
+            1 => super::PdfStandard::Tagged,
+            2 => super::PdfStandard::PdfUa1,
+            _ => super::PdfStandard::Standard,
+        };
+        engine.set_pdf_standard(standard);
+    }
+
     /// Renders a UTF-8 HTML document into an opaque [`RawRenderResult`].
     ///
     /// # Safety
@@ -607,6 +689,35 @@ mod tests {
             charta_result_free(err_res);
             charta_engine_free(engine);
         }
+    }
+
+    #[test]
+    fn core_wasm_engine_supports_pdf_ua1_and_metadata() {
+        let mut engine = CoreWasmEngine::new();
+        engine.set_pdf_standard(PdfStandard::PdfUa1);
+        engine.set_metadata(
+            Some(String::from("WASM Accessible Doc")),
+            Some(String::from("en-US")),
+            Some(String::from("Generated in WebAssembly")),
+            Some(String::from("Charta")),
+        );
+        let (pdf1, _) = engine
+            .render_profiled(
+                "<div style='width:100pt;height:40pt;background:#1d4ed8;'></div>",
+                Vec::new(),
+            )
+            .unwrap();
+        let (pdf2, _) = engine
+            .render_profiled(
+                "<div style='width:100pt;height:40pt;background:#1d4ed8;'></div>",
+                Vec::new(),
+            )
+            .unwrap();
+        assert_eq!(pdf1, pdf2);
+        let lossy = String::from_utf8_lossy(&pdf1);
+        assert!(lossy.contains("pdfuaid:part>1</pdfuaid:part"));
+        assert!(lossy.contains("/StructTreeRoot"));
+        assert!(lossy.contains("WASM Accessible Doc"));
     }
 
     #[test]

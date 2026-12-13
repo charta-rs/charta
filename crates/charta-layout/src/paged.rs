@@ -16,10 +16,14 @@ use parley::{FontContext as ParleyFontContext, LayoutContext};
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 
+use crate::accessibility::mark_fragments_as_artifact;
 use crate::block::{BlockChild, BlockNode, has_visible_box};
 use crate::inline::{InlineItem, PreparedInline, TextBrush, shape_inline_items};
 use crate::table::{layout_unpaginated_children, measure_block_intrinsic_widths, translate_fragments};
-use crate::{Fragment, FragmentKind, LinkAnnotation, LinkTarget, PageFragment, Rect, WorkerFontSync};
+use crate::{
+    ArtifactKind, Fragment, FragmentKind, FragmentTag, LinkAnnotation, LinkTarget, PageFragment,
+    Rect, StructNodeId, StructRole, StructTree, WorkerFontSync,
+};
 
 /// One `string-set` assignment recorded on a specific physical page.
 #[derive(Debug, Clone)]
@@ -337,6 +341,7 @@ pub(crate) fn render_all_page_margin_boxes(
                             borders: charta_css::Borders::default(),
                             border_radius: charta_css::CornerRadii::default(),
                         },
+                        tag: FragmentTag::Artifact(ArtifactKind::Background),
                     },
                 );
             }
@@ -491,6 +496,7 @@ pub(crate) fn render_all_page_margin_boxes(
                         borders: charta_css::Borders::default(),
                         border_radius: charta_css::CornerRadii::default(),
                     },
+                    tag: FragmentTag::Artifact(ArtifactKind::Background),
                 },
             );
         }
@@ -554,6 +560,8 @@ fn prepare_margin_box<'a>(
         style: mb.style.clone(),
         preserve_whitespace: false,
         link_href: None,
+        struct_node: None,
+        link_struct_node: None,
     }];
     let prepared = PreparedInline::prepare(&inline_items, &mb.style, font_cx, layout_cx);
     let (min_w, max_w) = prepared.content_widths();
@@ -948,6 +956,8 @@ fn measure_margin_box_height(
                 style: style.clone(),
                 preserve_whitespace: false,
                 link_href: None,
+                struct_node: None,
+                link_struct_node: None,
             }];
             let lines = shape_inline_items(&items, style, Pt(content_w), font_cx, layout_cx);
             let h: f32 = lines.iter().map(|l| l.height.raw()).sum();
@@ -966,6 +976,27 @@ fn measure_margin_box_height(
     }
 }
 
+fn margin_box_artifact_kind(kind: MarginBoxKind) -> ArtifactKind {
+    match kind {
+        MarginBoxKind::TopLeftCorner
+        | MarginBoxKind::TopLeft
+        | MarginBoxKind::TopCenter
+        | MarginBoxKind::TopRight
+        | MarginBoxKind::TopRightCorner => ArtifactKind::Header,
+        MarginBoxKind::BottomLeftCorner
+        | MarginBoxKind::BottomLeft
+        | MarginBoxKind::BottomCenter
+        | MarginBoxKind::BottomRight
+        | MarginBoxKind::BottomRightCorner => ArtifactKind::Footer,
+        MarginBoxKind::LeftTop
+        | MarginBoxKind::LeftMiddle
+        | MarginBoxKind::LeftBottom
+        | MarginBoxKind::RightTop
+        | MarginBoxKind::RightMiddle
+        | MarginBoxKind::RightBottom => ArtifactKind::PaginationOther,
+    }
+}
+
 fn render_margin_box_into(
     prep: &PreparedMarginBox<'_>,
     outer_rect: Rect,
@@ -973,6 +1004,8 @@ fn render_margin_box_into(
     layout_cx: &mut LayoutContext<TextBrush>,
     out: &mut Vec<Fragment>,
 ) {
+    let artifact_kind = margin_box_artifact_kind(prep.mb.kind);
+    let artifact_tag = FragmentTag::Artifact(artifact_kind);
     let style = &prep.mb.style;
     let bw = style.borders.widths();
 
@@ -994,6 +1027,7 @@ fn render_margin_box_into(
                 borders: style.borders,
                 border_radius: style.border_radius,
             },
+            tag: artifact_tag,
         });
     }
 
@@ -1018,6 +1052,8 @@ fn render_margin_box_into(
                 style: style.clone(),
                 preserve_whitespace: false,
                 link_href: None,
+                struct_node: None,
+                link_struct_node: None,
             }];
             let lines = shape_inline_items(&items, style, content_w, font_cx, layout_cx);
             if lines.is_empty() {
@@ -1038,6 +1074,7 @@ fn render_margin_box_into(
                         runs: line.runs,
                         baseline: line.baseline,
                     },
+                    tag: artifact_tag,
                 });
                 cursor_y += line.height.raw();
             }
@@ -1052,6 +1089,7 @@ fn render_margin_box_into(
             );
             let offset_y = vertical_align_offset(style.vertical_align, content_h, inner_h);
             translate_fragments(&mut frags, 0.0, content_y + offset_y);
+            mark_fragments_as_artifact(&mut frags, artifact_kind);
             out.extend(frags);
         }
     }
@@ -1070,24 +1108,30 @@ fn vertical_align_offset(align: VerticalAlign, container_h: f32, content_h: f32)
 /// resolving `#id` fragment targets against `anchor_map` into internal PDF destinations.
 pub(crate) fn extract_page_links_and_resolve(
     pages: &mut [PageFragment],
-    explicit_links: &[(usize, Rect, String)],
+    explicit_links: &[(usize, Rect, String, Option<StructNodeId>)],
     anchor_map: &HashMap<String, (usize, Pt, Pt)>,
+    struct_tree: &StructTree,
 ) {
     for (page_idx, page) in pages.iter_mut().enumerate() {
         for frag in &page.fragments {
             if let FragmentKind::TextLine { runs, .. } = &frag.kind {
-                // Merge adjacent runs on the same line that share an identical `href`.
-                let mut current: Option<(String, f32, f32)> = None;
+                // Merge adjacent runs on the same line that share an identical `(href, link_struct_node)`.
+                let mut current: Option<(String, Option<StructNodeId>, String, f32, f32)> = None;
                 for run in runs {
                     if let Some(href) = &run.link_href {
                         let rx0 = frag.rect.x.raw() + run.x_offset.raw();
                         let rx1 = rx0 + run.advance.raw();
                         match &mut current {
-                            Some((cur_href, _x0, x1)) if cur_href == href => {
+                            Some((cur_href, cur_sn, cur_text, _x0, x1))
+                                if cur_href == href && *cur_sn == run.link_struct_node =>
+                            {
                                 *x1 = x1.max(rx1);
+                                cur_text.push_str(&run.text);
                             }
                             other => {
-                                if let Some((prev_href, px0, px1)) = other.take() {
+                                if let Some((prev_href, prev_sn, prev_text, px0, px1)) =
+                                    other.take()
+                                {
                                     push_resolved_link(
                                         &mut page.links,
                                         Rect {
@@ -1097,13 +1141,22 @@ pub(crate) fn extract_page_links_and_resolve(
                                             height: frag.rect.height,
                                         },
                                         &prev_href,
+                                        prev_sn,
+                                        Some(&prev_text),
                                         anchor_map,
+                                        struct_tree,
                                     );
                                 }
-                                *other = Some((href.clone(), rx0, rx1));
+                                *other = Some((
+                                    href.clone(),
+                                    run.link_struct_node,
+                                    run.text.clone(),
+                                    rx0,
+                                    rx1,
+                                ));
                             }
                         }
-                    } else if let Some((prev_href, px0, px1)) = current.take() {
+                    } else if let Some((prev_href, prev_sn, prev_text, px0, px1)) = current.take() {
                         push_resolved_link(
                             &mut page.links,
                             Rect {
@@ -1113,11 +1166,14 @@ pub(crate) fn extract_page_links_and_resolve(
                                 height: frag.rect.height,
                             },
                             &prev_href,
+                            prev_sn,
+                            Some(&prev_text),
                             anchor_map,
+                            struct_tree,
                         );
                     }
                 }
-                if let Some((prev_href, px0, px1)) = current {
+                if let Some((prev_href, prev_sn, prev_text, px0, px1)) = current {
                     push_resolved_link(
                         &mut page.links,
                         Rect {
@@ -1127,15 +1183,26 @@ pub(crate) fn extract_page_links_and_resolve(
                             height: frag.rect.height,
                         },
                         &prev_href,
+                        prev_sn,
+                        Some(&prev_text),
                         anchor_map,
+                        struct_tree,
                     );
                 }
             }
         }
 
-        for (p_idx, rect, href) in explicit_links {
+        for (p_idx, rect, href, struct_node) in explicit_links {
             if *p_idx == page_idx {
-                push_resolved_link(&mut page.links, *rect, href, anchor_map);
+                push_resolved_link(
+                    &mut page.links,
+                    *rect,
+                    href,
+                    *struct_node,
+                    None,
+                    anchor_map,
+                    struct_tree,
+                );
             }
         }
     }
@@ -1145,12 +1212,27 @@ fn push_resolved_link(
     out: &mut Vec<LinkAnnotation>,
     rect: Rect,
     href: &str,
+    struct_node: Option<StructNodeId>,
+    fallback_text: Option<&str>,
     anchor_map: &HashMap<String, (usize, Pt, Pt)>,
+    struct_tree: &StructTree,
 ) {
     let trimmed = href.trim();
     if trimmed.is_empty() || rect.width.raw() <= 0.0 || rect.height.raw() <= 0.0 {
         return;
     }
+
+    let resolved_alt = struct_node
+        .and_then(|sid| struct_tree.get(sid))
+        .and_then(|node| match &node.role {
+            StructRole::Link { alt_text, .. } if !alt_text.is_empty() => Some(alt_text.clone()),
+            _ => None,
+        })
+        .or_else(|| {
+            fallback_text
+                .map(collapse_ws)
+                .filter(|t| !t.is_empty())
+        });
 
     if let Some(fragment_id) = trimmed.strip_prefix('#') {
         if let Some(&(target_page, tx, ty)) = anchor_map.get(fragment_id) {
@@ -1162,14 +1244,16 @@ fn push_resolved_link(
                     y: ty,
                     anchor: Some(fragment_id.to_owned()),
                 },
-                alt_text: None,
+                alt_text: resolved_alt.or_else(|| Some(format!("Jump to {fragment_id}"))),
+                struct_node,
             });
         }
     } else {
         out.push(LinkAnnotation {
             rect,
             target: LinkTarget::Uri(trimmed.to_owned()),
-            alt_text: Some(trimmed.to_owned()),
+            alt_text: resolved_alt.or_else(|| Some(trimmed.to_owned())),
+            struct_node,
         });
     }
 }

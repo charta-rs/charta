@@ -5,7 +5,8 @@
 
 use charta_css::{BorderSide, BorderStyle, Borders, Color, CornerRadii, PageSize, Pt};
 use charta_layout::{
-    FragmentKind, ImageSource, LayoutDocument, LinkAnnotation, PageFragment, Rect, ShapedGlyphRun,
+    FragmentKind, FragmentTag, ImageSource, LayoutDocument, LinkAnnotation, PageFragment, Rect,
+    ShapedGlyphRun,
 };
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
@@ -14,12 +15,17 @@ use rayon::prelude::*;
 #[derive(Debug, Clone, PartialEq)]
 pub enum DrawCommand {
     /// Solid axis-aligned rectangle fill.
-    FillRect { rect: Rect, color: Color },
+    FillRect {
+        rect: Rect,
+        color: Color,
+        tag: FragmentTag,
+    },
     /// Solid rounded rectangle fill.
     FillRoundedRect {
         rect: Rect,
         radii: CornerRadii,
         color: Color,
+        tag: FragmentTag,
     },
     /// Stroked rounded rectangle border (for uniform borders with `border-radius`).
     StrokeRoundedRect {
@@ -28,6 +34,7 @@ pub enum DrawCommand {
         width: Pt,
         style: BorderStyle,
         color: Color,
+        tag: FragmentTag,
     },
     /// Stroked straight line segment (used for dashed/dotted borders and rules).
     StrokeLine {
@@ -38,18 +45,21 @@ pub enum DrawCommand {
         width: Pt,
         style: BorderStyle,
         color: Color,
+        tag: FragmentTag,
     },
     /// Shaped OpenType glyph run positioned at its baseline origin `(x, y)`.
     DrawGlyphRun {
         x: Pt,
         y: Pt,
         run: ShapedGlyphRun,
+        tag: FragmentTag,
     },
     /// Raster PNG/JPEG image or inline vector SVG drawn into `rect` (optionally clipped).
     DrawImage {
         rect: Rect,
         clip_rect: Option<Rect>,
         source: ImageSource,
+        tag: FragmentTag,
     },
 }
 
@@ -82,24 +92,37 @@ pub fn paint_page(page: &PageFragment) -> PageDisplayList {
                         commands.push(DrawCommand::FillRect {
                             rect: fragment.rect,
                             color: *background,
+                            tag: fragment.tag,
                         });
                     } else {
                         commands.push(DrawCommand::FillRoundedRect {
                             rect: fragment.rect,
                             radii: *border_radius,
                             color: *background,
+                            tag: fragment.tag,
                         });
                     }
                 }
-                emit_box_borders(fragment.rect, *borders, *border_radius, &mut commands);
+                emit_box_borders(
+                    fragment.rect,
+                    *borders,
+                    *border_radius,
+                    fragment.tag,
+                    &mut commands,
+                );
             }
             FragmentKind::TextLine { runs, .. } => {
                 for run in runs {
                     if run.color.a > 0 && !run.glyphs.is_empty() {
+                        let cmd_tag = match fragment.tag {
+                            FragmentTag::Artifact(kind) => FragmentTag::Artifact(kind),
+                            other => run.struct_node.map_or(other, FragmentTag::Struct),
+                        };
                         commands.push(DrawCommand::DrawGlyphRun {
                             x: Pt(fragment.rect.x.raw() + run.x_offset.raw()),
                             y: Pt(fragment.rect.y.raw() + run.baseline_offset.raw()),
                             run: run.clone(),
+                            tag: cmd_tag,
                         });
                     }
                 }
@@ -110,6 +133,7 @@ pub fn paint_page(page: &PageFragment) -> PageDisplayList {
                         rect: fragment.rect,
                         clip_rect: *clip_rect,
                         source: source.clone(),
+                        tag: fragment.tag,
                     });
                 }
             }
@@ -144,6 +168,7 @@ fn emit_box_borders(
     rect: Rect,
     borders: Borders,
     radii: CornerRadii,
+    tag: FragmentTag,
     out: &mut Vec<DrawCommand>,
 ) {
     if !radii.is_zero()
@@ -177,14 +202,15 @@ fn emit_box_borders(
                 width: Pt(bw),
                 style: side.style,
                 color: side.color,
+                tag,
             });
             return;
         }
     }
-    emit_borders(rect, borders, out);
+    emit_borders(rect, borders, tag, out);
 }
 
-fn emit_borders(rect: Rect, borders: Borders, out: &mut Vec<DrawCommand>) {
+fn emit_borders(rect: Rect, borders: Borders, tag: FragmentTag, out: &mut Vec<DrawCommand>) {
     let x = rect.x.raw();
     let y = rect.y.raw();
     let w = rect.width.raw();
@@ -194,10 +220,10 @@ fn emit_borders(rect: Rect, borders: Borders, out: &mut Vec<DrawCommand>) {
         return;
     }
 
-    emit_horizontal_border(x, y, w, borders.top, true, out);
-    emit_horizontal_border(x, y + h, w, borders.bottom, false, out);
-    emit_vertical_border(x, y, h, borders.left, true, out);
-    emit_vertical_border(x + w, y, h, borders.right, false, out);
+    emit_horizontal_border(x, y, w, borders.top, true, tag, out);
+    emit_horizontal_border(x, y + h, w, borders.bottom, false, tag, out);
+    emit_vertical_border(x, y, h, borders.left, true, tag, out);
+    emit_vertical_border(x + w, y, h, borders.right, false, tag, out);
 }
 
 fn emit_horizontal_border(
@@ -206,6 +232,7 @@ fn emit_horizontal_border(
     length: f32,
     side: BorderSide,
     inward_down: bool,
+    tag: FragmentTag,
     out: &mut Vec<DrawCommand>,
 ) {
     let bw = side.effective_width().raw();
@@ -226,6 +253,7 @@ fn emit_horizontal_border(
                     height: Pt(bw),
                 },
                 color: side.color,
+                tag,
             });
         }
         BorderStyle::Double => {
@@ -239,6 +267,7 @@ fn emit_horizontal_border(
                         height: Pt(stripe),
                     },
                     color: side.color,
+                    tag,
                 });
                 out.push(DrawCommand::FillRect {
                     rect: Rect {
@@ -248,6 +277,7 @@ fn emit_horizontal_border(
                         height: Pt(stripe),
                     },
                     color: side.color,
+                    tag,
                 });
             } else {
                 out.push(DrawCommand::FillRect {
@@ -258,6 +288,7 @@ fn emit_horizontal_border(
                         height: Pt(bw),
                     },
                     color: side.color,
+                    tag,
                 });
             }
         }
@@ -271,6 +302,7 @@ fn emit_horizontal_border(
                 width: Pt(bw),
                 style: side.style,
                 color: side.color,
+                tag,
             });
         }
     }
@@ -282,6 +314,7 @@ fn emit_vertical_border(
     length: f32,
     side: BorderSide,
     inward_right: bool,
+    tag: FragmentTag,
     out: &mut Vec<DrawCommand>,
 ) {
     let bw = side.effective_width().raw();
@@ -302,6 +335,7 @@ fn emit_vertical_border(
                     height: Pt(length),
                 },
                 color: side.color,
+                tag,
             });
         }
         BorderStyle::Double => {
@@ -315,6 +349,7 @@ fn emit_vertical_border(
                         height: Pt(length),
                     },
                     color: side.color,
+                    tag,
                 });
                 out.push(DrawCommand::FillRect {
                     rect: Rect {
@@ -324,6 +359,7 @@ fn emit_vertical_border(
                         height: Pt(length),
                     },
                     color: side.color,
+                    tag,
                 });
             } else {
                 out.push(DrawCommand::FillRect {
@@ -334,6 +370,7 @@ fn emit_vertical_border(
                         height: Pt(length),
                     },
                     color: side.color,
+                    tag,
                 });
             }
         }
@@ -347,6 +384,7 @@ fn emit_vertical_border(
                 width: Pt(bw),
                 style: side.style,
                 color: side.color,
+                tag,
             });
         }
     }
@@ -395,6 +433,7 @@ mod tests {
                     },
                     border_radius: CornerRadii::default(),
                 },
+                tag: FragmentTag::None,
             }],
         };
 

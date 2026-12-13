@@ -14,7 +14,8 @@ use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
 use charta_css::{BoxSizing, ComputedStyle, ObjectFit, Pt, SizeValue, StyleTree};
 use charta_dom::{Document, NodeId};
 
-use crate::Rect;
+use crate::accessibility::DomTagMap;
+use crate::{FragmentTag, Rect, StructNodeId};
 
 /// Defensive maximum size for a single raster/SVG image asset (64 MiB).
 const MAX_IMAGE_BYTES: usize = 64 * 1024 * 1024;
@@ -38,6 +39,8 @@ pub enum ImageSource {
 pub(crate) struct ReplacedNode {
     pub id: Option<String>,
     pub link_href: Option<String>,
+    pub link_struct_node: Option<StructNodeId>,
+    pub tag: FragmentTag,
     pub style: ComputedStyle,
     pub source: ImageSource,
     pub natural_width: Pt,
@@ -54,6 +57,7 @@ pub(crate) fn build_img_node(
     img_id: NodeId,
     base_dir: Option<&Path>,
     active_href: Option<&str>,
+    tag_map: &DomTagMap,
 ) -> Option<ReplacedNode> {
     let el = doc.element(img_id)?;
     let src = el.attr("src")?.trim();
@@ -68,6 +72,8 @@ pub(crate) fn build_img_node(
     Some(ReplacedNode {
         id: el.id().map(ToString::to_string),
         link_href: active_href.map(ToString::to_string),
+        link_struct_node: tag_map.link_node_for(img_id),
+        tag: tag_map.tag_for(img_id),
         style: style_tree.get(img_id).clone(),
         source,
         natural_width,
@@ -83,6 +89,7 @@ pub(crate) fn build_svg_node(
     style_tree: &StyleTree,
     svg_id: NodeId,
     active_href: Option<&str>,
+    tag_map: &DomTagMap,
 ) -> Option<ReplacedNode> {
     let el = doc.element(svg_id)?;
     let style = style_tree.get(svg_id).clone();
@@ -110,6 +117,8 @@ pub(crate) fn build_svg_node(
     Some(ReplacedNode {
         id: el.id().map(ToString::to_string),
         link_href: active_href.map(ToString::to_string),
+        link_struct_node: tag_map.link_node_for(svg_id),
+        tag: tag_map.tag_for(svg_id),
         style,
         source: ImageSource::Svg(Arc::new(xml.into_bytes())),
         natural_width: Pt(natural_width.raw().max(1.0)),

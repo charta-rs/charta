@@ -8,7 +8,7 @@ use std::time::Instant;
 
 fn print_usage() {
     eprintln!(
-        "Usage: charta <input.html> [-o <output.pdf>] [--profile] [--flamegraph <out.svg>] [--folded <out.folded>] [--runs <N>]"
+        "Usage: charta <input.html> [-o <output.pdf>] [--tagged | --pdf-ua] [--xmp] [--title <T>] [--lang <L>] [--author <A>] [--description <D>] [--profile] [--flamegraph <out.svg>] [--folded <out.folded>] [--runs <N>]"
     );
 }
 
@@ -26,6 +26,9 @@ fn main() -> ExitCode {
     let mut flamegraph_path: Option<PathBuf> = None;
     let mut folded_path: Option<PathBuf> = None;
     let mut runs: usize = 1;
+    let mut pdf_standard = charta::PdfStandard::Standard;
+    let mut xmp_metadata = false;
+    let mut meta_overrides = charta::PdfMetadata::default();
 
     let mut i = 0;
     while i < args.len() {
@@ -34,6 +37,39 @@ fn main() -> ExitCode {
                 i += 1;
                 if i < args.len() {
                     output = Some(PathBuf::from(&args[i]));
+                }
+            }
+            "--tagged" => {
+                pdf_standard = charta::PdfStandard::Tagged;
+            }
+            "--pdf-ua" | "--pdf-ua-1" => {
+                pdf_standard = charta::PdfStandard::PdfUa1;
+            }
+            "--xmp" => {
+                xmp_metadata = true;
+            }
+            "--title" => {
+                i += 1;
+                if i < args.len() {
+                    meta_overrides.title = Some(args[i].clone());
+                }
+            }
+            "--lang" | "--language" => {
+                i += 1;
+                if i < args.len() {
+                    meta_overrides.language = Some(args[i].clone());
+                }
+            }
+            "--author" => {
+                i += 1;
+                if i < args.len() {
+                    meta_overrides.authors.push(args[i].clone());
+                }
+            }
+            "--description" => {
+                i += 1;
+                if i < args.len() {
+                    meta_overrides.description = Some(args[i].clone());
                 }
             }
             "--profile" => {
@@ -89,6 +125,9 @@ fn main() -> ExitCode {
 
     let options = charta::RenderOptions {
         base_dir: input.parent().map(Path::to_path_buf),
+        pdf_standard,
+        xmp_metadata,
+        metadata: meta_overrides,
         ..charta::RenderOptions::default()
     };
 

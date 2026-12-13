@@ -18,13 +18,14 @@ use parley::{FontContext as ParleyFontContext, LayoutContext};
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 
+use crate::accessibility::{DomTagMap, mark_fragments_as_artifact};
 use crate::block::{
     BlockChild, BlockNode, Paginator, Stopwatch, build_block_element, collapse_margins,
     has_visible_box, layout_replaced_unpaginated, measure_replaced_intrinsic_widths,
 };
 use crate::inline::{PreparedInline, TextBrush, shape_inline_items};
 use crate::taffy_layout::{layout_unpaginated_flex_grid, measure_flex_grid_intrinsic_widths};
-use crate::{Fragment, FragmentKind, LayoutError, Rect, WorkerFontSync};
+use crate::{ArtifactKind, Fragment, FragmentKind, FragmentTag, LayoutError, Rect, WorkerFontSync};
 
 /// Maximum HTML5 `colspan` value per WHATWG table processing model.
 const MAX_COLSPAN: usize = 1000;
@@ -101,6 +102,7 @@ pub(crate) fn build_table_node(
     preserve_ws: bool,
     base_dir: Option<&Path>,
     active_href: Option<&str>,
+    tag_map: &DomTagMap,
 ) -> TableNode {
     let mut table_style = style_tree.get(table_id).clone();
     apply_html_width_attr(doc, table_id, &mut table_style);
@@ -132,6 +134,7 @@ pub(crate) fn build_table_node(
                     preserve_ws,
                     base_dir,
                     active_href,
+                    tag_map,
                 );
                 match caption.style.caption_side {
                     CaptionSide::Top => top_captions.push(caption),
@@ -146,24 +149,45 @@ pub(crate) fn build_table_node(
             }
             Display::TableHeaderGroup => {
                 flush_loose_rows(&mut loose_rows, &mut body_sections);
-                let sec =
-                    build_section(doc, style_tree, child_id, preserve_ws, base_dir, active_href);
+                let sec = build_section(
+                    doc,
+                    style_tree,
+                    child_id,
+                    preserve_ws,
+                    base_dir,
+                    active_href,
+                    tag_map,
+                );
                 if !sec.rows.is_empty() {
                     header_sections.push(sec);
                 }
             }
             Display::TableFooterGroup => {
                 flush_loose_rows(&mut loose_rows, &mut body_sections);
-                let sec =
-                    build_section(doc, style_tree, child_id, preserve_ws, base_dir, active_href);
+                let sec = build_section(
+                    doc,
+                    style_tree,
+                    child_id,
+                    preserve_ws,
+                    base_dir,
+                    active_href,
+                    tag_map,
+                );
                 if !sec.rows.is_empty() {
                     footer_sections.push(sec);
                 }
             }
             Display::TableRowGroup => {
                 flush_loose_rows(&mut loose_rows, &mut body_sections);
-                let sec =
-                    build_section(doc, style_tree, child_id, preserve_ws, base_dir, active_href);
+                let sec = build_section(
+                    doc,
+                    style_tree,
+                    child_id,
+                    preserve_ws,
+                    base_dir,
+                    active_href,
+                    tag_map,
+                );
                 if !sec.rows.is_empty() {
                     body_sections.push(sec);
                 }
@@ -176,6 +200,7 @@ pub(crate) fn build_table_node(
                     preserve_ws,
                     base_dir,
                     active_href,
+                    tag_map,
                 ));
             }
             Display::TableCell => {
@@ -186,6 +211,7 @@ pub(crate) fn build_table_node(
                     preserve_ws,
                     base_dir,
                     active_href,
+                    tag_map,
                 );
                 loose_rows.push(RawRow {
                     style: ComputedStyle::default(),
@@ -203,6 +229,7 @@ pub(crate) fn build_table_node(
                         preserve_ws,
                         base_dir,
                         active_href,
+                        tag_map,
                     ));
                 }
             }
@@ -317,6 +344,7 @@ fn build_section(
     preserve_ws: bool,
     base_dir: Option<&Path>,
     active_href: Option<&str>,
+    tag_map: &DomTagMap,
 ) -> TableSection {
     enum SectionItem {
         Row(NodeId),
@@ -363,7 +391,15 @@ fn build_section(
             row_ids
                 .par_iter()
                 .map(|&row_id| {
-                    build_raw_row(doc, style_tree, row_id, preserve_ws, base_dir, active_href)
+                    build_raw_row(
+                        doc,
+                        style_tree,
+                        row_id,
+                        preserve_ws,
+                        base_dir,
+                        active_href,
+                        tag_map,
+                    )
                 })
                 .collect()
         }
@@ -390,6 +426,7 @@ fn build_section(
                         preserve_ws,
                         base_dir,
                         active_href,
+                        tag_map,
                     ));
                 }
                 SectionItem::LooseCell(child_id) => {
@@ -400,6 +437,7 @@ fn build_section(
                         preserve_ws,
                         base_dir,
                         active_href,
+                        tag_map,
                     ));
                 }
             }
@@ -431,6 +469,7 @@ fn build_raw_row(
     preserve_ws: bool,
     base_dir: Option<&Path>,
     active_href: Option<&str>,
+    tag_map: &DomTagMap,
 ) -> RawRow {
     let style = style_tree.get(row_id).clone();
     let mut cells = Vec::new();
@@ -449,6 +488,7 @@ fn build_raw_row(
             preserve_ws,
             base_dir,
             active_href,
+            tag_map,
         ));
     }
     RawRow { style, cells }
@@ -461,6 +501,7 @@ fn build_raw_cell(
     preserve_ws: bool,
     base_dir: Option<&Path>,
     active_href: Option<&str>,
+    tag_map: &DomTagMap,
 ) -> RawCell {
     let mut style = style_tree.get(cell_id).clone();
     apply_html_width_attr(doc, cell_id, &mut style);
@@ -486,6 +527,7 @@ fn build_raw_cell(
         preserve_ws,
         base_dir,
         active_href,
+        tag_map,
     );
     RawCell {
         colspan,
@@ -1560,6 +1602,7 @@ fn layout_single_cell(
                     runs: line.runs,
                     baseline: line.baseline,
                 },
+                tag: cell.content.tag,
             });
             y += h;
         }
@@ -1599,7 +1642,9 @@ pub(crate) fn layout_unpaginated_children(
     for child in children {
         match child {
             BlockChild::RunningElement { .. } => {}
-            BlockChild::Inline { items, style, .. } => {
+            BlockChild::Inline {
+                items, style, tag, ..
+            } => {
                 let lines = shape_inline_items(items, style, width, font_cx, layout_cx);
                 if lines.is_empty() {
                     continue;
@@ -1621,6 +1666,7 @@ pub(crate) fn layout_unpaginated_children(
                             runs: line.runs,
                             baseline: line.baseline,
                         },
+                        tag: *tag,
                     });
                     cursor_y += h;
                 }
@@ -1671,6 +1717,7 @@ pub(crate) fn layout_unpaginated_children(
                             borders: block.style.borders,
                             border_radius: block.style.border_radius,
                         },
+                        tag: FragmentTag::Artifact(ArtifactKind::Layout),
                     });
                 }
 
@@ -2421,6 +2468,7 @@ fn emit_table_slice(
                     borders: Borders::default(),
                     border_radius: CornerRadii::default(),
                 },
+                tag: FragmentTag::Artifact(ArtifactKind::Layout),
             });
         }
     } else if has_visible_box(&table.style) {
@@ -2450,6 +2498,7 @@ fn emit_table_slice(
                 borders,
                 border_radius: table.style.border_radius,
             },
+            tag: FragmentTag::Artifact(ArtifactKind::Layout),
         });
     }
 
@@ -2478,6 +2527,7 @@ fn emit_table_slice(
                     borders: Borders::default(),
                     border_radius: CornerRadii::default(),
                 },
+                tag: FragmentTag::Artifact(ArtifactKind::Layout),
             });
         }
     }
@@ -2500,6 +2550,7 @@ fn emit_table_slice(
                     borders: Borders::default(),
                     border_radius: CornerRadii::default(),
                 },
+                tag: FragmentTag::Artifact(ArtifactKind::Layout),
             });
         }
         let row_bg = sec.rows[rref.row_idx].style.background_color;
@@ -2516,6 +2567,7 @@ fn emit_table_slice(
                     borders: Borders::default(),
                     border_radius: CornerRadii::default(),
                 },
+                tag: FragmentTag::Artifact(ArtifactKind::Layout),
             });
         }
     }
@@ -2576,6 +2628,7 @@ fn emit_table_slice(
                             borders: Borders::default(),
                             border_radius: CornerRadii::default(),
                         },
+                        tag: FragmentTag::Artifact(ArtifactKind::Layout),
                     });
                 }
             } else if has_visible_box(&cell.style) {
@@ -2591,6 +2644,7 @@ fn emit_table_slice(
                         borders: cell.style.borders,
                         border_radius: cell.style.border_radius,
                     },
+                    tag: FragmentTag::Artifact(ArtifactKind::Layout),
                 });
             }
 
@@ -2619,12 +2673,21 @@ fn emit_table_slice(
                 VerticalAlign::Bottom => extra_y,
             };
 
+            let repeated_artifact = match rref.kind {
+                SectionKind::Header if !is_first_slice => Some(ArtifactKind::Header),
+                SectionKind::Footer if !is_last_slice => Some(ArtifactKind::Footer),
+                _ => None,
+            };
+
             let content_x = cell_x + inset_left;
             let content_y = cell_y + inset_top + v_offset;
             for frag in &laid_cell.fragments {
                 let mut placed = frag.clone();
                 placed.rect.x = Pt(placed.rect.x.raw() + content_x);
                 placed.rect.y = Pt(placed.rect.y.raw() + content_y);
+                if let Some(art_kind) = repeated_artifact {
+                    mark_fragments_as_artifact(std::slice::from_mut(&mut placed), art_kind);
+                }
                 out_fragments.push(placed);
             }
         }
@@ -2701,6 +2764,7 @@ fn emit_collapsed_borders(
                     },
                     border_radius: CornerRadii::default(),
                 },
+                tag: FragmentTag::Artifact(ArtifactKind::Layout),
             });
             c = end_c;
         }
@@ -2740,6 +2804,7 @@ fn emit_collapsed_borders(
                     },
                     border_radius: CornerRadii::default(),
                 },
+                tag: FragmentTag::Artifact(ArtifactKind::Layout),
             });
             r = end_r;
         }

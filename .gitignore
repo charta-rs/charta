@@ -13,5 +13,8 @@ fuzz/artifacts/
 fuzz/corpus/
 __pycache__/
 *.pyc
+*.pyd
+*.so
+uv.lock
 .DS_Store
 Thumbs.db
