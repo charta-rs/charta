@@ -28,17 +28,17 @@
 ## 4. Crate Map
 - `charta-dom` — Flat Arena DOM (`Document`, `NodeId`, `Node`, `ElementData`, `html5ever` `TreeSink` parser, chunked node budget).
 - `charta-css` — Print CSS types (`Pt`, `Color`, `Edges`, `Borders`, `PageSize`, `PageStyle`, `ComputedStyle`), `cssparser` stylesheet/`@page`/`@media` parser, selector matcher, UA+author+inline cascade (`StyleTree`).
-- `charta-layout` — Fragmentation-first layout & pagination (`Rect`, `Fragment`, `PageFragment`, `LayoutDocument`).
-- `charta-paint` — Per-page `PageDisplayList` & `DrawCommand`.
-- `charta-pdf` — Pure-Rust PDF emitter (Phase 1a: minimal PDF 1.4; Milestone 2: `krilla`).
+- `charta-layout` — Fragmentation-first layout & pagination (`FontContext`, `parley 0.14` + `fontique 0.14` shaping/wrapping, CSS box model & sliced backgrounds/borders, line-level `orphans`/`widows` & `break-*`, `LayoutDocument`).
+- `charta-paint` — Per-page `PageDisplayList` & `DrawCommand` (`FillRect`, `StrokeLine`, `DrawGlyphRun`).
+- `charta-pdf` — Pure-Rust `krilla 0.8.2` PDF backend (deterministic output, OpenType font subsetting, variable fonts, `/ToUnicode`, vector rects & dashed/dotted/double/solid borders).
 - `charta` — Public `Engine`, `RenderOptions`, `ResourceLimits`, `render()`.
 - `charta-cli` — `charta <input.html> -o <output.pdf>` CLI.
 
 ## 5. Milestone Roadmap
 - [x] **Milestone 0 (Done):** Workspace scaffold, 7 crates, Phase 1a PDF 1.4 emitter (0.17 ms invoice render, 7/7 tests), Phase 0 benchmark corpus (`benchmarks/`).
 - [x] **Milestone 1 (Done):** `charta-dom` (`html5ever 0.39` `TreeSink` into Arena DOM with chunked `max_dom_nodes` enforcement) + `charta-css` (`cssparser 0.36` stylesheet/`@page`/`@media print`, compound+combinator selectors, specificity, UA+author+inline+`!important` cascade, inheritance, colors, fonts, margins/padding/borders) wired into `charta` (0.76 ms invoice render, 19/19 tests, 0 Clippy warnings).
-- [ ] **Milestone 2 (Next):** `charta-layout` (`parley` + `fontique` text shaping, wrapping, box model, line-level page fragmentation with `orphans`/`widows`) + `charta-pdf` (`krilla` backend with embedded subset fonts & vector rects/borders). Visually inspect rendered PDFs.
-- [ ] **Milestone 3 (Phase 2a):** Full HTML tables (`colspan`/`rowspan`, auto/fixed column sizing, `border-collapse`, repeating `<thead>`/`<tfoot>` across page breaks).
+- [x] **Milestone 2 (Done):** `charta-layout` (`parley 0.14` + `fontique 0.14` shaping/wrapping, box model, margin collapsing, box-decoration slicing, line-level pagination with `orphans`/`widows` and `break-before`/`break-after`/`break-inside`, `<li>` bullets, `<tr>` row preview) + `charta-paint` (`FillRect`/`StrokeLine`/`DrawGlyphRun`) + `charta-pdf` (`krilla 0.8.2` deterministic backend with embedded subsetted OpenType/variable fonts). Visually inspected all 5 corpus PDFs (`01_invoice` 11.1 ms cold CLI / 32.8 KB; 174-page `02_financial_report` ~353–405 ms; 25/25 tests, 0 Clippy warnings).
+- [ ] **Milestone 3 (Next — Phase 2a):** Full HTML tables (`colspan`/`rowspan`, auto/fixed column sizing, `border-collapse`, repeating `<thead>`/`<tfoot>` across page breaks).
 - [ ] **Milestone 4 (Phase 2b):** Flexbox & Grid (`taffy` fragmentation) + PNG/JPEG/inline SVG (`krilla-svg`) + WeasyPrint visual-diff benchmark comparison.
 - [ ] **Milestone 5 (Phase 3):** CSS Paged Media mastery (16 `@page` margin boxes, `:first`/`:left`/`:right`, named pages, `running()`, `string-set`, `counter(page)`/`counter(pages)`, links, PDF bookmarks).
 - [ ] **Milestone 6 (Phase 4):** Profiling/flamegraphs, Rayon parallelism, fuzzing, and PyO3 drop-in Python wheel (`from charta import HTML`).

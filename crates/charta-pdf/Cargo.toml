@@ -6,11 +6,11 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-charta-paint.workspace = true
-thiserror.workspace = true
-
-[dev-dependencies]
 charta-css.workspace = true
+charta-layout.workspace = true
+charta-paint.workspace = true
+krilla.workspace = true
+thiserror.workspace = true
 
 [lints]
 workspace = true

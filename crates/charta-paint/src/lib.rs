@@ -3,22 +3,29 @@
 //! Each page produces an independent [`PageDisplayList`] of low-level draw
 //! commands, making page rendering trivially parallelizable in later phases.
 
-use charta_css::{Color, PageSize, Pt};
-use charta_layout::{FragmentKind, LayoutDocument, PageFragment, Rect};
+use charta_css::{BorderSide, BorderStyle, Borders, Color, PageSize, Pt};
+use charta_layout::{FragmentKind, LayoutDocument, PageFragment, Rect, ShapedGlyphRun};
 
-/// A backend-agnostic drawing primitive on a single page.
+/// A backend-agnostic drawing primitive on a single page (top-left origin, PDF points).
 #[derive(Debug, Clone, PartialEq)]
 pub enum DrawCommand {
-    FillRect {
-        rect: Rect,
+    /// Solid axis-aligned rectangle fill.
+    FillRect { rect: Rect, color: Color },
+    /// Stroked straight line segment (used for dashed/dotted borders and rules).
+    StrokeLine {
+        x1: Pt,
+        y1: Pt,
+        x2: Pt,
+        y2: Pt,
+        width: Pt,
+        style: BorderStyle,
         color: Color,
     },
-    DrawText {
+    /// Shaped OpenType glyph run positioned at its baseline origin `(x, y)`.
+    DrawGlyphRun {
         x: Pt,
         y: Pt,
-        font_size: Pt,
-        color: Color,
-        text: String,
+        run: ShapedGlyphRun,
     },
 }
 
@@ -37,27 +44,30 @@ pub fn paint_page(page: &PageFragment) -> PageDisplayList {
 
     for fragment in &page.fragments {
         match &fragment.kind {
-            FragmentKind::Box { background } => {
-                if background.a > 0 {
+            FragmentKind::Box {
+                background,
+                borders,
+            } => {
+                if background.a > 0
+                    && fragment.rect.width.raw() > 0.0
+                    && fragment.rect.height.raw() > 0.0
+                {
                     commands.push(DrawCommand::FillRect {
                         rect: fragment.rect,
                         color: *background,
                     });
                 }
+                emit_borders(fragment.rect, *borders, &mut commands);
             }
-            FragmentKind::TextLine {
-                text,
-                font_size,
-                color,
-            } => {
-                if color.a > 0 && !text.is_empty() {
-                    commands.push(DrawCommand::DrawText {
-                        x: fragment.rect.x,
-                        y: Pt(fragment.rect.y.raw() + font_size.raw()),
-                        font_size: *font_size,
-                        color: *color,
-                        text: text.clone(),
-                    });
+            FragmentKind::TextLine { runs, .. } => {
+                for run in runs {
+                    if run.color.a > 0 && !run.glyphs.is_empty() {
+                        commands.push(DrawCommand::DrawGlyphRun {
+                            x: Pt(fragment.rect.x.raw() + run.x_offset.raw()),
+                            y: Pt(fragment.rect.y.raw() + run.baseline_offset.raw()),
+                            run: run.clone(),
+                        });
+                    }
                 }
             }
         }
@@ -74,4 +84,228 @@ pub fn paint_page(page: &PageFragment) -> PageDisplayList {
 #[must_use]
 pub fn paint_document(layout: &LayoutDocument) -> Vec<PageDisplayList> {
     layout.pages.iter().map(paint_page).collect()
+}
+
+fn emit_borders(rect: Rect, borders: Borders, out: &mut Vec<DrawCommand>) {
+    let x = rect.x.raw();
+    let y = rect.y.raw();
+    let w = rect.width.raw();
+    let h = rect.height.raw();
+
+    if w <= 0.0 || h <= 0.0 {
+        return;
+    }
+
+    emit_horizontal_border(x, y, w, borders.top, true, out);
+    emit_horizontal_border(x, y + h, w, borders.bottom, false, out);
+    emit_vertical_border(x, y, h, borders.left, true, out);
+    emit_vertical_border(x + w, y, h, borders.right, false, out);
+}
+
+fn emit_horizontal_border(
+    x: f32,
+    edge_y: f32,
+    length: f32,
+    side: BorderSide,
+    inward_down: bool,
+    out: &mut Vec<DrawCommand>,
+) {
+    let bw = side.effective_width().raw();
+    if bw <= 0.0 || side.color.a == 0 {
+        return;
+    }
+
+    let top_y = if inward_down { edge_y } else { edge_y - bw };
+
+    match side.style {
+        BorderStyle::None => {}
+        BorderStyle::Solid => {
+            out.push(DrawCommand::FillRect {
+                rect: Rect {
+                    x: Pt(x),
+                    y: Pt(top_y),
+                    width: Pt(length),
+                    height: Pt(bw),
+                },
+                color: side.color,
+            });
+        }
+        BorderStyle::Double => {
+            if bw >= 2.25 {
+                let stripe = bw / 3.0;
+                out.push(DrawCommand::FillRect {
+                    rect: Rect {
+                        x: Pt(x),
+                        y: Pt(top_y),
+                        width: Pt(length),
+                        height: Pt(stripe),
+                    },
+                    color: side.color,
+                });
+                out.push(DrawCommand::FillRect {
+                    rect: Rect {
+                        x: Pt(x),
+                        y: Pt(top_y + bw - stripe),
+                        width: Pt(length),
+                        height: Pt(stripe),
+                    },
+                    color: side.color,
+                });
+            } else {
+                out.push(DrawCommand::FillRect {
+                    rect: Rect {
+                        x: Pt(x),
+                        y: Pt(top_y),
+                        width: Pt(length),
+                        height: Pt(bw),
+                    },
+                    color: side.color,
+                });
+            }
+        }
+        BorderStyle::Dashed | BorderStyle::Dotted => {
+            let cy = top_y + bw * 0.5;
+            out.push(DrawCommand::StrokeLine {
+                x1: Pt(x),
+                y1: Pt(cy),
+                x2: Pt(x + length),
+                y2: Pt(cy),
+                width: Pt(bw),
+                style: side.style,
+                color: side.color,
+            });
+        }
+    }
+}
+
+fn emit_vertical_border(
+    edge_x: f32,
+    y: f32,
+    length: f32,
+    side: BorderSide,
+    inward_right: bool,
+    out: &mut Vec<DrawCommand>,
+) {
+    let bw = side.effective_width().raw();
+    if bw <= 0.0 || side.color.a == 0 {
+        return;
+    }
+
+    let left_x = if inward_right { edge_x } else { edge_x - bw };
+
+    match side.style {
+        BorderStyle::None => {}
+        BorderStyle::Solid => {
+            out.push(DrawCommand::FillRect {
+                rect: Rect {
+                    x: Pt(left_x),
+                    y: Pt(y),
+                    width: Pt(bw),
+                    height: Pt(length),
+                },
+                color: side.color,
+            });
+        }
+        BorderStyle::Double => {
+            if bw >= 2.25 {
+                let stripe = bw / 3.0;
+                out.push(DrawCommand::FillRect {
+                    rect: Rect {
+                        x: Pt(left_x),
+                        y: Pt(y),
+                        width: Pt(stripe),
+                        height: Pt(length),
+                    },
+                    color: side.color,
+                });
+                out.push(DrawCommand::FillRect {
+                    rect: Rect {
+                        x: Pt(left_x + bw - stripe),
+                        y: Pt(y),
+                        width: Pt(stripe),
+                        height: Pt(length),
+                    },
+                    color: side.color,
+                });
+            } else {
+                out.push(DrawCommand::FillRect {
+                    rect: Rect {
+                        x: Pt(left_x),
+                        y: Pt(y),
+                        width: Pt(bw),
+                        height: Pt(length),
+                    },
+                    color: side.color,
+                });
+            }
+        }
+        BorderStyle::Dashed | BorderStyle::Dotted => {
+            let cx = left_x + bw * 0.5;
+            out.push(DrawCommand::StrokeLine {
+                x1: Pt(cx),
+                y1: Pt(y),
+                x2: Pt(cx),
+                y2: Pt(y + length),
+                width: Pt(bw),
+                style: side.style,
+                color: side.color,
+            });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use charta_css::PageStyle;
+    use charta_layout::Fragment;
+
+    #[test]
+    fn paints_box_fill_and_mixed_border_styles() {
+        let page = PageFragment {
+            page_number: 1,
+            style: PageStyle::default(),
+            fragments: vec![Fragment {
+                rect: Rect {
+                    x: Pt(20.0),
+                    y: Pt(30.0),
+                    width: Pt(100.0),
+                    height: Pt(50.0),
+                },
+                kind: FragmentKind::Box {
+                    background: Color::rgb(240, 240, 240),
+                    borders: Borders {
+                        top: BorderSide {
+                            width: Pt(2.0),
+                            style: BorderStyle::Solid,
+                            color: Color::BLACK,
+                        },
+                        bottom: BorderSide {
+                            width: Pt(1.0),
+                            style: BorderStyle::Dashed,
+                            color: Color::rgb(100, 100, 100),
+                        },
+                        left: BorderSide {
+                            width: Pt(3.0),
+                            style: BorderStyle::Double,
+                            color: Color::rgb(37, 99, 235),
+                        },
+                        right: BorderSide::default(),
+                    },
+                },
+            }],
+        };
+
+        let dl = paint_page(&page);
+        // 1 fill + 1 solid top + 1 dashed bottom + 2 double-left stripes = 5 commands.
+        assert_eq!(dl.commands.len(), 5);
+        assert!(matches!(dl.commands[0], DrawCommand::FillRect { .. }));
+        assert!(matches!(
+            dl.commands[2],
+            DrawCommand::StrokeLine {
+                style: BorderStyle::Dashed,
+                ..
+            }
+        ));
+    }
 }

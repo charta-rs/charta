@@ -14,9 +14,10 @@ use crate::{BorderSide, BorderStyle, Borders, Color, ComputedStyle, Edges, PageS
 /// Minimal built-in User-Agent stylesheet providing print-sane HTML defaults.
 const UA_STYLESHEET_CSS: &str = r"
 head, style, script, title, meta, link, template { display: none; }
-html, body, div, p, h1, h2, h3, h4, h5, h6, ul, ol, li, blockquote, pre, hr,
+html, body, div, p, h1, h2, h3, h4, h5, h6, ul, ol, blockquote, pre, hr,
 section, article, header, footer, main, nav, aside, figure, figcaption,
 thead, tbody, tfoot { display: block; }
+li { display: list-item; }
 table { display: table; }
 tr { display: table-row; }
 th, td { display: table-cell; }

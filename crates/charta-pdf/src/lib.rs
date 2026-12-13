@@ -1,13 +1,24 @@
-//! Pure-Rust PDF backend for Charta.
+//! Pure-Rust PDF backend for Charta powered by `krilla`.
 //!
-//! Currently ships a minimal, deterministic PDF 1.4 emitter so the workspace
-//! builds and produces real multi-page PDFs with zero external dependencies.
-//! In Phase 1b we will back this crate with `krilla` + `krilla-svg` for full
-//! OpenType font subsetting, Unicode shaping, images, SVG, links, and PDF/UA.
+//! Embeds subsetted OpenType/TrueType fonts with Unicode `/ToUnicode` mappings,
+//! renders shaped glyph runs, vector rectangles, and CSS borders into
+//! deterministic PDF documents.
 
+use std::collections::HashMap;
+use std::ops::Range;
+use std::sync::Arc;
+
+use charta_css::{BorderStyle, Color};
+use charta_layout::{FontRef, ShapedGlyph};
 use charta_paint::{DrawCommand, PageDisplayList};
-use std::fmt::Write as _;
-use std::io::Write as _;
+use krilla::color::rgb;
+use krilla::geom::{PathBuilder, Point, Rect as KrillaRect};
+use krilla::num::NormalizedF32;
+use krilla::page::PageSettings;
+use krilla::paint::{Fill, FillRule, LineCap, LineJoin, Stroke, StrokeDash};
+use krilla::surface::Location;
+use krilla::text::{Font, Glyph, GlyphId, Tag};
+use krilla::{Data, Document, SerializeSettings};
 use thiserror::Error;
 
 /// Errors emitted while serializing PDF bytes.
@@ -15,166 +26,287 @@ use thiserror::Error;
 pub enum PdfError {
     #[error("cannot emit a PDF with zero pages")]
     EmptyDocument,
+    #[error("invalid page dimensions on page {page_number}: {width}x{height}pt")]
+    InvalidPageDimensions {
+        page_number: usize,
+        width: f32,
+        height: f32,
+    },
+    #[error("failed to load embedded font (id={font_id}, index={index})")]
+    FontLoadFailed { font_id: u64, index: u32 },
+    #[error("PDF serialization failed: {0}")]
+    Serialization(String),
 }
 
-/// Serializes display lists into a deterministic PDF 1.4 byte buffer.
+type FontCacheKey = (u64, u32, Vec<([u8; 4], u32)>);
+
+/// Adapter bridging Charta's layout-space [`ShapedGlyph`] (PDF points, Y-down)
+/// to `krilla`'s normalized [`Glyph`] trait (em-relative, Y-up).
+struct PdfGlyph<'a> {
+    glyph: &'a ShapedGlyph,
+    inv_font_size: f32,
+}
+
+impl Glyph for PdfGlyph<'_> {
+    fn glyph_id(&self) -> GlyphId {
+        GlyphId::new(self.glyph.glyph_id)
+    }
+
+    fn text_range(&self) -> Range<usize> {
+        self.glyph.text_range.clone()
+    }
+
+    fn x_advance(&self, size: f32) -> f32 {
+        (self.glyph.x_advance * self.inv_font_size) * size
+    }
+
+    fn x_offset(&self, size: f32) -> f32 {
+        (self.glyph.x_offset * self.inv_font_size) * size
+    }
+
+    fn y_offset(&self, size: f32) -> f32 {
+        (-self.glyph.y_offset * self.inv_font_size) * size
+    }
+
+    fn y_advance(&self, _size: f32) -> f32 {
+        0.0
+    }
+
+    fn location(&self) -> Option<Location> {
+        None
+    }
+}
+
+/// Serializes per-page display lists into a deterministic PDF byte buffer using `krilla`.
 ///
 /// # Errors
-/// Returns [`PdfError::EmptyDocument`] if `pages` is empty.
+/// Returns [`PdfError`] if `pages` is empty, a page has non-positive dimensions,
+/// a font cannot be parsed, or `krilla` serialization fails.
 pub fn emit_pdf(pages: &[PageDisplayList]) -> Result<Vec<u8>, PdfError> {
     if pages.is_empty() {
         return Err(PdfError::EmptyDocument);
     }
 
-    // Object numbering:
-    // 1: Catalog
-    // 2: Pages
-    // 3: Standard Type1 Helvetica Font
-    // For each page i (0-based):
-    //   page_obj    = 4 + 2*i
-    //   content_obj = 5 + 2*i
-    let mut out: Vec<u8> = Vec::with_capacity(1024 + pages.len() * 512);
-    out.extend_from_slice(b"%PDF-1.4\n%\xE2\xE3\xCF\xD3\n");
-    let mut offsets: Vec<usize> = Vec::with_capacity(3 + pages.len() * 2);
+    let settings = SerializeSettings {
+        compress_content_streams: true,
+        xmp_metadata: false,
+        enable_tagging: false,
+        ..SerializeSettings::default()
+    };
 
-    // 1: Catalog
-    offsets.push(out.len());
-    out.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+    let mut document = Document::new_with(settings);
+    let mut font_cache: HashMap<FontCacheKey, Font> = HashMap::new();
 
-    // 2: Pages
-    offsets.push(out.len());
-    let kids: String = (0..pages.len())
-        .map(|i| format!("{} 0 R", 4 + i * 2))
-        .collect::<Vec<_>>()
-        .join(" ");
-    let _ = writeln!(
-        out,
-        "2 0 obj\n<< /Type /Pages /Kids [{kids}] /Count {} >>\nendobj",
-        pages.len()
-    );
+    for page_dl in pages {
+        let w = page_dl.size.width.raw();
+        let h = page_dl.size.height.raw();
+        let page_settings =
+            PageSettings::from_wh(w, h).ok_or(PdfError::InvalidPageDimensions {
+                page_number: page_dl.page_number,
+                width: w,
+                height: h,
+            })?;
 
-    // 3: Font (built-in Helvetica for the Phase 1a skeleton)
-    offsets.push(out.len());
-    out.extend_from_slice(
-        b"3 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n",
-    );
+        let mut page = document.start_page_with(page_settings);
+        let mut surface = page.surface();
 
-    // Pages + content streams
-    for (i, page) in pages.iter().enumerate() {
-        let page_id = 4 + i * 2;
-        let content_id = page_id + 1;
-        let w = page.size.width.raw();
-        let h = page.size.height.raw();
+        for cmd in &page_dl.commands {
+            match cmd {
+                DrawCommand::FillRect { rect, color } => {
+                    if color.a == 0 {
+                        continue;
+                    }
+                    let Some(krect) = KrillaRect::from_xywh(
+                        rect.x.raw(),
+                        rect.y.raw(),
+                        rect.width.raw(),
+                        rect.height.raw(),
+                    ) else {
+                        continue;
+                    };
+                    let mut pb = PathBuilder::new();
+                    pb.push_rect(krect);
+                    if let Some(path) = pb.finish() {
+                        surface.set_fill(Some(make_fill(*color)));
+                        surface.set_stroke(None);
+                        surface.draw_path(&path);
+                    }
+                }
+                DrawCommand::StrokeLine {
+                    x1,
+                    y1,
+                    x2,
+                    y2,
+                    width,
+                    style,
+                    color,
+                } => {
+                    if color.a == 0 || width.raw() <= 0.0 || *style == BorderStyle::None {
+                        continue;
+                    }
+                    let mut pb = PathBuilder::new();
+                    pb.move_to(x1.raw(), y1.raw());
+                    pb.line_to(x2.raw(), y2.raw());
+                    if let Some(path) = pb.finish() {
+                        surface.set_fill(None);
+                        surface.set_stroke(Some(make_stroke(*color, width.raw(), *style)));
+                        surface.draw_path(&path);
+                    }
+                }
+                DrawCommand::DrawGlyphRun { x, y, run } => {
+                    if run.color.a == 0 || run.glyphs.is_empty() || run.font_size.raw() <= 0.0 {
+                        continue;
+                    }
+                    let font = resolve_krilla_font(&run.font, &mut font_cache)?;
+                    let font_size = run.font_size.raw();
+                    let inv_font_size = 1.0 / font_size;
+                    let glyphs: Vec<PdfGlyph<'_>> = run
+                        .glyphs
+                        .iter()
+                        .map(|g| PdfGlyph {
+                            glyph: g,
+                            inv_font_size,
+                        })
+                        .collect();
 
-        let stream = build_content_stream(page, h);
-
-        offsets.push(out.len());
-        let _ = writeln!(
-            out,
-            "{page_id} 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 {w:.2} {h:.2}] /Resources << /Font << /F1 3 0 R >> >> /Contents {content_id} 0 R >>\nendobj"
-        );
-
-        offsets.push(out.len());
-        let _ = writeln!(
-            out,
-            "{content_id} 0 obj\n<< /Length {} >>\nstream\n{stream}endstream\nendobj",
-            stream.len()
-        );
-    }
-
-    // Xref table
-    let xref_offset = out.len();
-    let total_objs = offsets.len() + 1;
-    let _ = writeln!(out, "xref\n0 {total_objs}\n0000000000 65535 f ");
-    for offset in &offsets {
-        let _ = writeln!(out, "{offset:010} 00000 n ");
-    }
-
-    let _ = writeln!(
-        out,
-        "trailer\n<< /Size {total_objs} /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF"
-    );
-
-    Ok(out)
-}
-
-fn build_content_stream(page: &PageDisplayList, page_height: f32) -> String {
-    let mut s = String::new();
-    for cmd in &page.commands {
-        match cmd {
-            DrawCommand::FillRect { rect, color } => {
-                let r = f32::from(color.r) / 255.0;
-                let g = f32::from(color.g) / 255.0;
-                let b = f32::from(color.b) / 255.0;
-                // PDF origin is bottom-left; layout origin is top-left.
-                let pdf_y = page_height - rect.y.raw() - rect.height.raw();
-                let _ = writeln!(
-                    s,
-                    "q {r:.3} {g:.3} {b:.3} rg {:.2} {pdf_y:.2} {:.2} {:.2} re f Q",
-                    rect.x.raw(),
-                    rect.width.raw(),
-                    rect.height.raw()
-                );
-            }
-            DrawCommand::DrawText {
-                x,
-                y,
-                font_size,
-                color,
-                text,
-            } => {
-                let r = f32::from(color.r) / 255.0;
-                let g = f32::from(color.g) / 255.0;
-                let b = f32::from(color.b) / 255.0;
-                let pdf_y = page_height - y.raw();
-                let escaped = escape_pdf_string(text);
-                let _ = writeln!(
-                    s,
-                    "BT {r:.3} {g:.3} {b:.3} rg /F1 {:.2} Tf {:.2} {pdf_y:.2} Td ({escaped}) Tj ET",
-                    font_size.raw(),
-                    x.raw()
-                );
+                    surface.set_fill(Some(make_fill(run.color)));
+                    surface.set_stroke(None);
+                    surface.draw_glyphs(
+                        Point::from_xy(x.raw(), y.raw()),
+                        &glyphs,
+                        font,
+                        &run.text,
+                        font_size,
+                        false,
+                    );
+                }
             }
         }
+
+        surface.finish();
+        page.finish();
     }
-    s
+
+    document
+        .finish()
+        .map_err(|err| PdfError::Serialization(format!("{err:?}")))
 }
 
-fn escape_pdf_string(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for ch in input.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '(' => out.push_str("\\("),
-            ')' => out.push_str("\\)"),
-            c if c.is_ascii() && !c.is_ascii_control() => out.push(c),
-            _ => out.push('?'),
-        }
+fn resolve_krilla_font(
+    font_ref: &FontRef,
+    cache: &mut HashMap<FontCacheKey, Font>,
+) -> Result<Font, PdfError> {
+    let key: FontCacheKey = (
+        font_ref.id,
+        font_ref.index,
+        font_ref
+            .variations
+            .iter()
+            .map(|(tag, val)| (*tag, val.to_bits()))
+            .collect(),
+    );
+
+    if let Some(existing) = cache.get(&key) {
+        return Ok(existing.clone());
     }
-    out
+
+    let data = Data::from(Arc::clone(&font_ref.data));
+    let vars: Vec<(Tag, f32)> = font_ref
+        .variations
+        .iter()
+        .map(|(tag, val)| (Tag::new(tag), *val))
+        .collect();
+
+    let font = Font::new_variable(data, font_ref.index, &vars).ok_or(PdfError::FontLoadFailed {
+        font_id: font_ref.id,
+        index: font_ref.index,
+    })?;
+
+    cache.insert(key, font.clone());
+    Ok(font)
+}
+
+fn make_fill(color: Color) -> Fill {
+    Fill {
+        paint: rgb::Color::new(color.r, color.g, color.b).into(),
+        opacity: NormalizedF32::new(f32::from(color.a) / 255.0).unwrap_or(NormalizedF32::ONE),
+        rule: FillRule::NonZero,
+    }
+}
+
+fn make_stroke(color: Color, width: f32, style: BorderStyle) -> Stroke {
+    let (line_cap, dash) = match style {
+        BorderStyle::Dashed => (
+            LineCap::Butt,
+            Some(StrokeDash {
+                array: vec![(width * 3.0).max(2.0), (width * 2.0).max(1.5)],
+                offset: 0.0,
+            }),
+        ),
+        BorderStyle::Dotted => (
+            LineCap::Round,
+            Some(StrokeDash {
+                array: vec![0.01, (width * 2.0).max(1.5)],
+                offset: 0.0,
+            }),
+        ),
+        BorderStyle::None | BorderStyle::Solid | BorderStyle::Double => (LineCap::Butt, None),
+    };
+
+    Stroke {
+        paint: rgb::Color::new(color.r, color.g, color.b).into(),
+        width,
+        miter_limit: 4.0,
+        line_cap,
+        line_join: LineJoin::Miter,
+        opacity: NormalizedF32::new(f32::from(color.a) / 255.0).unwrap_or(NormalizedF32::ONE),
+        dash,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use charta_css::{Color, PageSize, Pt};
+    use charta_layout::Rect;
 
     #[test]
-    fn emits_valid_pdf_header_and_eof() {
+    fn emits_valid_deterministic_pdf_with_krilla() {
         let page = PageDisplayList {
             page_number: 1,
             size: PageSize::A4,
-            commands: vec![DrawCommand::DrawText {
-                x: Pt(72.0),
-                y: Pt(72.0),
-                font_size: Pt(14.0),
-                color: Color::BLACK,
-                text: "Hello, Charta!".into(),
-            }],
+            commands: vec![
+                DrawCommand::FillRect {
+                    rect: Rect {
+                        x: Pt(36.0),
+                        y: Pt(36.0),
+                        width: Pt(200.0),
+                        height: Pt(40.0),
+                    },
+                    color: Color::rgb(37, 99, 235),
+                },
+                DrawCommand::StrokeLine {
+                    x1: Pt(36.0),
+                    y1: Pt(90.0),
+                    x2: Pt(236.0),
+                    y2: Pt(90.0),
+                    width: Pt(1.5),
+                    style: BorderStyle::Dashed,
+                    color: Color::BLACK,
+                },
+            ],
         };
 
-        let bytes = emit_pdf(&[page]).unwrap();
-        assert!(bytes.starts_with(b"%PDF-1.4\n"));
-        assert!(bytes.ends_with(b"%%EOF\n"));
+        let first = emit_pdf(std::slice::from_ref(&page)).unwrap();
+        let second = emit_pdf(&[page]).unwrap();
+
+        assert!(first.starts_with(b"%PDF-1."));
+        assert!(first.ends_with(b"%%EOF") || first.ends_with(b"%%EOF\n"));
+        assert_eq!(first, second, "PDF output must be byte-for-byte deterministic");
+    }
+
+    #[test]
+    fn rejects_empty_document() {
+        assert!(matches!(emit_pdf(&[]), Err(PdfError::EmptyDocument)));
     }
 }

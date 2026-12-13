@@ -28,6 +28,8 @@ charta = { path = "crates/charta" }
 # Shared external dependencies
 cssparser = "0.36"
 html5ever = "0.39"
+krilla = "0.8"
+parley = "0.14"
 thiserror = "2"
 
 [workspace.lints.rust]

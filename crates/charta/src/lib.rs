@@ -2,16 +2,19 @@
 //!
 //! Pure-Rust, fragmentation-first HTML+CSS Paged Media to PDF engine.
 
+use std::sync::{Mutex, OnceLock};
+
 use charta_css::parser::parse_stylesheet_into;
-use charta_css::{Color, Display, PageStyle, Pt, StyleTree, Stylesheet, resolve_styles};
-use charta_dom::{Document, DomError, NodeData};
-use charta_layout::{FragmentKind, LayoutError, paginate_blocks};
+use charta_css::{PageStyle, StyleTree, Stylesheet, resolve_styles};
+use charta_dom::{Document, DomError};
+use charta_layout::{FontContext, LayoutDocument, LayoutError, layout_document};
 use charta_paint::paint_document;
 use charta_pdf::{PdfError, emit_pdf};
 use thiserror::Error;
 
 pub use charta_css::{ComputedStyle, Edges, PageSize};
 pub use charta_dom::Document as DomDocument;
+pub use charta_layout::FontContext as Fonts;
 
 /// Hard resource budgets protecting multi-tenant servers from untrusted input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,22 +51,40 @@ pub enum ChartaError {
 }
 
 /// Reusable rendering engine holding shared font & stylesheet caches across jobs.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Engine {
     default_options: RenderOptions,
+    font_cx: Mutex<FontContext>,
+}
+
+impl Default for Engine {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Engine {
-    /// Creates a new reusable [`Engine`] with default options.
+    /// Creates a new reusable [`Engine`] with default options and discovered system fonts.
     #[must_use]
     pub fn new() -> Self {
-        Self::default()
+        Self::with_options(RenderOptions::default())
     }
 
     /// Creates a new [`Engine`] with custom default [`RenderOptions`].
     #[must_use]
-    pub const fn with_options(default_options: RenderOptions) -> Self {
-        Self { default_options }
+    pub fn with_options(default_options: RenderOptions) -> Self {
+        Self {
+            default_options,
+            font_cx: Mutex::new(FontContext::new()),
+        }
+    }
+
+    /// Registers an in-memory OpenType/TrueType font file (`.ttf`, `.otf`, `.ttc`)
+    /// with this engine's font database.
+    pub fn register_font(&self, data: Vec<u8>) {
+        if let Ok(mut cx) = self.font_cx.lock() {
+            cx.register_font(data);
+        }
     }
 
     /// Parses an HTML document and resolves all `<style>` rules, inline styles, and `@page` rules.
@@ -84,6 +105,24 @@ impl Engine {
         Ok((doc, style_tree))
     }
 
+    /// Parses, styles, and lays out an HTML document into paginated [`LayoutDocument`] fragments.
+    ///
+    /// # Errors
+    /// Returns [`ChartaError`] if parsing or pagination exceeds configured [`ResourceLimits`].
+    pub fn layout_html_with(
+        &self,
+        html: &str,
+        options: RenderOptions,
+    ) -> Result<LayoutDocument, ChartaError> {
+        let (doc, style_tree) = self.parse_and_style(html, options)?;
+        let mut font_cx = self
+            .font_cx
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let layout = layout_document(&doc, &style_tree, &mut font_cx, options.limits.max_pages)?;
+        Ok(layout)
+    }
+
     /// Renders an HTML+CSS string into PDF bytes.
     ///
     /// # Errors
@@ -102,118 +141,55 @@ impl Engine {
         html: &str,
         options: RenderOptions,
     ) -> Result<Vec<u8>, ChartaError> {
-        let (doc, style_tree) = self.parse_and_style(html, options)?;
-        let (items, heights) = collect_styled_lines(&doc, &style_tree);
-
-        let layout = paginate_blocks(&items, &heights, style_tree.page, options.limits.max_pages)?;
+        let layout = self.layout_html_with(html, options)?;
         let display_lists = paint_document(&layout);
         let pdf_bytes = emit_pdf(&display_lists)?;
         Ok(pdf_bytes)
     }
 }
 
-/// Convenience one-shot helper for rendering HTML to PDF bytes.
+/// Convenience one-shot helper for rendering HTML to PDF bytes using a shared default [`Engine`].
 ///
 /// # Errors
 /// Returns [`ChartaError`] on failure.
 pub fn render(html: &str) -> Result<Vec<u8>, ChartaError> {
-    Engine::new().render_html(html)
-}
-
-/// Walks visible DOM nodes (skipping `display: none` subtrees) and extracts styled
-/// text lines for the Milestone 1 vertical-block layout bridge.
-fn collect_styled_lines(doc: &Document, style_tree: &StyleTree) -> (Vec<FragmentKind>, Vec<Pt>) {
-    let mut items = Vec::new();
-    let mut heights = Vec::new();
-    let start = doc.body().unwrap_or_else(|| doc.root());
-
-    // Iterative explicit stack traversal to skip `display: none` subtrees without recursion.
-    let mut stack = vec![start];
-    while let Some(node_id) = stack.pop() {
-        let style = style_tree.get(node_id);
-        match &doc.get(node_id).data {
-            NodeData::Element(_) => {
-                if style.display == Display::None {
-                    continue;
-                }
-                let mut child = doc.get(node_id).last_child;
-                while let Some(child_id) = child {
-                    stack.push(child_id);
-                    child = doc.get(child_id).prev_sibling;
-                }
-            }
-            NodeData::Text(raw) => {
-                let normalized = collapse_whitespace(raw);
-                if !normalized.is_empty() {
-                    let font_size = style.font_size;
-                    let line_height = Pt((font_size.raw() * style.line_height).max(font_size.raw() + 2.0));
-                    items.push(FragmentKind::TextLine {
-                        text: normalized,
-                        font_size,
-                        color: style.color,
-                    });
-                    heights.push(line_height);
-                }
-            }
-            NodeData::Document | NodeData::DocumentFragment => {
-                let mut child = doc.get(node_id).last_child;
-                while let Some(child_id) = child {
-                    stack.push(child_id);
-                    child = doc.get(child_id).prev_sibling;
-                }
-            }
-            NodeData::Doctype { .. }
-            | NodeData::Comment(_)
-            | NodeData::ProcessingInstruction { .. } => {}
-        }
-    }
-
-    if items.is_empty() {
-        items.push(FragmentKind::TextLine {
-            text: String::from(" "),
-            font_size: Pt(12.0),
-            color: Color::BLACK,
-        });
-        heights.push(Pt(16.0));
-    }
-
-    (items, heights)
-}
-
-fn collapse_whitespace(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let mut prev_space = false;
-    for ch in input.chars() {
-        if ch.is_whitespace() {
-            if !prev_space && !out.is_empty() {
-                out.push(' ');
-                prev_space = true;
-            }
-        } else {
-            out.push(ch);
-            prev_space = false;
-        }
-    }
-    if out.ends_with(' ') {
-        out.pop();
-    }
-    out
+    static DEFAULT_ENGINE: OnceLock<Engine> = OnceLock::new();
+    DEFAULT_ENGINE.get_or_init(Engine::new).render_html(html)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use charta_css::Color;
+    use charta_layout::FragmentKind;
     use std::fs;
     use std::path::Path;
 
+    fn assert_valid_pdf(pdf: &[u8], label: &str) {
+        assert!(
+            pdf.starts_with(b"%PDF-1."),
+            "invalid PDF header for {label}"
+        );
+        assert!(
+            pdf.ends_with(b"%%EOF") || pdf.ends_with(b"%%EOF\n"),
+            "invalid PDF EOF for {label}"
+        );
+    }
+
     #[test]
-    fn renders_simple_html_to_pdf() {
-        let pdf = render("<h1>Charta</h1><p>Pure-Rust HTML to PDF</p>").unwrap();
-        assert!(pdf.starts_with(b"%PDF-1.4\n"));
-        assert!(pdf.ends_with(b"%%EOF\n"));
-        let text = String::from_utf8_lossy(&pdf);
-        assert!(text.contains("(Charta)"));
-        assert!(text.contains("(Pure-Rust HTML to PDF)"));
+    fn renders_simple_html_to_deterministic_pdf() {
+        let html = "<h1>Charta</h1><p>Pure-Rust HTML to PDF with Parley &amp; Krilla.</p>";
+        let pdf1 = render(html).unwrap();
+        let pdf2 = render(html).unwrap();
+
+        assert_valid_pdf(&pdf1, "simple html");
+        assert_eq!(pdf1, pdf2, "rendered PDF bytes must be deterministic");
+        // Embedded subsetted OpenType font dictionary must be present.
+        let lossy = String::from_utf8_lossy(&pdf1);
+        assert!(
+            lossy.contains("/FontDescriptor"),
+            "expected embedded font descriptor in krilla PDF"
+        );
     }
 
     #[test]
@@ -236,16 +212,41 @@ mod tests {
             </html>
         "#;
 
-        let pdf = render(html).unwrap();
-        let text = String::from_utf8_lossy(&pdf);
-        // US Letter landscape is 792.00 x 612.00 pt
-        assert!(text.contains("/MediaBox [0 0 792.00 612.00]"));
-        assert!(text.contains("(Visible Heading)"));
-        // Red color (1.000 0.000 0.000 rg) and 20.00 Tf from CSS
-        assert!(text.contains("1.000 0.000 0.000 rg /F1 20.00 Tf"));
-        assert!(!text.contains("Hidden Title"));
-        assert!(!text.contains("Should Not Appear"));
-        assert!(!text.contains("@page"));
+        let engine = Engine::new();
+        let layout = engine
+            .layout_html_with(html, RenderOptions::default())
+            .unwrap();
+        assert_eq!(layout.pages.len(), 1);
+        assert!((layout.pages[0].style.size.width.raw() - 792.0).abs() < 0.01);
+        assert!((layout.pages[0].style.size.height.raw() - 612.0).abs() < 0.01);
+
+        let mut visible_text = String::new();
+        let mut saw_red_20pt = false;
+        for frag in &layout.pages[0].fragments {
+            if let FragmentKind::TextLine { runs, .. } = &frag.kind {
+                for run in runs {
+                    visible_text.push_str(&run.text);
+                    if run.color == Color::rgb(255, 0, 0)
+                        && (run.font_size.raw() - 20.0).abs() < 0.01
+                    {
+                        saw_red_20pt = true;
+                    }
+                }
+            }
+        }
+        assert!(visible_text.contains("Visible Heading"));
+        assert!(!visible_text.contains("Hidden Title"));
+        assert!(!visible_text.contains("Should Not Appear"));
+        assert!(!visible_text.contains("@page"));
+        assert!(saw_red_20pt, "expected red 20pt heading glyph run");
+
+        let pdf = engine.render_html(html).unwrap();
+        assert_valid_pdf(&pdf, "letter landscape");
+        let lossy = String::from_utf8_lossy(&pdf);
+        assert!(
+            lossy.contains("/MediaBox[0 0 792 612]") || lossy.contains("/MediaBox [0 0 792 612]"),
+            "expected US Letter landscape MediaBox in krilla PDF"
+        );
     }
 
     #[test]
@@ -286,16 +287,7 @@ mod tests {
         for path in html_files {
             let html = fs::read_to_string(&path).unwrap();
             let pdf = engine.render_html(&html).unwrap();
-            assert!(
-                pdf.starts_with(b"%PDF-1.4\n"),
-                "invalid PDF header for {}",
-                path.display()
-            );
-            assert!(
-                pdf.ends_with(b"%%EOF\n"),
-                "invalid PDF EOF for {}",
-                path.display()
-            );
+            assert_valid_pdf(&pdf, &path.display().to_string());
         }
     }
 }
