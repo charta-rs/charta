@@ -1,0 +1,10 @@
+/target
+Cargo.lock
+**/*.pdf
+benchmarks/out/
+benchmarks/corpus/02_financial_report.html
+benchmarks/.venv/
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db

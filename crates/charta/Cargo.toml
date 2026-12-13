@@ -1,0 +1,17 @@
+[package]
+name = "charta"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+charta-css.workspace = true
+charta-dom.workspace = true
+charta-layout.workspace = true
+charta-paint.workspace = true
+charta-pdf.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

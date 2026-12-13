@@ -1,0 +1,128 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Invoice #INV-2026-0412</title>
+  <style>
+    @page {
+      size: A4;
+      margin: 18mm;
+    }
+    body {
+      font-family: system-ui, -apple-system, sans-serif;
+      font-size: 10pt;
+      line-height: 1.45;
+      color: #1f2937;
+      margin: 0;
+    }
+    .header {
+      display: flex;
+      justify-content: space-between;
+      border-bottom: 2px solid #111827;
+      padding-bottom: 12pt;
+      margin-bottom: 18pt;
+    }
+    .brand { font-size: 20pt; font-weight: 700; color: #111827; }
+    .meta { text-align: right; font-size: 9pt; color: #4b5563; }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      margin-top: 16pt;
+    }
+    th {
+      text-align: left;
+      background: #f3f4f6;
+      border-bottom: 1.5px solid #111827;
+      padding: 7pt 8pt;
+      font-size: 9pt;
+      text-transform: uppercase;
+    }
+    td {
+      border-bottom: 1px solid #e5e7eb;
+      padding: 7pt 8pt;
+    }
+    .num { text-align: right; }
+    .totals {
+      width: 42%;
+      margin-left: auto;
+      margin-top: 14pt;
+    }
+    .totals td { border-bottom: none; padding: 4pt 8pt; }
+    .totals .grand td {
+      border-top: 1.5px solid #111827;
+      font-weight: 700;
+      font-size: 11pt;
+      padding-top: 8pt;
+    }
+    .footer-note {
+      margin-top: 28pt;
+      padding: 10pt;
+      background: #f9fafb;
+      border-left: 3px solid #2563eb;
+      font-size: 9pt;
+      color: #374151;
+    }
+  </style>
+</head>
+<body>
+  <div class="header">
+    <div>
+      <div class="brand">CHARTA LABS</div>
+      <div>420 Typesetter Way, Suite 300</div>
+      <div>billing@charta.dev</div>
+    </div>
+    <div class="meta">
+      <div><strong>INVOICE #INV-2026-0412</strong></div>
+      <div>Issued: December 13, 2026</div>
+      <div>Due: January 12, 2027</div>
+    </div>
+  </div>
+
+  <div>
+    <strong>Bill To:</strong><br />
+    Northstar Analytics Inc.<br />
+    880 Market Street, San Francisco, CA 94102
+  </div>
+
+  <table>
+    <thead>
+      <tr>
+        <th>Description</th>
+        <th class="num">Qty</th>
+        <th class="num">Unit Price</th>
+        <th class="num">Amount</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>Charta Enterprise PDF Engine License (Annual)</td>
+        <td class="num">1</td>
+        <td class="num">$4,800.00</td>
+        <td class="num">$4,800.00</td>
+      </tr>
+      <tr>
+        <td>Custom CSS Paged Media Template Migration</td>
+        <td class="num">16</td>
+        <td class="num">$185.00</td>
+        <td class="num">$2,960.00</td>
+      </tr>
+      <tr>
+        <td>PDF/UA Accessibility Audit &amp; Compliance Pack</td>
+        <td class="num">1</td>
+        <td class="num">$1,250.00</td>
+        <td class="num">$1,250.00</td>
+      </tr>
+    </tbody>
+  </table>
+
+  <table class="totals">
+    <tr><td>Subtotal</td><td class="num">$9,010.00</td></tr>
+    <tr><td>Tax (8.5%)</td><td class="num">$765.85</td></tr>
+    <tr class="grand"><td>Total Due</td><td class="num">$9,775.85</td></tr>
+  </table>
+
+  <div class="footer-note">
+    Payment Terms: Net 30 via ACH or wire transfer. Please reference invoice number INV-2026-0412.
+  </div>
+</body>
+</html>

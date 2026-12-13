@@ -1,0 +1,16 @@
+[package]
+name = "charta-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "charta"
+path = "src/main.rs"
+
+[dependencies]
+charta.workspace = true
+
+[lints]
+workspace = true

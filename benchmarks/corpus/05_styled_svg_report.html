@@ -1,0 +1,46 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Quarterly Performance Report</title>
+  <style>
+    @page { size: A4; margin: 18mm; }
+    body { font-family: sans-serif; font-size: 10pt; color: #1f2937; margin: 0; }
+    h1 { font-size: 18pt; color: #0f172a; margin-bottom: 6pt; }
+    .subtitle { color: #64748b; margin-bottom: 18pt; }
+    .cards { display: flex; gap: 12pt; margin-bottom: 20pt; }
+    .card { flex: 1; padding: 12pt; border: 1pt solid #e2e8f0; border-radius: 6pt; background: #f8fafc; }
+    .metric { font-size: 18pt; font-weight: 700; color: #0f172a; }
+    .label { font-size: 8.5pt; color: #64748b; text-transform: uppercase; }
+    .chart-box { border: 1pt solid #e2e8f0; border-radius: 6pt; padding: 14pt; }
+  </style>
+</head>
+<body>
+  <h1>Q4 Rendering Throughput Report</h1>
+  <div class="subtitle">Pure-Rust Fragmentation Engine vs. Legacy Python Pipeline</div>
+
+  <div class="cards">
+    <div class="card"><div class="label">Median Latency</div><div class="metric">14.2 ms</div></div>
+    <div class="card"><div class="label">Peak RSS</div><div class="metric">38 MB</div></div>
+    <div class="card"><div class="label">Daily PDFs</div><div class="metric">4.8M</div></div>
+  </div>
+
+  <div class="chart-box">
+    <h3>Monthly Throughput (Millions of Pages)</h3>
+    <svg width="480" height="180" viewBox="0 0 480 180" xmlns="http://www.w3.org/2000/svg">
+      <rect x="0" y="0" width="480" height="180" fill="#ffffff" />
+      <line x1="40" y1="150" x2="460" y2="150" stroke="#94a3b8" stroke-width="1" />
+      <rect x="60" y="105" width="48" height="45" fill="#93c5fd" rx="3" />
+      <rect x="140" y="80" width="48" height="70" fill="#60a5fa" rx="3" />
+      <rect x="220" y="55" width="48" height="95" fill="#3b82f6" rx="3" />
+      <rect x="300" y="32" width="48" height="118" fill="#2563eb" rx="3" />
+      <rect x="380" y="18" width="48" height="132" fill="#1d4ed8" rx="3" />
+      <text x="84" y="166" font-size="10" text-anchor="middle" fill="#475569">Aug</text>
+      <text x="164" y="166" font-size="10" text-anchor="middle" fill="#475569">Sep</text>
+      <text x="244" y="166" font-size="10" text-anchor="middle" fill="#475569">Oct</text>
+      <text x="324" y="166" font-size="10" text-anchor="middle" fill="#475569">Nov</text>
+      <text x="404" y="166" font-size="10" text-anchor="middle" fill="#475569">Dec</text>
+    </svg>
+  </div>
+</body>
+</html>

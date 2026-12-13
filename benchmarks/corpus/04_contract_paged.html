@@ -1,0 +1,48 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Master Services Agreement</title>
+  <style>
+    @page {
+      size: A4;
+      margin: 25mm 22mm 25mm 22mm;
+      @top-left { content: "MASTER SERVICES AGREEMENT"; font-size: 8pt; color: #6b7280; }
+      @top-right { content: "REF: MSA-2026-09"; font-size: 8pt; color: #6b7280; }
+      @bottom-center { content: "Page " counter(page) " of " counter(pages); font-size: 8.5pt; color: #374151; }
+    }
+    @page :first {
+      @top-left { content: none; }
+      @top-right { content: none; }
+    }
+    body { font-family: Georgia, serif; font-size: 10.5pt; line-height: 1.55; color: #111827; }
+    h1 { text-align: center; font-size: 18pt; margin-bottom: 18pt; }
+    h2 { font-size: 12pt; margin-top: 16pt; break-after: avoid; }
+    p { orphans: 3; widows: 3; text-align: justify; }
+    .signature-block {
+      break-inside: avoid;
+      margin-top: 28pt;
+      display: flex;
+      justify-content: space-between;
+      gap: 24pt;
+    }
+    .sig { width: 45%; border-top: 1pt solid #111827; padding-top: 6pt; font-size: 9pt; }
+  </style>
+</head>
+<body>
+  <h1>MASTER SERVICES AGREEMENT</h1>
+  <p>This Master Services Agreement ("Agreement") is entered into as of December 13, 2026, by and between Charta Labs Inc. ("Provider") and Client Corporation ("Client").</p>
+  <h2>1. Scope of Services</h2>
+  <p>Provider agrees to deliver high-throughput document layout, pagination, and archival PDF generation services in accordance with each Statement of Work executed under this Agreement. All deliverables shall adhere to deterministic rendering guarantees and strict data isolation boundaries.</p>
+  <h2>2. Confidentiality and Data Security</h2>
+  <p>Each party shall protect the Confidential Information of the other party with at least the same degree of care it uses to protect its own confidential information, and in no event less than a reasonable degree of care. Untrusted document inputs shall be processed within bounded memory and execution budgets.</p>
+  <h2>3. Intellectual Property</h2>
+  <p>Client retains all right, title, and interest in and to Client Data and rendered output documents. Provider retains all intellectual property rights in the underlying rendering engine, layout algorithms, and generic software libraries.</p>
+  <h2>4. Term and Termination</h2>
+  <p>This Agreement commences on the Effective Date and continues for an initial term of twelve (12) months, renewing automatically for successive annual periods unless either party delivers written notice of non-renewal at least thirty (30) days prior to the end of the then-current term.</p>
+  <div class="signature-block">
+    <div class="sig">Authorized Signature — Provider<br />Date: ______________________</div>
+    <div class="sig">Authorized Signature — Client<br />Date: ______________________</div>
+  </div>
+</body>
+</html>

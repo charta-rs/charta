@@ -1,0 +1,63 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Flexbox Resume</title>
+  <style>
+    @page { size: Letter; margin: 14mm; }
+    body { font-family: sans-serif; font-size: 9.5pt; color: #1f2937; margin: 0; }
+    .layout { display: flex; gap: 18pt; }
+    .sidebar { width: 32%; background: #f3f4f6; padding: 14pt; border-radius: 6pt; }
+    .main { width: 68%; }
+    h1 { font-size: 20pt; margin: 0 0 4pt 0; color: #111827; }
+    .role { color: #2563eb; font-weight: 600; margin-bottom: 14pt; }
+    h2 { font-size: 11pt; text-transform: uppercase; letter-spacing: 0.05em; border-bottom: 1pt solid #d1d5db; padding-bottom: 3pt; margin-top: 14pt; }
+    .job-header { display: flex; justify-content: space-between; font-weight: 700; margin-top: 8pt; }
+    .tags { display: flex; flex-wrap: wrap; gap: 4pt; margin-top: 6pt; }
+    .tag { background: #dbeafe; color: #1e40af; padding: 2pt 6pt; border-radius: 3pt; font-size: 8pt; }
+    ul { padding-left: 14pt; margin: 4pt 0 10pt 0; }
+    li { margin-bottom: 3pt; }
+  </style>
+</head>
+<body>
+  <div class="layout">
+    <aside class="sidebar">
+      <h1>Alex Rivera</h1>
+      <div class="role">Staff Systems Engineer</div>
+      <h2>Contact</h2>
+      <div>alex@example.dev</div>
+      <div>San Francisco, CA</div>
+      <div>github.com/alexrivera</div>
+      <h2>Core Skills</h2>
+      <div class="tags">
+        <span class="tag">Rust</span>
+        <span class="tag">CSS Layout</span>
+        <span class="tag">Typography</span>
+        <span class="tag">PDF Spec</span>
+        <span class="tag">WebAssembly</span>
+        <span class="tag">PyO3</span>
+      </div>
+    </aside>
+    <main class="main">
+      <h2>Experience</h2>
+      <div class="job-header">
+        <span>Principal Rendering Engineer — PrintScale</span>
+        <span>2023 – Present</span>
+      </div>
+      <ul>
+        <li>Architected a fragmentation-first document pagination engine in pure Rust.</li>
+        <li>Reduced p99 PDF invoice latency from 840ms to 19ms across 12M daily renders.</li>
+        <li>Built automated pixel-diff conformance suite covering CSS Paged Media Level 3.</li>
+      </ul>
+      <div class="job-header">
+        <span>Senior Systems Engineer — CloudDocs</span>
+        <span>2020 – 2023</span>
+      </div>
+      <ul>
+        <li>Replaced headless Chromium fleet with native rendering workers, cutting RAM by 85%.</li>
+        <li>Designed zero-copy arena DOM and OpenType font subsetting pipeline.</li>
+      </ul>
+    </main>
+  </div>
+</body>
+</html>
