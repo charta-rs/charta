@@ -12,7 +12,7 @@ use charta_layout::{
     FontContext, LayoutDocument, LayoutError, layout_document_with_base_dir,
 };
 use charta_paint::paint_document;
-use charta_pdf::{PdfError, emit_pdf};
+use charta_pdf::{PdfDocumentMetadata, PdfError, emit_pdf_with_metadata};
 use thiserror::Error;
 
 pub use charta_css::{ComputedStyle, Edges, PageSize};
@@ -155,7 +155,12 @@ impl Engine {
     ) -> Result<Vec<u8>, ChartaError> {
         let layout = self.layout_html_with(html, options)?;
         let display_lists = paint_document(&layout);
-        let pdf_bytes = emit_pdf(&display_lists)?;
+        let metadata = PdfDocumentMetadata {
+            title: layout.title.clone(),
+            bookmarks: layout.bookmarks.clone(),
+            anchors: layout.anchors.clone(),
+        };
+        let pdf_bytes = emit_pdf_with_metadata(&display_lists, &metadata)?;
         Ok(pdf_bytes)
     }
 }
@@ -281,6 +286,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn parses_styles_and_renders_all_benchmark_corpus_files() {
         let corpus_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../benchmarks/corpus");
         if !corpus_dir.exists() {
@@ -330,6 +336,13 @@ mod tests {
                     "financial ledger page {} missing repeated <thead>",
                     idx + 1
                 );
+                assert!(
+                    page_text.contains("FY2026 General Ledger")
+                        && page_text.contains("CONFIDENTIAL")
+                        && page_text.contains(&format!("Page {} of {}", idx + 1, layout.pages.len())),
+                    "financial ledger page {} missing @page margin boxes",
+                    idx + 1
+                );
             }
             // Even rows get zebra background `#f9fafb` via `tbody tr:nth-child(even)`.
             let has_zebra_bg = layout.pages[0].fragments.iter().any(|f| {
@@ -374,6 +387,41 @@ mod tests {
             );
         }
 
+        // Verify `04_contract_paged.html` suppresses `@top-left`/`@top-right` on `:first`
+        // and renders `"Page 1 of ..."` in `@bottom-center` plus heading bookmarks.
+        let contract_path = corpus_dir.join("04_contract_paged.html");
+        if contract_path.exists() {
+            let html = fs::read_to_string(&contract_path).unwrap();
+            let layout = engine
+                .layout_html_with(&html, &RenderOptions::default())
+                .unwrap();
+            assert_ne!(layout.pages.len(), 0);
+            let p1_text: String = layout.pages[0]
+                .fragments
+                .iter()
+                .filter_map(|f| match &f.kind {
+                    FragmentKind::TextLine { runs, .. } => {
+                        Some(runs.iter().map(|r| r.text.as_str()).collect::<String>())
+                    }
+                    FragmentKind::Box { .. } | FragmentKind::Image { .. } => None,
+                })
+                .collect();
+            assert!(
+                !p1_text.contains("REF: MSA-2026-09"),
+                "@page :first must suppress @top-right on page 1"
+            );
+            let expected_footer = format!("Page 1 of {}", layout.pages.len());
+            assert!(
+                p1_text.contains(&expected_footer),
+                "expected '{expected_footer}' in @bottom-center"
+            );
+            assert!(
+                layout.bookmarks.len() >= 5,
+                "expected H1+H2 bookmarks in contract, got {}",
+                layout.bookmarks.len()
+            );
+        }
+
         // Verify `05_styled_svg_report.html` lays out 3 flex cards side-by-side and embeds the SVG chart.
         let svg_path = corpus_dir.join("05_styled_svg_report.html");
         if svg_path.exists() {
@@ -388,6 +436,67 @@ mod tests {
                 .any(|f| matches!(f.kind, FragmentKind::Image { .. }));
             assert!(has_svg, "expected inline SVG chart fragment in 05_styled_svg_report.html");
         }
+    }
+
+    #[test]
+    fn renders_paged_media_book_with_named_pages_running_headers_links_and_bookmarks() {
+        let html = r##"<!DOCTYPE html>
+            <html>
+              <head>
+                <title>Charta Technical Manual</title>
+                <style>
+                  @page {
+                    size: A4;
+                    margin: 22mm 18mm;
+                    @top-left { content: element(doc-header); }
+                    @top-right { content: string(chapter); font-size: 8.5pt; color: #475569; }
+                    @bottom-center { content: "Page " counter(page) " of " counter(pages); font-size: 8.5pt; }
+                  }
+                  @page :first {
+                    @top-left { content: none; }
+                    @top-right { content: none; }
+                    @bottom-center { content: none; }
+                  }
+                  @page landscape {
+                    size: A4 landscape;
+                    margin: 16mm;
+                  }
+                  .hdr { position: running(doc-header); font-size: 8.5pt; font-weight: 700; color: #1e3a8a; }
+                  h1 { string-set: chapter content(text); }
+                  .ch { break-before: always; }
+                  .wide { page: landscape; }
+                </style>
+              </head>
+              <body>
+                <div class="hdr">CHARTA MANUAL</div>
+                <h1 id="cover">Charta Technical Manual</h1>
+                <p>Table of Contents: <a href="#sec-layout">Layout Engine</a> | <a href="#sec-wide">Metrics</a> | <a href="https://example.com/charta">Website</a></p>
+                <section class="ch">
+                  <h1 id="sec-layout">1. Layout Engine</h1>
+                  <h2>1.1 Pagination</h2>
+                  <p>Fragmentation-first pagination with exact page counters.</p>
+                </section>
+                <section class="wide">
+                  <h1 id="sec-wide">2. Benchmark Matrix</h1>
+                  <p>Wide landscape table appendix.</p>
+                </section>
+              </body>
+            </html>"##;
+
+        let engine = Engine::new();
+        let pdf1 = engine.render_html(html).unwrap();
+        let pdf2 = engine.render_html(html).unwrap();
+        assert_valid_pdf(&pdf1, "paged media book");
+        assert_eq!(pdf1, pdf2, "paged media PDF must be deterministic");
+
+        let lossy = String::from_utf8_lossy(&pdf1);
+        assert!(lossy.contains("/Outlines"), "expected PDF bookmarks /Outlines");
+        assert!(
+            lossy.contains("/Subtype /Link") || lossy.contains("/Subtype/Link"),
+            "expected clickable PDF link annotations"
+        );
+        assert!(lossy.contains("https://example.com/charta"));
+        assert!(lossy.contains("sec-layout"));
     }
 
     #[test]

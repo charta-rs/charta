@@ -43,6 +43,7 @@ use crate::{Fragment, FragmentKind, LayoutError, Rect};
 /// A CSS Flexbox or CSS Grid container node ready for `taffy` layout & fragmentation.
 #[derive(Debug, Clone)]
 pub(crate) struct FlexGridNode {
+    pub id: Option<String>,
     pub style: ComputedStyle,
     pub children: Vec<FlexGridItem>,
 }
@@ -83,8 +84,15 @@ pub(crate) fn build_flex_grid_node(
     elem_id: NodeId,
     preserve_ws: bool,
     base_dir: Option<&Path>,
+    active_href: Option<&str>,
 ) -> FlexGridNode {
     let style = style_tree.get(elem_id).clone();
+    let el_data = doc.element(elem_id);
+    let next_href = if el_data.is_some_and(|e| e.tag.eq_ignore_ascii_case("a")) {
+        el_data.and_then(|e| e.attr("href")).or(active_href)
+    } else {
+        active_href
+    };
     let mut children = Vec::new();
     let mut pending_text: Vec<InlineItem> = Vec::new();
 
@@ -97,27 +105,52 @@ pub(crate) fn build_flex_grid_node(
                 }
                 flush_anonymous_text_item(&mut pending_text, &style, &mut children);
                 let child_preserve = preserve_ws || el.tag.eq_ignore_ascii_case("pre");
+                let child_href = if el.tag.eq_ignore_ascii_case("a") {
+                    el.attr("href").or(next_href)
+                } else {
+                    next_href
+                };
 
                 if el.tag.eq_ignore_ascii_case("img") {
-                    if let Some(replaced) = build_img_node(doc, style_tree, child_id, base_dir) {
+                    if let Some(replaced) =
+                        build_img_node(doc, style_tree, child_id, base_dir, child_href)
+                    {
                         children.push(FlexGridItem::Replaced(replaced));
                     }
                 } else if el.tag.eq_ignore_ascii_case("svg") {
-                    if let Some(replaced) = build_svg_node(doc, style_tree, child_id) {
+                    if let Some(replaced) = build_svg_node(doc, style_tree, child_id, child_href) {
                         children.push(FlexGridItem::Replaced(replaced));
                     }
                 } else if is_flex_or_grid(child_style.display) {
-                    let nested =
-                        build_flex_grid_node(doc, style_tree, child_id, child_preserve, base_dir);
+                    let nested = build_flex_grid_node(
+                        doc,
+                        style_tree,
+                        child_id,
+                        child_preserve,
+                        base_dir,
+                        child_href,
+                    );
                     children.push(FlexGridItem::FlexGrid(Box::new(nested)));
                 } else if child_style.display == CssDisplay::Table {
-                    let table =
-                        build_table_node(doc, style_tree, child_id, child_preserve, base_dir);
+                    let table = build_table_node(
+                        doc,
+                        style_tree,
+                        child_id,
+                        child_preserve,
+                        base_dir,
+                        child_href,
+                    );
                     children.push(FlexGridItem::Table(table));
                 } else {
                     // Per CSS Flexbox §4 & Grid §4, direct children (including `<span>`) are blockified.
-                    let block =
-                        build_block_element(doc, style_tree, child_id, child_preserve, base_dir);
+                    let block = build_block_element(
+                        doc,
+                        style_tree,
+                        child_id,
+                        child_preserve,
+                        base_dir,
+                        child_href,
+                    );
                     children.push(FlexGridItem::Block(block));
                 }
             }
@@ -127,6 +160,7 @@ pub(crate) fn build_flex_grid_node(
                     text: raw.clone(),
                     style: text_style,
                     preserve_whitespace: preserve_ws,
+                    link_href: next_href.map(ToString::to_string),
                 });
             }
             _ => {}
@@ -137,7 +171,11 @@ pub(crate) fn build_flex_grid_node(
     // Stable sort by CSS `order` property (default 0 preserves DOM order).
     children.sort_by_key(|item| item.style().order);
 
-    FlexGridNode { style, children }
+    FlexGridNode {
+        id: el_data.and_then(|e| e.id()).map(ToString::to_string),
+        style,
+        children,
+    }
 }
 
 fn flush_anonymous_text_item(
@@ -173,11 +211,16 @@ fn flush_anonymous_text_item(
         };
         anon_style.display = CssDisplay::Block;
         out.push(FlexGridItem::Block(BlockNode {
+            id: None,
             style: anon_style.clone(),
             is_hr: false,
+            string_sets: Vec::new(),
+            bookmark: None,
             children: vec![BlockChild::Inline {
                 items: std::mem::take(pending),
                 style: anon_style,
+                anchors: Vec::new(),
+                string_sets: Vec::new(),
             }],
         }));
     } else {
@@ -416,7 +459,7 @@ fn measure_block_content_intrinsic_widths(
     let mut max_w = 0.0_f32;
     for child in &block.children {
         let (c_min, c_max) = match child {
-            BlockChild::Inline { items, style } => {
+            BlockChild::Inline { items, style, .. } => {
                 let prepared = crate::inline::PreparedInline::prepare(items, style, font_cx, layout_cx);
                 prepared.content_widths()
             }
@@ -424,6 +467,7 @@ fn measure_block_content_intrinsic_widths(
             BlockChild::Table(t) => measure_table_intrinsic_widths(t, font_cx, layout_cx),
             BlockChild::FlexGrid(fg) => measure_flex_grid_intrinsic_widths(fg, font_cx, layout_cx),
             BlockChild::Replaced(r) => measure_replaced_intrinsic_widths(r),
+            BlockChild::RunningElement { .. } => (0.0, 0.0),
         };
         min_w = min_w.max(c_min);
         max_w = max_w.max(c_max);
@@ -558,14 +602,28 @@ pub(crate) fn layout_unpaginated_flex_grid(
 pub(crate) fn layout_flex_grid_paginated(
     paginator: &mut Paginator<'_>,
     node: &FlexGridNode,
-    container_x: Pt,
-    container_width: Pt,
+    mut container_x: Pt,
+    mut container_width: Pt,
 ) -> Result<(), LayoutError> {
     let style = &node.style;
 
-    if style.break_before == BreakRule::Always && paginator.page_has_content {
-        paginator.new_page()?;
+    let initial_ox = paginator.current_page().style.margin.left;
+    let initial_cw = paginator.current_page().style.content_width();
+    let matches_page_box = (container_x.raw() - initial_ox.raw()).abs() < 0.05
+        && (container_width.raw() - initial_cw.raw()).abs() < 0.05;
+
+    let switched = paginator.switch_page_name(style.page.as_deref())?;
+    paginator.apply_forced_break(style.break_before)?;
+    if (switched || style.break_before.is_forced()) && matches_page_box {
+        container_x = paginator.current_page().style.margin.left;
+        container_width = paginator.current_page().style.content_width();
     }
+
+    if let Some(id) = &node.id {
+        let (_, origin_y) = paginator.content_origin();
+        paginator.record_anchor(id, container_x, Pt(origin_y.raw() + paginator.cursor_y.raw()));
+    }
+    paginator.record_element_counter_reset(style);
 
     let (border_box_w, border_box_x) =
         resolve_outer_flex_grid_box(style, container_x, container_width);

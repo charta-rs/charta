@@ -36,6 +36,8 @@ pub enum ImageSource {
 /// A resolved replaced layout box (`<img>` or inline `<svg>`).
 #[derive(Debug, Clone)]
 pub(crate) struct ReplacedNode {
+    pub id: Option<String>,
+    pub link_href: Option<String>,
     pub style: ComputedStyle,
     pub source: ImageSource,
     pub natural_width: Pt,
@@ -51,6 +53,7 @@ pub(crate) fn build_img_node(
     style_tree: &StyleTree,
     img_id: NodeId,
     base_dir: Option<&Path>,
+    active_href: Option<&str>,
 ) -> Option<ReplacedNode> {
     let el = doc.element(img_id)?;
     let src = el.attr("src")?.trim();
@@ -63,6 +66,8 @@ pub(crate) fn build_img_node(
     let attr_height = el.attr("height").and_then(parse_html_dimension_pt);
 
     Some(ReplacedNode {
+        id: el.id().map(ToString::to_string),
+        link_href: active_href.map(ToString::to_string),
         style: style_tree.get(img_id).clone(),
         source,
         natural_width,
@@ -77,6 +82,7 @@ pub(crate) fn build_svg_node(
     doc: &Document,
     style_tree: &StyleTree,
     svg_id: NodeId,
+    active_href: Option<&str>,
 ) -> Option<ReplacedNode> {
     let el = doc.element(svg_id)?;
     let style = style_tree.get(svg_id).clone();
@@ -102,6 +108,8 @@ pub(crate) fn build_svg_node(
     };
 
     Some(ReplacedNode {
+        id: el.id().map(ToString::to_string),
+        link_href: active_href.map(ToString::to_string),
         style,
         source: ImageSource::Svg(Arc::new(xml.into_bytes())),
         natural_width: Pt(natural_width.raw().max(1.0)),

@@ -5,7 +5,7 @@ use std::sync::OnceLock;
 use charta_dom::{Document, NodeData, NodeId};
 
 use crate::parser::{
-    Declaration, PagePseudo, Property, Stylesheet, parse_inline_declarations, parse_stylesheet,
+    Declaration, PageRule, Property, Stylesheet, parse_inline_declarations, parse_stylesheet,
 };
 use crate::selector::Specificity;
 use crate::values::{
@@ -13,8 +13,8 @@ use crate::values::{
     RawGridTrackBreadth, RawGridTrackEntry, RawGridTrackSize, SizeLength,
 };
 use crate::{
-    BorderSide, BorderStyle, Borders, Color, ComputedStyle, CornerRadii, Edges, GridTrackBreadth,
-    GridTrackEntry, GridTrackSize, PageStyle, Pt, SizeValue,
+    BorderSide, BorderStyle, Borders, Color, ComputedStyle, ContentValue, CornerRadii, Edges,
+    GridTrackBreadth, GridTrackEntry, GridTrackSize, MarginBoxKind, PageStyle, Pt, SizeValue,
 };
 
 /// Minimal built-in User-Agent stylesheet providing print-sane HTML defaults.
@@ -35,12 +35,13 @@ caption { display: table-caption; text-align: center; }
 img, svg { display: inline-block; }
 span, a, strong, b, em, i, small, code, br, u, s, sub, sup, label { display: inline; }
 body { margin: 0; font-size: 12pt; line-height: 1.4; }
-h1 { font-size: 24pt; font-weight: 700; margin: 12pt 0; break-after: avoid; }
-h2 { font-size: 18pt; font-weight: 700; margin: 10pt 0; break-after: avoid; }
-h3 { font-size: 14pt; font-weight: 700; margin: 8pt 0; break-after: avoid; }
-h4 { font-size: 12pt; font-weight: 700; margin: 6pt 0; break-after: avoid; }
-h5 { font-size: 10pt; font-weight: 700; margin: 4pt 0; break-after: avoid; }
-h6 { font-size: 9pt; font-weight: 700; margin: 4pt 0; break-after: avoid; }
+a { color: #1d4ed8; }
+h1 { font-size: 24pt; font-weight: 700; margin: 12pt 0; break-after: avoid; bookmark-level: 1; }
+h2 { font-size: 18pt; font-weight: 700; margin: 10pt 0; break-after: avoid; bookmark-level: 2; }
+h3 { font-size: 14pt; font-weight: 700; margin: 8pt 0; break-after: avoid; bookmark-level: 3; }
+h4 { font-size: 12pt; font-weight: 700; margin: 6pt 0; break-after: avoid; bookmark-level: 4; }
+h5 { font-size: 10pt; font-weight: 700; margin: 4pt 0; break-after: avoid; bookmark-level: 5; }
+h6 { font-size: 9pt; font-weight: 700; margin: 4pt 0; break-after: avoid; bookmark-level: 6; }
 p { margin: 6pt 0; }
 strong, b, th { font-weight: 700; }
 th { text-align: center; }
@@ -54,11 +55,39 @@ fn ua_stylesheet() -> &'static Stylesheet {
     UA.get_or_init(|| parse_stylesheet(UA_STYLESHEET_CSS))
 }
 
+/// Resolved style for a single generated `@page` margin box.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MarginBoxStyle {
+    pub kind: MarginBoxKind,
+    pub style: ComputedStyle,
+}
+
+/// Fully cascaded `@page` properties for one physical page, including active margin boxes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolvedPageStyle {
+    pub page: PageStyle,
+    pub background_color: Color,
+    pub page_counter_reset: Option<i32>,
+    pub margin_boxes: Vec<MarginBoxStyle>,
+}
+
+impl ResolvedPageStyle {
+    /// Looks up the cascaded style for a specific margin box, if generated (content != normal/none).
+    #[must_use]
+    pub fn margin_box(&self, kind: MarginBoxKind) -> Option<&MarginBoxStyle> {
+        self.margin_boxes.iter().find(|mb| mb.kind == kind)
+    }
+}
+
 /// Resolved styles for an entire [`Document`], stored flat and indexed by [`NodeId::index()`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct StyleTree {
     pub page: PageStyle,
     pub first_page: Option<PageStyle>,
+    default_page: PageStyle,
+    page_rules: Vec<PageRule>,
+    root_font_size: Pt,
+    page_base_style: ComputedStyle,
     styles: Vec<ComputedStyle>,
 }
 
@@ -80,6 +109,26 @@ impl StyleTree {
     pub fn is_empty(&self) -> bool {
         self.styles.is_empty()
     }
+
+    /// Resolves `@page` geometry, page-context styling, `counter-reset: page`, and all
+    /// generated margin boxes for a physical page `(page_number, page_name, is_blank)`.
+    #[must_use]
+    pub fn resolve_page(
+        &self,
+        page_number: usize,
+        page_name: Option<&str>,
+        is_blank: bool,
+    ) -> ResolvedPageStyle {
+        resolve_page_for(
+            &self.page_rules,
+            self.default_page,
+            &self.page_base_style,
+            self.root_font_size,
+            page_number,
+            page_name,
+            is_blank,
+        )
+    }
 }
 
 /// Resolves `@page` styles and cascaded [`ComputedStyle`]s for every node in `doc`.
@@ -89,7 +138,6 @@ pub fn resolve_styles(
     author_sheet: &Stylesheet,
     default_page: PageStyle,
 ) -> StyleTree {
-    let (page, first_page) = resolve_page_styles(author_sheet, default_page);
     let ua_sheet = ua_stylesheet();
 
     let mut styles = vec![ComputedStyle::default(); doc.len()];
@@ -123,33 +171,187 @@ pub fn resolve_styles(
         }
     }
 
+    let page_base_style = doc
+        .body()
+        .map(|id| styles[id.index()].clone())
+        .unwrap_or_default();
+
+    let (page, first_page) = resolve_page_styles(&author_sheet.page_rules, default_page);
+
     StyleTree {
         page,
         first_page,
+        default_page,
+        page_rules: author_sheet.page_rules.clone(),
+        root_font_size,
+        page_base_style,
         styles,
     }
 }
 
-fn resolve_page_styles(sheet: &Stylesheet, default_page: PageStyle) -> (PageStyle, Option<PageStyle>) {
+fn resolve_page_styles(
+    page_rules: &[PageRule],
+    default_page: PageStyle,
+) -> (PageStyle, Option<PageStyle>) {
     let mut base = default_page;
-    for rule in &sheet.page_rules {
-        if rule.pseudo.is_none() {
+    for rule in page_rules {
+        if rule
+            .selectors
+            .iter()
+            .any(|s| s.name.is_none() && s.pseudos.is_empty())
+        {
             apply_page_rule(&mut base, rule);
         }
     }
 
-    let mut first: Option<PageStyle> = None;
-    for rule in &sheet.page_rules {
-        if rule.pseudo == Some(PagePseudo::First) {
-            let target = first.get_or_insert(base);
-            apply_page_rule(target, rule);
+    let first_resolved = resolve_page_for(
+        page_rules,
+        default_page,
+        &ComputedStyle::default(),
+        Pt(12.0),
+        1,
+        None,
+        false,
+    );
+    let first_page = if first_resolved.page == base {
+        None
+    } else {
+        Some(first_resolved.page)
+    };
+
+    (base, first_page)
+}
+
+#[allow(clippy::too_many_lines)]
+fn resolve_page_for(
+    page_rules: &[PageRule],
+    default_page: PageStyle,
+    base_doc_style: &ComputedStyle,
+    root_font_size: Pt,
+    page_number: usize,
+    page_name: Option<&str>,
+    is_blank: bool,
+) -> ResolvedPageStyle {
+    // Collect matching `@page` rules sorted by (specificity, rule_order) per CSS Paged Media §6.2.
+    let mut matching: Vec<((u16, u16, u16), usize, &PageRule)> = Vec::new();
+    for (rule_order, rule) in page_rules.iter().enumerate() {
+        let mut best_spec: Option<(u16, u16, u16)> = None;
+        for selector in &rule.selectors {
+            if selector.matches(page_number, page_name, is_blank) {
+                let spec = selector.specificity();
+                best_spec = Some(match best_spec {
+                    Some(prev) => prev.max(spec),
+                    None => spec,
+                });
+            }
+        }
+        if let Some(spec) = best_spec {
+            matching.push((spec, rule_order, rule));
+        }
+    }
+    matching.sort_by_key(|&(spec, order, _)| (spec, order));
+
+    let mut page = default_page;
+    let mut page_ordered_decls: Vec<OrderedDecl<'_>> = Vec::new();
+    for &(spec, rule_order, rule) in &matching {
+        apply_page_rule(&mut page, rule);
+        let mapped_spec = Specificity(spec.0, spec.1, spec.2);
+        for (decl_order, decl) in rule.declarations.iter().enumerate() {
+            let origin = if decl.important {
+                CascadeOrigin::AuthorImportant
+            } else {
+                CascadeOrigin::AuthorNormal
+            };
+            page_ordered_decls.push(OrderedDecl {
+                key: CascadeKey {
+                    origin,
+                    specificity: mapped_spec,
+                    rule_order,
+                    decl_order,
+                },
+                property: OwnedOrRef::Ref(&decl.property),
+            });
+        }
+    }
+    page_ordered_decls.sort_by_key(|d| d.key);
+
+    let mut page_ctx_style = inherit_from(base_doc_style);
+    apply_declarations(
+        &mut page_ctx_style,
+        &page_ordered_decls,
+        base_doc_style.font_size,
+        root_font_size,
+    );
+
+    let page_counter_reset = page_ctx_style
+        .counter_reset
+        .iter()
+        .rev()
+        .find(|(name, _)| name.eq_ignore_ascii_case("page"))
+        .map(|(_, val)| *val);
+
+    // Resolve each of the 16 margin boxes that has at least one matching rule.
+    let mut margin_boxes = Vec::new();
+    for kind in MarginBoxKind::ALL {
+        let mut box_decls: Vec<OrderedDecl<'_>> = Vec::new();
+        for &(spec, rule_order, rule) in &matching {
+            let mapped_spec = Specificity(spec.0, spec.1, spec.2);
+            for (mb_idx, mb_rule) in rule.margin_boxes.iter().enumerate() {
+                if mb_rule.kind != kind {
+                    continue;
+                }
+                for (decl_order, decl) in mb_rule.declarations.iter().enumerate() {
+                    let origin = if decl.important {
+                        CascadeOrigin::AuthorImportant
+                    } else {
+                        CascadeOrigin::AuthorNormal
+                    };
+                    box_decls.push(OrderedDecl {
+                        key: CascadeKey {
+                            origin,
+                            specificity: mapped_spec,
+                            rule_order: rule_order * 64 + mb_idx,
+                            decl_order,
+                        },
+                        property: OwnedOrRef::Ref(&decl.property),
+                    });
+                }
+            }
+        }
+        if box_decls.is_empty() {
+            continue;
+        }
+        box_decls.sort_by_key(|d| d.key);
+
+        let mut mb_style = inherit_from(&page_ctx_style);
+        mb_style.text_align = kind.default_text_align();
+        mb_style.vertical_align = kind.default_vertical_align();
+        mb_style.content = ContentValue::Normal;
+        apply_declarations(
+            &mut mb_style,
+            &box_decls,
+            page_ctx_style.font_size,
+            root_font_size,
+        );
+
+        // Per CSS Paged Media §4.2, a margin box is generated iff `content` is neither `normal` nor `none`.
+        if !matches!(mb_style.content, ContentValue::Normal | ContentValue::None) {
+            margin_boxes.push(MarginBoxStyle {
+                kind,
+                style: mb_style,
+            });
         }
     }
 
-    (base, first)
+    ResolvedPageStyle {
+        page,
+        background_color: page_ctx_style.background_color,
+        page_counter_reset,
+        margin_boxes,
+    }
 }
 
-fn apply_page_rule(page: &mut PageStyle, rule: &crate::parser::PageRule) {
+fn apply_page_rule(page: &mut PageStyle, rule: &PageRule) {
     if let Some(size) = rule.size {
         page.size = size;
     }
@@ -183,6 +385,7 @@ fn inherit_from(parent: &ComputedStyle) -> ComputedStyle {
         border_collapse: parent.border_collapse,
         border_spacing: parent.border_spacing,
         caption_side: parent.caption_side,
+        page: parent.page.clone(),
         orphans: parent.orphans,
         widows: parent.widows,
         ..ComputedStyle::default()
@@ -689,6 +892,15 @@ fn apply_declarations(
             Property::GridRowStart(s) => computed.grid_row_start = *s,
             Property::GridRowEnd(e) => computed.grid_row_end = *e,
             Property::ObjectFit(of) => computed.object_fit = *of,
+            Property::Page(name) => computed.page.clone_from(name),
+            Property::Position(pos) => computed.position = pos.clone(),
+            Property::StringSet(entries) => computed.string_set.clone_from(entries),
+            Property::Content(val) => computed.content = val.clone(),
+            Property::BookmarkLevel(lvl) => computed.bookmark_level = *lvl,
+            Property::BookmarkLabel(lbl) => computed.bookmark_label.clone_from(lbl),
+            Property::BookmarkState(st) => computed.bookmark_state = *st,
+            Property::CounterReset(ops) => computed.counter_reset.clone_from(ops),
+            Property::CounterIncrement(ops) => computed.counter_increment.clone_from(ops),
             Property::BreakBefore(r) => computed.break_before = *r,
             Property::BreakAfter(r) => computed.break_after = *r,
             Property::BreakInside(r) => computed.break_inside = *r,
@@ -961,5 +1173,103 @@ mod tests {
         let ims = tree.get(img_id);
         assert_eq!(ims.object_fit, crate::ObjectFit::Cover);
         assert!((ims.aspect_ratio.unwrap() - (16.0 / 9.0)).abs() < 1e-4);
+    }
+
+    #[test]
+    fn resolves_paged_media_selectors_margin_boxes_and_gcpm_properties() {
+        let html = r#"
+            <style>
+              @page {
+                size: A4;
+                margin: 20mm;
+                @top-left { content: "Doc Header"; font-size: 8pt; }
+                @bottom-center { content: "Page " counter(page) " of " counter(pages); }
+              }
+              @page :first {
+                @top-left { content: none; }
+              }
+              @page :left {
+                margin-left: 25mm;
+                @top-left { content: string(chapter, first); }
+              }
+              @page :right {
+                margin-right: 25mm;
+                @top-right { content: element(running-hdr, last); }
+              }
+              @page landscape {
+                size: A4 landscape;
+              }
+              .hdr { position: running(running-hdr); }
+              h1 { string-set: chapter content(text); bookmark-state: closed; }
+              .wide { page: landscape; }
+              .no-bm { bookmark-level: none; }
+            </style>
+            <div class="hdr">Running</div>
+            <h1>Chapter One</h1>
+            <h2 class="no-bm">Hidden Bookmark</h2>
+            <section class="wide"><p>Wide Table</p></section>
+        "#;
+
+        let doc = Document::parse_html(html).unwrap();
+        let mut sheet = Stylesheet::default();
+        for css in doc.style_sheets() {
+            crate::parser::parse_stylesheet_into(&css, &mut sheet);
+        }
+        let tree = resolve_styles(&doc, &sheet, PageStyle::default());
+
+        // Page 1 (:first + :right): `:first` (0,1,0) beats `:right` (0,0,1), so `@top-left` is suppressed!
+        let p1 = tree.resolve_page(1, None, false);
+        assert!(p1.margin_box(MarginBoxKind::TopLeft).is_none());
+        assert!(p1.margin_box(MarginBoxKind::TopRight).is_some());
+        assert!(p1.margin_box(MarginBoxKind::BottomCenter).is_some());
+        assert!((p1.page.margin.right.raw() - Pt::from_mm(25.0).raw()).abs() < 0.01);
+
+        // Page 2 (:left): gets left margin 25mm and `string(chapter, first)` in `@top-left`.
+        let p2 = tree.resolve_page(2, None, false);
+        assert!((p2.page.margin.left.raw() - Pt::from_mm(25.0).raw()).abs() < 0.01);
+        let p2_tl = p2.margin_box(MarginBoxKind::TopLeft).unwrap();
+        assert_eq!(
+            p2_tl.style.content,
+            ContentValue::Items(vec![crate::ContentItem::StringRef {
+                name: String::from("chapter"),
+                policy: crate::StringPolicy::First,
+            }])
+        );
+
+        // Named page `landscape` overrides size to A4 landscape.
+        let p_land = tree.resolve_page(3, Some("landscape"), false);
+        assert_eq!(p_land.page.size, PageSize::A4.landscape());
+
+        // GCPM element properties.
+        let hdr = doc
+            .descendants(doc.root())
+            .find(|&id| doc.element(id).is_some_and(|e| e.has_class("hdr")))
+            .unwrap();
+        assert_eq!(
+            tree.get(hdr).position,
+            crate::Position::Running(String::from("running-hdr"))
+        );
+
+        let h1 = doc
+            .descendants(doc.root())
+            .find(|&id| doc.element(id).is_some_and(|e| e.tag == "h1"))
+            .unwrap();
+        assert_eq!(tree.get(h1).bookmark_level, crate::BookmarkLevel::Level(1));
+        assert_eq!(tree.get(h1).bookmark_state, crate::BookmarkState::Closed);
+        assert_eq!(tree.get(h1).string_set.len(), 1);
+        assert_eq!(tree.get(h1).string_set[0].name, "chapter");
+
+        let h2 = doc
+            .descendants(doc.root())
+            .find(|&id| doc.element(id).is_some_and(|e| e.has_class("no-bm")))
+            .unwrap();
+        assert_eq!(tree.get(h2).bookmark_level, crate::BookmarkLevel::None);
+
+        // `page` property is inherited by `<p>` inside `<section class="wide">`.
+        let p_wide = doc
+            .descendants(doc.root())
+            .find(|&id| doc.element(id).is_some_and(|e| e.tag == "p"))
+            .unwrap();
+        assert_eq!(tree.get(p_wide).page.as_deref(), Some("landscape"));
     }
 }

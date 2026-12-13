@@ -3,10 +3,11 @@
 use cssparser::{Parser, Token, color};
 
 use crate::{
-    AlignContent, AlignItems, AlignSelf, BorderCollapse, BorderStyle, BoxSizing, BreakRule,
-    CaptionSide, Color, CssParseError, Display, FlexDirection, FlexWrap, FontStyle, GridAutoFlow,
-    GridLinePlacement, GridRepeatCount, JustifyContent, JustifyItems, JustifySelf, ObjectFit,
-    PageSize, Pt, TableLayout, TextAlign, TextTransform, VerticalAlign,
+    AlignContent, AlignItems, AlignSelf, BookmarkLevel, BookmarkState, BorderCollapse, BorderStyle,
+    BoxSizing, BreakRule, CaptionSide, Color, ContentItem, ContentValue, CounterStyle,
+    CssParseError, Display, FlexDirection, FlexWrap, FontStyle, GridAutoFlow, GridLinePlacement,
+    GridRepeatCount, JustifyContent, JustifyItems, JustifySelf, ObjectFit, PageSize, Position, Pt,
+    StringPolicy, StringSetEntry, TableLayout, TextAlign, TextTransform, VerticalAlign,
 };
 
 /// An un-resolved CSS length value (resolved during style cascade).
@@ -576,12 +577,12 @@ pub fn parse_break_rule(input: &mut Parser<'_, '_>) -> Result<BreakRule, CssPars
     let ident = input.expect_ident().map_err(|_| CssParseError)?;
     if ident.eq_ignore_ascii_case("auto") {
         Ok(BreakRule::Auto)
-    } else if ident.eq_ignore_ascii_case("always")
-        || ident.eq_ignore_ascii_case("page")
-        || ident.eq_ignore_ascii_case("left")
-        || ident.eq_ignore_ascii_case("right")
-    {
+    } else if ident.eq_ignore_ascii_case("always") || ident.eq_ignore_ascii_case("page") {
         Ok(BreakRule::Always)
+    } else if ident.eq_ignore_ascii_case("left") || ident.eq_ignore_ascii_case("verso") {
+        Ok(BreakRule::Left)
+    } else if ident.eq_ignore_ascii_case("right") || ident.eq_ignore_ascii_case("recto") {
+        Ok(BreakRule::Right)
     } else if ident.eq_ignore_ascii_case("avoid") || ident.eq_ignore_ascii_case("avoid-page") {
         Ok(BreakRule::Avoid)
     } else {
@@ -1613,4 +1614,323 @@ pub fn parse_object_fit(input: &mut Parser<'_, '_>) -> Result<ObjectFit, CssPars
     } else {
         Err(CssParseError)
     }
+}
+
+/// Parses CSS `page` property (`auto` or a named page `<custom-ident>`).
+///
+/// # Errors
+/// Returns [`CssParseError`] if not an identifier.
+pub fn parse_page_property(input: &mut Parser<'_, '_>) -> Result<Option<String>, CssParseError> {
+    let ident = input.expect_ident().map_err(|_| CssParseError)?;
+    if ident.eq_ignore_ascii_case("auto") {
+        Ok(None)
+    } else {
+        Ok(Some(ident.to_string()))
+    }
+}
+
+/// Parses CSS `position` property (`static` / standard keywords or GCPM `running(<ident>)`).
+///
+/// # Errors
+/// Returns [`CssParseError`] on unrecognized syntax.
+pub fn parse_position(input: &mut Parser<'_, '_>) -> Result<Position, CssParseError> {
+    if let Ok(name) = input.try_parse(|p| {
+        p.expect_function_matching("running")
+            .map_err(|_| CssParseError)?;
+        p.parse_nested_block(|args| {
+            let ident = args.expect_ident_cloned()?;
+            let owned = ident.to_string();
+            args.skip_whitespace();
+            if !args.is_exhausted() {
+                return Err(args.new_custom_error(()));
+            }
+            Ok(owned)
+        })
+        .map_err(|_: cssparser::ParseError<'_, ()>| CssParseError)
+    }) {
+        return Ok(Position::Running(name));
+    }
+
+    let ident = input.expect_ident().map_err(|_| CssParseError)?;
+    if ident.eq_ignore_ascii_case("static")
+        || ident.eq_ignore_ascii_case("relative")
+        || ident.eq_ignore_ascii_case("absolute")
+        || ident.eq_ignore_ascii_case("fixed")
+        || ident.eq_ignore_ascii_case("sticky")
+    {
+        Ok(Position::Static)
+    } else {
+        Err(CssParseError)
+    }
+}
+
+fn parse_counter_style(ident: &str) -> Option<CounterStyle> {
+    if ident.eq_ignore_ascii_case("decimal") {
+        Some(CounterStyle::Decimal)
+    } else if ident.eq_ignore_ascii_case("decimal-leading-zero") {
+        Some(CounterStyle::DecimalLeadingZero)
+    } else if ident.eq_ignore_ascii_case("lower-roman") {
+        Some(CounterStyle::LowerRoman)
+    } else if ident.eq_ignore_ascii_case("upper-roman") {
+        Some(CounterStyle::UpperRoman)
+    } else if ident.eq_ignore_ascii_case("lower-alpha")
+        || ident.eq_ignore_ascii_case("lower-latin")
+    {
+        Some(CounterStyle::LowerAlpha)
+    } else if ident.eq_ignore_ascii_case("upper-alpha")
+        || ident.eq_ignore_ascii_case("upper-latin")
+    {
+        Some(CounterStyle::UpperAlpha)
+    } else {
+        None
+    }
+}
+
+fn parse_string_policy(ident: &str) -> Option<StringPolicy> {
+    if ident.eq_ignore_ascii_case("first") {
+        Some(StringPolicy::First)
+    } else if ident.eq_ignore_ascii_case("start") {
+        Some(StringPolicy::Start)
+    } else if ident.eq_ignore_ascii_case("last") {
+        Some(StringPolicy::Last)
+    } else if ident.eq_ignore_ascii_case("first-except") {
+        Some(StringPolicy::FirstExcept)
+    } else {
+        None
+    }
+}
+
+fn parse_single_content_item(input: &mut Parser<'_, '_>) -> Result<ContentItem, CssParseError> {
+    input.skip_whitespace();
+    let token = input.next().map_err(|_| CssParseError)?.clone();
+    match token {
+        Token::QuotedString(s) => Ok(ContentItem::Literal(s.to_string())),
+        Token::Function(fn_name) => {
+            if fn_name.eq_ignore_ascii_case("counter") {
+                input
+                    .parse_nested_block(|args| {
+                        let name = args.expect_ident_cloned()?.to_string();
+                        let style = if args.try_parse(Parser::expect_comma).is_ok() {
+                            let s = args.expect_ident_cloned()?;
+                            parse_counter_style(&s).ok_or_else(|| args.new_custom_error(()))?
+                        } else {
+                            CounterStyle::Decimal
+                        };
+                        args.skip_whitespace();
+                        if !args.is_exhausted() {
+                            return Err(args.new_custom_error(()));
+                        }
+                        Ok(ContentItem::Counter { name, style })
+                    })
+                    .map_err(|_: cssparser::ParseError<'_, ()>| CssParseError)
+            } else if fn_name.eq_ignore_ascii_case("string") {
+                input
+                    .parse_nested_block(|args| {
+                        let name = args.expect_ident_cloned()?.to_string();
+                        let policy = if args.try_parse(Parser::expect_comma).is_ok() {
+                            let p = args.expect_ident_cloned()?;
+                            parse_string_policy(&p).ok_or_else(|| args.new_custom_error(()))?
+                        } else {
+                            StringPolicy::First
+                        };
+                        args.skip_whitespace();
+                        if !args.is_exhausted() {
+                            return Err(args.new_custom_error(()));
+                        }
+                        Ok(ContentItem::StringRef { name, policy })
+                    })
+                    .map_err(|_: cssparser::ParseError<'_, ()>| CssParseError)
+            } else if fn_name.eq_ignore_ascii_case("element") {
+                input
+                    .parse_nested_block(|args| {
+                        let name = args.expect_ident_cloned()?.to_string();
+                        let policy = if args.try_parse(Parser::expect_comma).is_ok() {
+                            let p = args.expect_ident_cloned()?;
+                            parse_string_policy(&p).ok_or_else(|| args.new_custom_error(()))?
+                        } else {
+                            StringPolicy::First
+                        };
+                        args.skip_whitespace();
+                        if !args.is_exhausted() {
+                            return Err(args.new_custom_error(()));
+                        }
+                        Ok(ContentItem::ElementRef { name, policy })
+                    })
+                    .map_err(|_: cssparser::ParseError<'_, ()>| CssParseError)
+            } else if fn_name.eq_ignore_ascii_case("attr") {
+                input
+                    .parse_nested_block(|args| {
+                        let attr_name = args.expect_ident_cloned()?.to_string();
+                        args.skip_whitespace();
+                        if !args.is_exhausted() {
+                            return Err(args.new_custom_error(()));
+                        }
+                        Ok(ContentItem::Attr(attr_name))
+                    })
+                    .map_err(|_: cssparser::ParseError<'_, ()>| CssParseError)
+            } else if fn_name.eq_ignore_ascii_case("content") {
+                input
+                    .parse_nested_block(|args| {
+                        args.skip_whitespace();
+                        if args.is_exhausted() {
+                            return Ok(ContentItem::ContentText);
+                        }
+                        let kw = args.expect_ident_cloned()?;
+                        let item = if kw.eq_ignore_ascii_case("text") {
+                            ContentItem::ContentText
+                        } else if kw.eq_ignore_ascii_case("first-letter") {
+                            ContentItem::ContentFirstLetter
+                        } else {
+                            return Err(args.new_custom_error(()));
+                        };
+                        args.skip_whitespace();
+                        if !args.is_exhausted() {
+                            return Err(args.new_custom_error(()));
+                        }
+                        Ok(item)
+                    })
+                    .map_err(|_: cssparser::ParseError<'_, ()>| CssParseError)
+            } else {
+                Err(CssParseError)
+            }
+        }
+        _ => Err(CssParseError),
+    }
+}
+
+/// Parses a non-empty sequence of CSS content items (strings, `counter()`, `string()`, `element()`, `attr()`, `content()`).
+///
+/// # Errors
+/// Returns [`CssParseError`] if no valid content items are parsed.
+pub fn parse_content_items(input: &mut Parser<'_, '_>) -> Result<Vec<ContentItem>, CssParseError> {
+    let mut items = Vec::new();
+    while let Ok(item) = input.try_parse(parse_single_content_item) {
+        items.push(item);
+    }
+    if items.is_empty() {
+        return Err(CssParseError);
+    }
+    Ok(items)
+}
+
+/// Parses CSS `content` property (`normal`, `none`, or `<content-item>+`).
+///
+/// # Errors
+/// Returns [`CssParseError`] on unrecognized syntax.
+pub fn parse_content_value(input: &mut Parser<'_, '_>) -> Result<ContentValue, CssParseError> {
+    if input
+        .try_parse(|p| p.expect_ident_matching("normal"))
+        .is_ok()
+    {
+        return Ok(ContentValue::Normal);
+    }
+    if input
+        .try_parse(|p| p.expect_ident_matching("none"))
+        .is_ok()
+    {
+        return Ok(ContentValue::None);
+    }
+    parse_content_items(input).map(ContentValue::Items)
+}
+
+/// Parses CSS GCPM `string-set` property (`none` or comma-separated `<ident> <content-item>+`).
+///
+/// # Errors
+/// Returns [`CssParseError`] on invalid syntax.
+pub fn parse_string_set(input: &mut Parser<'_, '_>) -> Result<Vec<StringSetEntry>, CssParseError> {
+    if input
+        .try_parse(|p| p.expect_ident_matching("none"))
+        .is_ok()
+    {
+        return Ok(Vec::new());
+    }
+    let mut entries = Vec::new();
+    loop {
+        let name = input.expect_ident().map_err(|_| CssParseError)?.to_string();
+        let items = parse_content_items(input)?;
+        entries.push(StringSetEntry { name, items });
+        if input.try_parse(Parser::expect_comma).is_err() {
+            break;
+        }
+    }
+    if entries.is_empty() {
+        return Err(CssParseError);
+    }
+    Ok(entries)
+}
+
+/// Parses CSS GCPM `bookmark-level` (`none` or positive integer `1..=255`).
+///
+/// # Errors
+/// Returns [`CssParseError`] on invalid syntax.
+pub fn parse_bookmark_level(input: &mut Parser<'_, '_>) -> Result<BookmarkLevel, CssParseError> {
+    if input
+        .try_parse(|p| p.expect_ident_matching("none"))
+        .is_ok()
+    {
+        return Ok(BookmarkLevel::None);
+    }
+    let level = input.expect_integer().map_err(|_| CssParseError)?;
+    if level < 1 {
+        return Err(CssParseError);
+    }
+    Ok(BookmarkLevel::Level(u8::try_from(level).unwrap_or(u8::MAX)))
+}
+
+/// Parses CSS GCPM `bookmark-label` (`none` or `<content-item>+`).
+///
+/// # Errors
+/// Returns [`CssParseError`] on invalid syntax.
+pub fn parse_bookmark_label(
+    input: &mut Parser<'_, '_>,
+) -> Result<Option<Vec<ContentItem>>, CssParseError> {
+    if input
+        .try_parse(|p| p.expect_ident_matching("none"))
+        .is_ok()
+    {
+        return Ok(Some(Vec::new()));
+    }
+    parse_content_items(input).map(Some)
+}
+
+/// Parses CSS GCPM `bookmark-state` (`open` or `closed`).
+///
+/// # Errors
+/// Returns [`CssParseError`] on unrecognized keywords.
+pub fn parse_bookmark_state(input: &mut Parser<'_, '_>) -> Result<BookmarkState, CssParseError> {
+    let ident = input.expect_ident().map_err(|_| CssParseError)?;
+    if ident.eq_ignore_ascii_case("open") {
+        Ok(BookmarkState::Open)
+    } else if ident.eq_ignore_ascii_case("closed") {
+        Ok(BookmarkState::Closed)
+    } else {
+        Err(CssParseError)
+    }
+}
+
+/// Parses CSS `counter-reset` / `counter-increment` (`none` or `(<ident> [<integer>])+`).
+///
+/// # Errors
+/// Returns [`CssParseError`] on invalid syntax.
+pub fn parse_counter_ops(
+    input: &mut Parser<'_, '_>,
+    default_value: i32,
+) -> Result<Vec<(String, i32)>, CssParseError> {
+    if input
+        .try_parse(|p| p.expect_ident_matching("none"))
+        .is_ok()
+    {
+        return Ok(Vec::new());
+    }
+    let mut ops = Vec::new();
+    while let Ok(name) = input.try_parse(|p| p.expect_ident().map(ToString::to_string)) {
+        let val = input
+            .try_parse(Parser::expect_integer)
+            .unwrap_or(default_value);
+        ops.push((name, val));
+    }
+    if ops.is_empty() {
+        return Err(CssParseError);
+    }
+    Ok(ops)
 }

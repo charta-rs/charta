@@ -32,6 +32,7 @@ const MAX_ROWSPAN: usize = 65_534;
 /// A parsed and grid-assigned HTML table ready for sizing and pagination.
 #[derive(Debug, Clone)]
 pub(crate) struct TableNode {
+    pub id: Option<String>,
     pub style: ComputedStyle,
     pub top_captions: Vec<BlockNode>,
     pub bottom_captions: Vec<BlockNode>,
@@ -90,15 +91,21 @@ struct RawCell {
 }
 
 /// Builds a [`TableNode`] from a `display: table` DOM element.
+#[allow(clippy::too_many_lines)]
 pub(crate) fn build_table_node(
     doc: &Document,
     style_tree: &StyleTree,
     table_id: NodeId,
     preserve_ws: bool,
     base_dir: Option<&Path>,
+    active_href: Option<&str>,
 ) -> TableNode {
     let mut table_style = style_tree.get(table_id).clone();
     apply_html_width_attr(doc, table_id, &mut table_style);
+    let id = doc
+        .element(table_id)
+        .and_then(|el| el.id())
+        .map(ToString::to_string);
 
     let mut top_captions = Vec::new();
     let mut bottom_captions = Vec::new();
@@ -116,7 +123,14 @@ pub(crate) fn build_table_node(
         match child_style.display {
             Display::None => {}
             Display::TableCaption => {
-                let caption = build_block_element(doc, style_tree, child_id, preserve_ws, base_dir);
+                let caption = build_block_element(
+                    doc,
+                    style_tree,
+                    child_id,
+                    preserve_ws,
+                    base_dir,
+                    active_href,
+                );
                 match caption.style.caption_side {
                     CaptionSide::Top => top_captions.push(caption),
                     CaptionSide::Bottom => bottom_captions.push(caption),
@@ -130,30 +144,47 @@ pub(crate) fn build_table_node(
             }
             Display::TableHeaderGroup => {
                 flush_loose_rows(&mut loose_rows, &mut body_sections);
-                let sec = build_section(doc, style_tree, child_id, preserve_ws, base_dir);
+                let sec =
+                    build_section(doc, style_tree, child_id, preserve_ws, base_dir, active_href);
                 if !sec.rows.is_empty() {
                     header_sections.push(sec);
                 }
             }
             Display::TableFooterGroup => {
                 flush_loose_rows(&mut loose_rows, &mut body_sections);
-                let sec = build_section(doc, style_tree, child_id, preserve_ws, base_dir);
+                let sec =
+                    build_section(doc, style_tree, child_id, preserve_ws, base_dir, active_href);
                 if !sec.rows.is_empty() {
                     footer_sections.push(sec);
                 }
             }
             Display::TableRowGroup => {
                 flush_loose_rows(&mut loose_rows, &mut body_sections);
-                let sec = build_section(doc, style_tree, child_id, preserve_ws, base_dir);
+                let sec =
+                    build_section(doc, style_tree, child_id, preserve_ws, base_dir, active_href);
                 if !sec.rows.is_empty() {
                     body_sections.push(sec);
                 }
             }
             Display::TableRow => {
-                loose_rows.push(build_raw_row(doc, style_tree, child_id, preserve_ws, base_dir));
+                loose_rows.push(build_raw_row(
+                    doc,
+                    style_tree,
+                    child_id,
+                    preserve_ws,
+                    base_dir,
+                    active_href,
+                ));
             }
             Display::TableCell => {
-                let cell = build_raw_cell(doc, style_tree, child_id, preserve_ws, base_dir);
+                let cell = build_raw_cell(
+                    doc,
+                    style_tree,
+                    child_id,
+                    preserve_ws,
+                    base_dir,
+                    active_href,
+                );
                 loose_rows.push(RawRow {
                     style: ComputedStyle::default(),
                     cells: vec![cell],
@@ -163,7 +194,14 @@ pub(crate) fn build_table_node(
                 // Fallback: treat direct `tr`-like elements if author overrode display weirdly,
                 // otherwise ignore stray non-table children inside <table>.
                 if el.tag.eq_ignore_ascii_case("tr") {
-                    loose_rows.push(build_raw_row(doc, style_tree, child_id, preserve_ws, base_dir));
+                    loose_rows.push(build_raw_row(
+                        doc,
+                        style_tree,
+                        child_id,
+                        preserve_ws,
+                        base_dir,
+                        active_href,
+                    ));
                 }
             }
         }
@@ -193,6 +231,7 @@ pub(crate) fn build_table_node(
     }
 
     TableNode {
+        id,
         style: table_style,
         top_captions,
         bottom_captions,
@@ -268,6 +307,7 @@ fn build_section(
     section_id: NodeId,
     preserve_ws: bool,
     base_dir: Option<&Path>,
+    active_href: Option<&str>,
 ) -> TableSection {
     let section_style = style_tree.get(section_id).clone();
     let mut raw_rows = Vec::new();
@@ -286,10 +326,24 @@ fn build_section(
                         cells: std::mem::take(&mut loose_cells),
                     });
                 }
-                raw_rows.push(build_raw_row(doc, style_tree, child_id, preserve_ws, base_dir));
+                raw_rows.push(build_raw_row(
+                    doc,
+                    style_tree,
+                    child_id,
+                    preserve_ws,
+                    base_dir,
+                    active_href,
+                ));
             }
             Display::TableCell => {
-                loose_cells.push(build_raw_cell(doc, style_tree, child_id, preserve_ws, base_dir));
+                loose_cells.push(build_raw_cell(
+                    doc,
+                    style_tree,
+                    child_id,
+                    preserve_ws,
+                    base_dir,
+                    active_href,
+                ));
             }
             _ => {}
         }
@@ -318,6 +372,7 @@ fn build_raw_row(
     row_id: NodeId,
     preserve_ws: bool,
     base_dir: Option<&Path>,
+    active_href: Option<&str>,
 ) -> RawRow {
     let style = style_tree.get(row_id).clone();
     let mut cells = Vec::new();
@@ -329,7 +384,14 @@ fn build_raw_row(
         if child_style.display == Display::None {
             continue;
         }
-        cells.push(build_raw_cell(doc, style_tree, child_id, preserve_ws, base_dir));
+        cells.push(build_raw_cell(
+            doc,
+            style_tree,
+            child_id,
+            preserve_ws,
+            base_dir,
+            active_href,
+        ));
     }
     RawRow { style, cells }
 }
@@ -340,6 +402,7 @@ fn build_raw_cell(
     cell_id: NodeId,
     preserve_ws: bool,
     base_dir: Option<&Path>,
+    active_href: Option<&str>,
 ) -> RawCell {
     let mut style = style_tree.get(cell_id).clone();
     apply_html_width_attr(doc, cell_id, &mut style);
@@ -358,7 +421,14 @@ fn build_raw_cell(
         (cs, rs)
     });
 
-    let content = build_block_element(doc, style_tree, cell_id, preserve_ws, base_dir);
+    let content = build_block_element(
+        doc,
+        style_tree,
+        cell_id,
+        preserve_ws,
+        base_dir,
+        active_href,
+    );
     RawCell {
         colspan,
         rowspan,
@@ -615,7 +685,7 @@ pub(crate) fn measure_block_intrinsic_widths(
     let mut max_w = 0.0_f32;
     for child in &block.children {
         let (c_min, c_max) = match child {
-            BlockChild::Inline { items, style } => {
+            BlockChild::Inline { items, style, .. } => {
                 let prepared = PreparedInline::prepare(items, style, font_cx, layout_cx);
                 prepared.content_widths()
             }
@@ -623,6 +693,7 @@ pub(crate) fn measure_block_intrinsic_widths(
             BlockChild::FlexGrid(fg) => measure_flex_grid_intrinsic_widths(fg, font_cx, layout_cx),
             BlockChild::Table(t) => measure_table_intrinsic_widths(t, font_cx, layout_cx),
             BlockChild::Replaced(r) => measure_replaced_intrinsic_widths(r),
+            BlockChild::RunningElement { .. } => (0.0, 0.0),
         };
         min_w = min_w.max(c_min);
         max_w = max_w.max(c_max);
@@ -650,7 +721,7 @@ fn measure_cell_intrinsic_widths(
     let chrome = cell_horizontal_chrome(cell, is_collapse);
 
     if cell.content.children.len() == 1
-        && let BlockChild::Inline { items, style } = &cell.content.children[0]
+        && let BlockChild::Inline { items, style, .. } = &cell.content.children[0]
     {
         let prepared = PreparedInline::prepare(items, style, font_cx, layout_cx);
         let (c_min, c_max) = prepared.content_widths();
@@ -662,7 +733,7 @@ fn measure_cell_intrinsic_widths(
     let mut max_w = 0.0_f32;
     for child in &cell.content.children {
         let (c_min, c_max) = match child {
-            BlockChild::Inline { items, style } => {
+            BlockChild::Inline { items, style, .. } => {
                 let prepared = PreparedInline::prepare(items, style, font_cx, layout_cx);
                 prepared.content_widths()
             }
@@ -670,6 +741,7 @@ fn measure_cell_intrinsic_widths(
             BlockChild::FlexGrid(fg) => measure_flex_grid_intrinsic_widths(fg, font_cx, layout_cx),
             BlockChild::Table(t) => measure_table_intrinsic_widths(t, font_cx, layout_cx),
             BlockChild::Replaced(r) => measure_replaced_intrinsic_widths(r),
+            BlockChild::RunningElement { .. } => (0.0, 0.0),
         };
         min_w = min_w.max(c_min);
         max_w = max_w.max(c_max);
@@ -1372,7 +1444,8 @@ pub(crate) fn layout_unpaginated_children(
 
     for child in children {
         match child {
-            BlockChild::Inline { items, style } => {
+            BlockChild::RunningElement { .. } => {}
+            BlockChild::Inline { items, style, .. } => {
                 let lines = shape_inline_items(items, style, width, font_cx, layout_cx);
                 if lines.is_empty() {
                     continue;
@@ -2497,12 +2570,26 @@ struct BodyCluster {
 pub(crate) fn layout_table_paginated(
     paginator: &mut Paginator<'_>,
     table: &TableNode,
-    container_x: Pt,
-    container_width: Pt,
+    mut container_x: Pt,
+    mut container_width: Pt,
 ) -> Result<(), LayoutError> {
-    if table.style.break_before == BreakRule::Always && paginator.page_has_content {
-        paginator.new_page()?;
+    let initial_ox = paginator.current_page().style.margin.left;
+    let initial_cw = paginator.current_page().style.content_width();
+    let matches_page_box = (container_x.raw() - initial_ox.raw()).abs() < 0.05
+        && (container_width.raw() - initial_cw.raw()).abs() < 0.05;
+
+    let switched = paginator.switch_page_name(table.style.page.as_deref())?;
+    paginator.apply_forced_break(table.style.break_before)?;
+    if (switched || table.style.break_before.is_forced()) && matches_page_box {
+        container_x = paginator.current_page().style.margin.left;
+        container_width = paginator.current_page().style.content_width();
     }
+
+    if let Some(id) = &table.id {
+        let (_, origin_y) = paginator.content_origin();
+        paginator.record_anchor(id, container_x, Pt(origin_y.raw() + paginator.cursor_y.raw()));
+    }
+    paginator.record_element_counter_reset(&table.style);
 
     if table.num_cols == 0 {
         // Still render captions if present on an empty table.

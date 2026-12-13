@@ -15,11 +15,18 @@ use crate::{FontRef, ShapedGlyph, ShapedGlyphRun, ShapedLine};
 
 /// Brush payload attached to `parley` style spans.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct TextBrush(pub Color);
+pub(crate) struct TextBrush {
+    pub color: Color,
+    /// `0` = no link; `n >= 1` indexes `link_table[n - 1]`.
+    pub link_id: u32,
+}
 
 impl Default for TextBrush {
     fn default() -> Self {
-        Self(Color::BLACK)
+        Self {
+            color: Color::BLACK,
+            link_id: 0,
+        }
     }
 }
 
@@ -31,6 +38,7 @@ pub(crate) enum InlineItem {
         text: String,
         style: ComputedStyle,
         preserve_whitespace: bool,
+        link_href: Option<String>,
     },
     /// An explicit `<br>` hard line break.
     LineBreak { style: ComputedStyle },
@@ -42,6 +50,7 @@ pub(crate) enum InlineItem {
 pub(crate) struct PreparedInline {
     layout: Layout<TextBrush>,
     text: String,
+    link_table: Vec<String>,
     empty: bool,
 }
 
@@ -57,15 +66,17 @@ impl PreparedInline {
             return Self {
                 layout: Layout::new(),
                 text: String::new(),
+                link_table: Vec::new(),
                 empty: true,
             };
         }
 
         let root_families = to_parley_families(&block_style.font_family);
-        let root_text_style = make_text_style(block_style, &root_families, false);
+        let root_text_style = make_text_style(block_style, &root_families, false, 0);
 
         // `scale = 1.0`, `quantize = false`: PDF output is vector-space points, not pixel-snapped.
         let mut builder = layout_cx.tree_builder(font_cx, 1.0, false, &root_text_style);
+        let mut link_table: Vec<String> = Vec::new();
 
         for item in items {
             match item {
@@ -73,12 +84,23 @@ impl PreparedInline {
                     text,
                     style,
                     preserve_whitespace,
+                    link_href,
                 } => {
                     if text.is_empty() {
                         continue;
                     }
+                    let link_id = if let Some(href) = link_href {
+                        if let Some(pos) = link_table.iter().position(|h| h == href) {
+                            u32::try_from(pos + 1).unwrap_or(0)
+                        } else {
+                            link_table.push(href.clone());
+                            u32::try_from(link_table.len()).unwrap_or(0)
+                        }
+                    } else {
+                        0
+                    };
                     let families = to_parley_families(&style.font_family);
-                    let span_style = make_text_style(style, &families, *preserve_whitespace);
+                    let span_style = make_text_style(style, &families, *preserve_whitespace, link_id);
                     let transformed = apply_text_transform(text, style.text_transform);
                     builder.push_style_span(span_style);
                     builder.push_text(&transformed);
@@ -86,7 +108,7 @@ impl PreparedInline {
                 }
                 InlineItem::LineBreak { style } => {
                     let families = to_parley_families(&style.font_family);
-                    let mut span_style = make_text_style(style, &families, false);
+                    let mut span_style = make_text_style(style, &families, false, 0);
                     span_style.white_space_collapse = WhiteSpaceCollapse::PreserveBreaks;
                     builder.push_style_span(span_style);
                     builder.push_text("\n");
@@ -100,6 +122,7 @@ impl PreparedInline {
             return Self {
                 layout,
                 text,
+                link_table,
                 empty: true,
             };
         }
@@ -115,6 +138,7 @@ impl PreparedInline {
         Self {
             layout,
             text,
+            link_table,
             empty: false,
         }
     }
@@ -136,7 +160,7 @@ impl PreparedInline {
         }
         let wrap_width = max_width.raw().max(1.0);
         self.layout.break_all_lines(Some(wrap_width));
-        extract_shaped_lines(&self.layout, &self.text)
+        extract_shaped_lines(&self.layout, &self.text, &self.link_table)
     }
 }
 
@@ -164,6 +188,7 @@ fn make_text_style<'a>(
     style: &ComputedStyle,
     families: &'a [FontFamilyName<'a>],
     preserve_whitespace: bool,
+    link_id: u32,
 ) -> TextStyle<'a, 'static, TextBrush> {
     TextStyle {
         font_family: FontFamily::List(Cow::Borrowed(families)),
@@ -176,7 +201,10 @@ fn make_text_style<'a>(
         },
         line_height: LineHeight::FontSizeRelative(style.line_height.max(0.5)),
         letter_spacing: style.letter_spacing.raw(),
-        brush: TextBrush(style.color),
+        brush: TextBrush {
+            color: style.color,
+            link_id,
+        },
         white_space_collapse: if preserve_whitespace {
             WhiteSpaceCollapse::Preserve
         } else {
@@ -229,6 +257,7 @@ fn to_parley_families(families: &[String]) -> Vec<FontFamilyName<'_>> {
 struct AtomEntry {
     style_index: u16,
     color: Color,
+    link_id: u32,
     text_range: Range<usize>,
     glyphs: Vec<parley::Glyph>,
     advance: f32,
@@ -236,7 +265,11 @@ struct AtomEntry {
 
 /// Converts a laid-out `parley::Layout` into independent [`ShapedLine`]s carrying
 /// zero-copy font references and cluster-accurate UTF-8 text ranges for PDF `/ToUnicode`.
-fn extract_shaped_lines(layout: &Layout<TextBrush>, text: &str) -> Vec<ShapedLine> {
+fn extract_shaped_lines(
+    layout: &Layout<TextBrush>,
+    text: &str,
+    link_table: &[String],
+) -> Vec<ShapedLine> {
     let mut shaped_lines = Vec::with_capacity(layout.len());
 
     for line in layout.lines() {
@@ -249,7 +282,7 @@ fn extract_shaped_lines(layout: &Layout<TextBrush>, text: &str) -> Vec<ShapedLin
         let mut cursor_x = metrics.inline_min_coord + metrics.offset;
 
         for run in line.runs() {
-            extract_run_groups(&run, text, baseline, &mut cursor_x, &mut runs_out);
+            extract_run_groups(&run, text, link_table, baseline, &mut cursor_x, &mut runs_out);
         }
 
         shaped_lines.push(ShapedLine {
@@ -265,6 +298,7 @@ fn extract_shaped_lines(layout: &Layout<TextBrush>, text: &str) -> Vec<ShapedLin
 fn extract_run_groups(
     run: &parley::Run<'_, TextBrush>,
     text: &str,
+    link_table: &[String],
     baseline: Pt,
     cursor_x: &mut f32,
     runs_out: &mut Vec<ShapedGlyphRun>,
@@ -294,8 +328,12 @@ fn extract_run_groups(
     while group_start < atom_entries.len() {
         let group_style = atom_entries[group_start].style_index;
         let group_color = atom_entries[group_start].color;
+        let group_link_id = atom_entries[group_start].link_id;
         let mut group_end = group_start + 1;
-        while group_end < atom_entries.len() && atom_entries[group_end].style_index == group_style {
+        while group_end < atom_entries.len()
+            && atom_entries[group_end].style_index == group_style
+            && atom_entries[group_end].link_id == group_link_id
+        {
             group_end += 1;
         }
 
@@ -350,6 +388,11 @@ fn extract_run_groups(
             }
 
             if !shaped_glyphs.is_empty() {
+                let link_href = if group_link_id > 0 {
+                    link_table.get((group_link_id - 1) as usize).cloned()
+                } else {
+                    None
+                };
                 runs_out.push(ShapedGlyphRun {
                     font: font_ref.clone(),
                     font_size,
@@ -359,6 +402,7 @@ fn extract_run_groups(
                     advance: Pt(group_advance),
                     text: run_text,
                     glyphs: shaped_glyphs,
+                    link_href,
                 });
             }
         }
@@ -378,7 +422,9 @@ fn merge_visual_atoms(
     while idx < visual_clusters.len() {
         let cluster = visual_clusters[idx];
         let style_index = cluster.style_index();
-        let color = cluster.style().brush.0;
+        let brush = cluster.style().brush;
+        let color = brush.color;
+        let link_id = brush.link_id;
         let mut byte_start = cluster.text_range().start;
         let mut byte_end = cluster.text_range().end;
         let mut glyphs: Vec<parley::Glyph> = cluster.glyphs().collect();
@@ -416,6 +462,7 @@ fn merge_visual_atoms(
         atom_entries.push(AtomEntry {
             style_index,
             color,
+            link_id,
             text_range: byte_start..byte_end,
             glyphs,
             advance: effective_advance,

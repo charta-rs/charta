@@ -9,6 +9,7 @@
 mod block;
 mod inline;
 mod media;
+mod paged;
 mod table;
 mod taffy_layout;
 
@@ -141,6 +142,8 @@ pub struct ShapedGlyphRun {
     pub text: String,
     /// Positioned glyphs in visual paint order.
     pub glyphs: Vec<ShapedGlyph>,
+    /// Optional `<a href="...">` target covering this glyph run.
+    pub link_href: Option<String>,
 }
 
 /// A single wrapped, shaped text line produced by the inline formatter.
@@ -179,18 +182,66 @@ pub struct Fragment {
     pub kind: FragmentKind,
 }
 
-/// A single paginated page containing its resolved fragments.
+/// Target of a clickable PDF link annotation.
+#[derive(Debug, Clone, PartialEq)]
+pub enum LinkTarget {
+    /// External URI (`https://...`, `http://...`, `mailto:...`).
+    Uri(String),
+    /// Internal document destination (0-based page index and top-left point in PDF points).
+    Internal {
+        page_index: usize,
+        x: Pt,
+        y: Pt,
+        anchor: Option<String>,
+    },
+}
+
+/// A clickable link region positioned on a single page.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LinkAnnotation {
+    pub rect: Rect,
+    pub target: LinkTarget,
+    pub alt_text: Option<String>,
+}
+
+/// A named anchor target (`id="..."`) resolved to its physical page and coordinates.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NamedAnchor {
+    pub name: String,
+    pub page_index: usize,
+    pub x: Pt,
+    pub y: Pt,
+}
+
+/// A hierarchical PDF bookmark (document outline entry).
+#[derive(Debug, Clone, PartialEq)]
+pub struct BookmarkItem {
+    pub title: String,
+    pub level: u8,
+    pub page_index: usize,
+    pub x: Pt,
+    pub y: Pt,
+    pub open: bool,
+}
+
+/// A single paginated page containing its resolved fragments and link annotations.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PageFragment {
     pub page_number: usize,
+    pub page_name: Option<String>,
+    pub is_blank: bool,
     pub style: PageStyle,
     pub fragments: Vec<Fragment>,
+    pub links: Vec<LinkAnnotation>,
 }
 
 /// Output of the fragmentation-first layout pass.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LayoutDocument {
     pub pages: Vec<PageFragment>,
+    pub bookmarks: Vec<BookmarkItem>,
+    pub anchors: Vec<NamedAnchor>,
+    pub title: Option<String>,
 }
 
 /// Performs fragmentation-first layout and line-level pagination on a parsed DOM
@@ -877,5 +928,255 @@ mod tests {
         assert!(matches!(images[1].kind, FragmentKind::Image { source: ImageSource::Svg(_), .. }));
         assert!((images[1].rect.width.raw() - 150.0).abs() < 0.5);
         assert!((images[1].rect.height.raw() - 75.0).abs() < 0.5);
+    }
+
+    #[test]
+    fn paged_media_all_16_margin_boxes_geometry() {
+        let html = r#"
+            <style>
+              @page {
+                size: 400pt 500pt;
+                margin: 50pt 60pt 50pt 60pt;
+                @top-left-corner { content: "TLC"; font-size: 8pt; }
+                @top-left { content: "TL"; font-size: 8pt; }
+                @top-center { content: "TC"; font-size: 8pt; }
+                @top-right { content: "TR"; font-size: 8pt; }
+                @top-right-corner { content: "TRC"; font-size: 8pt; }
+                @right-top { content: "RT"; font-size: 8pt; }
+                @right-middle { content: "RM"; font-size: 8pt; }
+                @right-bottom { content: "RB"; font-size: 8pt; }
+                @bottom-right-corner { content: "BRC"; font-size: 8pt; }
+                @bottom-right { content: "BR"; font-size: 8pt; }
+                @bottom-center { content: "BC"; font-size: 8pt; }
+                @bottom-left { content: "BL"; font-size: 8pt; }
+                @bottom-left-corner { content: "BLC"; font-size: 8pt; }
+                @left-bottom { content: "LB"; font-size: 8pt; }
+                @left-middle { content: "LM"; font-size: 8pt; }
+                @left-top { content: "LT"; font-size: 8pt; }
+              }
+              body { margin: 0; font-size: 10pt; }
+            </style>
+            <p>BODY-CONTENT</p>
+        "#;
+        let layout = layout_html(html, 5).unwrap();
+        assert_eq!(layout.pages.len(), 1);
+        let page = &layout.pages[0];
+
+        for marker in [
+            "TLC", "TL", "TC", "TR", "TRC", "RT", "RM", "RB", "BRC", "BR", "BC", "BL", "BLC",
+            "LB", "LM", "LT", "BODY-CONTENT",
+        ] {
+            assert!(
+                find_text_rect(page, marker).is_some(),
+                "expected margin/body box '{marker}' to render"
+            );
+        }
+
+        // Verify corner & edge positions live strictly in their respective margin bands.
+        let tlc = find_text_rect(page, "TLC").unwrap();
+        let tc = find_text_rect(page, "TC").unwrap();
+        let trc = find_text_rect(page, "TRC").unwrap();
+        let bc = find_text_rect(page, "BC").unwrap();
+        let lm = find_text_rect(page, "LM").unwrap();
+        let rm = find_text_rect(page, "RM").unwrap();
+        let body = find_text_rect(page, "BODY-CONTENT").unwrap();
+
+        assert!(tlc.x.raw() < 60.0 && tlc.y.raw() < 50.0);
+        assert!(tc.y.raw() < 50.0 && tc.x.raw() >= 60.0 && tc.x.raw() < 340.0);
+        assert!(trc.x.raw() >= 340.0 && trc.y.raw() < 50.0);
+        assert!(bc.y.raw() >= 450.0);
+        assert!(lm.x.raw() < 60.0 && lm.y.raw() > 100.0 && lm.y.raw() < 400.0);
+        assert!(rm.x.raw() >= 340.0 && rm.y.raw() > 100.0 && rm.y.raw() < 400.0);
+        assert!(body.x.raw() >= 60.0 && body.y.raw() >= 50.0);
+    }
+
+    #[test]
+    fn paged_media_first_left_right_blank_and_named_pages() {
+        let html = r#"
+            <style>
+              @page {
+                size: 300pt 400pt;
+                margin: 30pt;
+                @top-center { content: "Page " counter(page) " of " counter(pages); font-size: 8pt; }
+              }
+              @page :first {
+                @top-center { content: none; }
+              }
+              @page :left {
+                margin-left: 50pt;
+                @bottom-left { content: "VERSO-" counter(page); font-size: 8pt; }
+              }
+              @page :right {
+                margin-right: 50pt;
+                @bottom-right { content: "RECTO-" counter(page); font-size: 8pt; }
+              }
+              @page :blank {
+                @top-center { content: "BLANK-PAGE"; font-size: 8pt; }
+              }
+              @page wide {
+                size: 500pt 300pt;
+                margin: 20pt;
+                @top-left { content: "WIDE-MODE"; font-size: 8pt; }
+              }
+              .chapter2 { break-before: right; }
+              .appendix { page: wide; }
+            </style>
+            <p>Chapter 1 Intro</p>
+            <section class="chapter2"><p>Chapter 2 Recto</p></section>
+            <section class="appendix"><p>Wide Appendix</p></section>
+            <p>Back to Portrait</p>
+        "#;
+
+        let layout = layout_html(html, 10).unwrap();
+        // Page 1 (recto, :first): Chapter 1 Intro
+        // Page 2 (verso, :blank): inserted because Chapter 2 has `break-before: right`!
+        // Page 3 (recto): Chapter 2 Recto
+        // Page 4 (verso, named `wide`): Wide Appendix (500x300pt)
+        // Page 5 (recto, default): Back to Portrait (300x400pt)
+        assert_eq!(layout.pages.len(), 5);
+
+        // Page 1 (:first): @top-center suppressed, @bottom-right has RECTO-1.
+        assert!(!page_text(&layout.pages[0]).contains("Page 1 of 5"));
+        assert!(page_text(&layout.pages[0]).contains("RECTO-1"));
+
+        // Page 2 (:blank + :left): marked blank, renders BLANK-PAGE and VERSO-2.
+        assert!(layout.pages[1].is_blank);
+        assert!(page_text(&layout.pages[1]).contains("BLANK-PAGE"));
+        assert!(page_text(&layout.pages[1]).contains("VERSO-2"));
+
+        // Page 3 (:right): Chapter 2 Recto, Page 3 of 5.
+        assert!(page_text(&layout.pages[2]).contains("Chapter 2 Recto"));
+        assert!(page_text(&layout.pages[2]).contains("Page 3 of 5"));
+        assert!(page_text(&layout.pages[2]).contains("RECTO-3"));
+
+        // Page 4 (named `wide`): 500x300pt with WIDE-MODE header.
+        assert_eq!(layout.pages[3].page_name.as_deref(), Some("wide"));
+        assert!((layout.pages[3].style.size.width.raw() - 500.0).abs() < 0.01);
+        assert!((layout.pages[3].style.size.height.raw() - 300.0).abs() < 0.01);
+        assert!(page_text(&layout.pages[3]).contains("WIDE-MODE"));
+        assert!(page_text(&layout.pages[3]).contains("Wide Appendix"));
+
+        // Page 5 (back to unnamed portrait): 300x400pt.
+        assert_eq!(layout.pages[4].page_name, None);
+        assert!((layout.pages[4].style.size.width.raw() - 300.0).abs() < 0.01);
+        assert!(page_text(&layout.pages[4]).contains("Back to Portrait"));
+    }
+
+    #[test]
+    fn paged_media_running_elements_string_set_policies_and_counters() {
+        let html = r#"
+            <style>
+              @page {
+                size: 320pt 260pt;
+                margin: 40pt 24pt 40pt 24pt;
+                @top-left { content: "FIRST:" string(sec, first); font-size: 8pt; }
+                @top-right { content: "LAST:" string(sec, last); font-size: 8pt; }
+                @bottom-left { content: element(brand-hdr, first); }
+                @bottom-center { content: "EXC:" string(sec, first-except); font-size: 8pt; }
+                @bottom-right { content: counter(page, lower-roman) "/" counter(pages); font-size: 8pt; }
+              }
+              .running-brand { position: running(brand-hdr); font-size: 8pt; font-weight: 700; }
+              h2 { string-set: sec content(text); margin: 0 0 6pt 0; font-size: 11pt; }
+              .pbreak { break-before: always; }
+              .reset-num { break-before: always; counter-reset: page 1; }
+            </style>
+            <div class="running-brand">ACME-CORP</div>
+            <h2>Alpha</h2>
+            <p>Body A</p>
+            <h2>Beta</h2>
+            <p>Body B</p>
+            <div class="pbreak"><p>Continuation page with no heading</p></div>
+            <div class="reset-num"><h2>Gamma</h2><p>Reset page</p></div>
+        "#;
+
+        let layout = layout_html(html, 10).unwrap();
+        assert_eq!(layout.pages.len(), 3);
+
+        // Page 1 has both Alpha and Beta:
+        // - `first` -> Alpha, `last` -> Beta, `first-except` -> "" (empty!)
+        // - `ACME-CORP` must appear ONLY in the bottom margin (y >= 220pt), NOT in body flow!
+        let p1 = &layout.pages[0];
+        let p1_txt = page_text(p1);
+        assert!(p1_txt.contains("FIRST:Alpha"), "p1={p1_txt}");
+        assert!(p1_txt.contains("LAST:Beta"), "p1={p1_txt}");
+        assert!(!p1_txt.contains("EXC:Alpha") && !p1_txt.contains("EXC:Beta"));
+        assert!(p1_txt.contains("i/3"), "expected lower-roman page 1 of 3, p1={p1_txt}");
+        let brand_rect = find_text_rect(p1, "ACME-CORP").unwrap();
+        assert!(
+            brand_rect.y.raw() >= 220.0,
+            "running element should render in bottom margin (y={}), not body",
+            brand_rect.y.raw()
+        );
+        assert_eq!(p1_txt.matches("ACME-CORP").count(), 1);
+
+        // Page 2 has NO heading: carries over `Beta` for first, last, AND first-except!
+        let p2_txt = page_text(&layout.pages[1]);
+        assert!(p2_txt.contains("FIRST:Beta"), "p2={p2_txt}");
+        assert!(p2_txt.contains("LAST:Beta"), "p2={p2_txt}");
+        assert!(p2_txt.contains("EXC:Beta"), "p2={p2_txt}");
+        assert!(p2_txt.contains("ii/3"), "p2={p2_txt}");
+        assert!(p2_txt.contains("ACME-CORP"), "running element should persist onto page 2");
+
+        // Page 3 has `counter-reset: page 1` and heading Gamma.
+        let p3_txt = page_text(&layout.pages[2]);
+        assert!(p3_txt.contains("FIRST:Gamma"), "p3={p3_txt}");
+        assert!(p3_txt.contains("i/3"), "expected counter-reset: page 1 -> i/3, p3={p3_txt}");
+    }
+
+    #[test]
+    fn paged_media_links_anchors_and_bookmarks() {
+        let html = r##"
+            <head><title>Spec Book</title></head>
+            <style>
+              @page { size: 320pt 260pt; margin: 24pt; }
+              .ch2 { break-before: always; }
+              .closed-sec { bookmark-state: closed; }
+              .skip-bm { bookmark-level: none; }
+              .custom-bm { bookmark-label: "Part: " content(text); }
+            </style>
+            <h1 id="intro">Introduction</h1>
+            <p>Jump to <a href="#ch2-sec">Chapter Two</a> or visit <a href="https://example.org/docs">Charta Docs</a>.</p>
+            <h2 class="skip-bm">Not In Outline</h2>
+            <div class="ch2">
+              <h1 id="ch2-sec" class="custom-bm closed-sec">Architecture</h1>
+              <h3>Pagination Engine</h3>
+            </div>
+        "##;
+
+        let layout = layout_html(html, 10).unwrap();
+        assert_eq!(layout.pages.len(), 2);
+        assert_eq!(layout.title.as_deref(), Some("Spec Book"));
+
+        // Anchors recorded on exact pages.
+        assert!(layout.anchors.iter().any(|a| a.name == "intro" && a.page_index == 0));
+        assert!(layout.anchors.iter().any(|a| a.name == "ch2-sec" && a.page_index == 1));
+
+        // Page 1 has both an internal link to page 2 (#ch2-sec) and an external URI link.
+        let links = &layout.pages[0].links;
+        assert_eq!(links.len(), 2, "expected 2 links on page 1, got {links:?}");
+        assert!(links.iter().any(|l| matches!(
+            &l.target,
+            LinkTarget::Internal { page_index: 1, anchor: Some(a), .. } if a == "ch2-sec"
+        )));
+        assert!(links.iter().any(|l| matches!(
+            &l.target,
+            LinkTarget::Uri(u) if u == "https://example.org/docs"
+        )));
+
+        // Bookmarks: Introduction (L1, p0, open), Part: Architecture (L1, p1, closed), Pagination Engine (L3, p1, open).
+        assert_eq!(layout.bookmarks.len(), 3, "got {:?}", layout.bookmarks);
+        assert_eq!(layout.bookmarks[0].title, "Introduction");
+        assert_eq!(layout.bookmarks[0].level, 1);
+        assert_eq!(layout.bookmarks[0].page_index, 0);
+        assert!(layout.bookmarks[0].open);
+
+        assert_eq!(layout.bookmarks[1].title, "Part: Architecture");
+        assert_eq!(layout.bookmarks[1].level, 1);
+        assert_eq!(layout.bookmarks[1].page_index, 1);
+        assert!(!layout.bookmarks[1].open);
+
+        assert_eq!(layout.bookmarks[2].title, "Pagination Engine");
+        assert_eq!(layout.bookmarks[2].level, 3);
+        assert_eq!(layout.bookmarks[2].page_index, 1);
     }
 }

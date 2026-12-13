@@ -11,23 +11,25 @@ use crate::values::{
     BorderRadiusLengths, BorderShorthand, BoxLengths, ColorValue, FlexShorthand, FontSizeValue,
     GapLengths, Length, LineHeightValue, MarginBoxLengths, MarginLength, RawGridTrackEntry,
     RawGridTrackSize, SizeLength, parse_align_content, parse_align_items, parse_align_self,
-    parse_aspect_ratio, parse_border_collapse, parse_border_radius, parse_border_shorthand,
-    parse_border_spacing, parse_border_style, parse_border_width, parse_box_shorthand,
-    parse_box_sizing, parse_break_rule, parse_caption_side, parse_color, parse_display,
-    parse_flex_direction, parse_flex_flow, parse_flex_shorthand, parse_flex_wrap,
+    parse_aspect_ratio, parse_bookmark_label, parse_bookmark_level, parse_bookmark_state,
+    parse_border_collapse, parse_border_radius, parse_border_shorthand, parse_border_spacing,
+    parse_border_style, parse_border_width, parse_box_shorthand, parse_box_sizing,
+    parse_break_rule, parse_caption_side, parse_color, parse_content_value, parse_counter_ops,
+    parse_display, parse_flex_direction, parse_flex_flow, parse_flex_shorthand, parse_flex_wrap,
     parse_font_family, parse_font_size, parse_font_style, parse_font_weight, parse_gap,
     parse_gap_single, parse_grid_auto_flow, parse_grid_auto_tracks, parse_grid_line_placement,
     parse_grid_line_shorthand, parse_grid_template_tracks, parse_i32, parse_justify_content,
     parse_justify_items, parse_justify_self, parse_length, parse_letter_spacing,
     parse_line_height, parse_margin_box_shorthand, parse_margin_length, parse_non_negative_f32,
-    parse_object_fit, parse_page_size, parse_positive_u16, parse_size_length,
-    parse_size_length_or_none, parse_table_layout, parse_text_align, parse_text_transform,
-    parse_vertical_align,
+    parse_object_fit, parse_page_property, parse_page_size, parse_position, parse_positive_u16,
+    parse_size_length, parse_size_length_or_none, parse_string_set, parse_table_layout,
+    parse_text_align, parse_text_transform, parse_vertical_align,
 };
 use crate::{
-    AlignContent, AlignItems, AlignSelf, BorderCollapse, BorderStyle, BoxSizing, BreakRule,
-    CaptionSide, Display, FlexDirection, FlexWrap, FontStyle, GridAutoFlow, GridLinePlacement,
-    JustifyContent, JustifyItems, JustifySelf, ObjectFit, PageSize, TableLayout, TextAlign,
+    AlignContent, AlignItems, AlignSelf, BookmarkLevel, BookmarkState, BorderCollapse, BorderStyle,
+    BoxSizing, BreakRule, CaptionSide, ContentItem, ContentValue, Display, FlexDirection, FlexWrap,
+    FontStyle, GridAutoFlow, GridLinePlacement, JustifyContent, JustifyItems, JustifySelf,
+    MarginBoxKind, ObjectFit, PageSize, Position, StringSetEntry, TableLayout, TextAlign,
     TextTransform, VerticalAlign,
 };
 
@@ -45,23 +47,83 @@ pub struct StyleRule {
     pub declarations: Vec<Declaration>,
 }
 
-/// Optional `@page` pseudo-class selector (`:first`, `:left`, `:right`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Optional `@page` pseudo-class selector (`:first`, `:left`, `:right`, `:blank`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PagePseudo {
     First,
     Left,
     Right,
+    Blank,
 }
 
-/// A parsed `@page` rule.
+/// A single `@page` selector such as `@page`, `@page :first`, `@page landscape`, or `@page chapter:left`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PageSelector {
+    pub name: Option<String>,
+    pub pseudos: Vec<PagePseudo>,
+}
+
+impl PageSelector {
+    /// CSS Paged Media Level 3 §6.2 specificity `(named, first_or_blank, left_or_right)`.
+    #[must_use]
+    pub fn specificity(&self) -> (u16, u16, u16) {
+        let named = u16::from(self.name.is_some());
+        let mut first_blank = 0_u16;
+        let mut left_right = 0_u16;
+        for pseudo in &self.pseudos {
+            match pseudo {
+                PagePseudo::First | PagePseudo::Blank => {
+                    first_blank = first_blank.saturating_add(1);
+                }
+                PagePseudo::Left | PagePseudo::Right => {
+                    left_right = left_right.saturating_add(1);
+                }
+            }
+        }
+        (named, first_blank, left_right)
+    }
+
+    /// Returns `true` if this selector matches the given 1-based page number, optional named page, and blank flag.
+    #[must_use]
+    pub fn matches(&self, page_number: usize, page_name: Option<&str>, is_blank: bool) -> bool {
+        if let Some(expected) = &self.name
+            && page_name != Some(expected.as_str())
+        {
+            return false;
+        }
+        for pseudo in &self.pseudos {
+            let ok = match pseudo {
+                PagePseudo::First => page_number == 1,
+                PagePseudo::Left => page_number % 2 == 0,
+                PagePseudo::Right => page_number % 2 == 1,
+                PagePseudo::Blank => is_blank,
+            };
+            if !ok {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// A nested `@page` margin box rule (e.g. `@top-left { content: "Header"; }`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct MarginBoxRule {
+    pub kind: MarginBoxKind,
+    pub declarations: Vec<Declaration>,
+}
+
+/// A parsed `@page` rule with selectors, page geometry, page-context declarations, and margin boxes.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct PageRule {
-    pub pseudo: Option<PagePseudo>,
+    pub selectors: Vec<PageSelector>,
     pub size: Option<PageSize>,
     pub margin_top: Option<Length>,
     pub margin_right: Option<Length>,
     pub margin_bottom: Option<Length>,
     pub margin_left: Option<Length>,
+    pub declarations: Vec<Declaration>,
+    pub margin_boxes: Vec<MarginBoxRule>,
 }
 
 /// A parsed CSS property declaration with its `!important` flag.
@@ -162,6 +224,15 @@ pub enum Property {
     GridRowStart(GridLinePlacement),
     GridRowEnd(GridLinePlacement),
     ObjectFit(ObjectFit),
+    Page(Option<String>),
+    Position(Position),
+    StringSet(Vec<StringSetEntry>),
+    Content(ContentValue),
+    BookmarkLevel(BookmarkLevel),
+    BookmarkLabel(Option<Vec<ContentItem>>),
+    BookmarkState(BookmarkState),
+    CounterReset(Vec<(String, i32)>),
+    CounterIncrement(Vec<(String, i32)>),
     BreakBefore(BreakRule),
     BreakAfter(BreakRule),
     BreakInside(BreakRule),
@@ -215,7 +286,7 @@ enum TopLevelRule {
 }
 
 enum AtRulePrelude {
-    Page(Option<PagePseudo>),
+    Page(Vec<PageSelector>),
     Media { matches_print: bool },
 }
 
@@ -258,8 +329,8 @@ impl<'i> AtRuleParser<'i> for TopLevelRuleParser {
         input: &mut Parser<'i, 't>,
     ) -> Result<Self::Prelude, ParseError<'i, Self::Error>> {
         if name.eq_ignore_ascii_case("page") {
-            let pseudo = parse_page_prelude(input).map_err(|()| input.new_custom_error(()))?;
-            Ok(AtRulePrelude::Page(pseudo))
+            let selectors = parse_page_prelude(input).map_err(|()| input.new_custom_error(()))?;
+            Ok(AtRulePrelude::Page(selectors))
         } else if name.eq_ignore_ascii_case("media") {
             let matches_print = parse_media_matches_print(input);
             Ok(AtRulePrelude::Media { matches_print })
@@ -275,9 +346,9 @@ impl<'i> AtRuleParser<'i> for TopLevelRuleParser {
         input: &mut Parser<'i, 't>,
     ) -> Result<Self::AtRule, ParseError<'i, Self::Error>> {
         match prelude {
-            AtRulePrelude::Page(pseudo) => {
+            AtRulePrelude::Page(selectors) => {
                 let mut page_rule = PageRule {
-                    pseudo,
+                    selectors,
                     ..PageRule::default()
                 };
                 let mut decl_parser = PageBodyParser;
@@ -295,6 +366,8 @@ impl<'i> AtRuleParser<'i> for TopLevelRuleParser {
                         PageDescriptor::MarginRight(v) => page_rule.margin_right = Some(v),
                         PageDescriptor::MarginBottom(v) => page_rule.margin_bottom = Some(v),
                         PageDescriptor::MarginLeft(v) => page_rule.margin_left = Some(v),
+                        PageDescriptor::StyleDecl(decl) => page_rule.declarations.push(decl),
+                        PageDescriptor::MarginBox(mbox) => page_rule.margin_boxes.push(mbox),
                         PageDescriptor::IgnoredMarginBox => {}
                     }
                 }
@@ -311,27 +384,44 @@ impl<'i> AtRuleParser<'i> for TopLevelRuleParser {
     }
 }
 
-fn parse_page_prelude(input: &mut Parser<'_, '_>) -> Result<Option<PagePseudo>, ()> {
+fn parse_page_prelude(input: &mut Parser<'_, '_>) -> Result<Vec<PageSelector>, ()> {
     input.skip_whitespace();
     if input.is_exhausted() {
-        return Ok(None);
+        return Ok(vec![PageSelector::default()]);
     }
-    input.expect_colon().map_err(|_| ())?;
-    let ident = input.expect_ident().map_err(|_| ())?;
-    let pseudo = if ident.eq_ignore_ascii_case("first") {
-        PagePseudo::First
-    } else if ident.eq_ignore_ascii_case("left") {
-        PagePseudo::Left
-    } else if ident.eq_ignore_ascii_case("right") {
-        PagePseudo::Right
-    } else {
-        return Err(());
-    };
-    input.skip_whitespace();
-    if !input.is_exhausted() {
-        return Err(());
+    let mut selectors = Vec::new();
+    loop {
+        input.skip_whitespace();
+        let name = input
+            .try_parse(|p| p.expect_ident().map(ToString::to_string))
+            .ok();
+        let mut pseudos = Vec::new();
+        while input.try_parse(Parser::expect_colon).is_ok() {
+            let ident = input.expect_ident().map_err(|_| ())?;
+            let pseudo = if ident.eq_ignore_ascii_case("first") {
+                PagePseudo::First
+            } else if ident.eq_ignore_ascii_case("left") {
+                PagePseudo::Left
+            } else if ident.eq_ignore_ascii_case("right") {
+                PagePseudo::Right
+            } else if ident.eq_ignore_ascii_case("blank") {
+                PagePseudo::Blank
+            } else {
+                return Err(());
+            };
+            pseudos.push(pseudo);
+        }
+        if name.is_none() && pseudos.is_empty() {
+            return Err(());
+        }
+        selectors.push(PageSelector { name, pseudos });
+        input.skip_whitespace();
+        if input.is_exhausted() {
+            break;
+        }
+        input.expect_comma().map_err(|_| ())?;
     }
-    Ok(Some(pseudo))
+    Ok(selectors)
 }
 
 fn parse_media_matches_print(input: &mut Parser<'_, '_>) -> bool {
@@ -370,6 +460,8 @@ enum PageDescriptor {
     MarginRight(Length),
     MarginBottom(Length),
     MarginLeft(Length),
+    StyleDecl(Declaration),
+    MarginBox(MarginBoxRule),
     IgnoredMarginBox,
 }
 
@@ -406,7 +498,17 @@ impl<'i> DeclarationParser<'i> for PageBodyParser {
                 parse_length(input).map_err(|_| input.new_custom_error(()))?,
             )
         } else {
-            return Err(input.new_custom_error(()));
+            let property =
+                parse_property(&name, input).map_err(|_| input.new_custom_error(()))?;
+            let important = input.try_parse(parse_important).is_ok();
+            input.skip_whitespace();
+            if !input.is_exhausted() {
+                return Err(input.new_custom_error(()));
+            }
+            return Ok(PageDescriptor::StyleDecl(Declaration {
+                property,
+                important,
+            }));
         };
         let _ = input.try_parse(parse_important);
         Ok(desc)
@@ -414,26 +516,34 @@ impl<'i> DeclarationParser<'i> for PageBodyParser {
 }
 
 impl<'i> AtRuleParser<'i> for PageBodyParser {
-    type Prelude = ();
+    type Prelude = Option<MarginBoxKind>;
     type AtRule = PageDescriptor;
     type Error = ();
 
     fn parse_prelude<'t>(
         &mut self,
-        _name: CowRcStr<'i>,
-        _input: &mut Parser<'i, 't>,
+        name: CowRcStr<'i>,
+        input: &mut Parser<'i, 't>,
     ) -> Result<Self::Prelude, ParseError<'i, Self::Error>> {
-        // Gracefully consume nested margin at-rules (e.g. `@top-left { ... }`) until Milestone 5.
-        Ok(())
+        input.skip_whitespace();
+        Ok(MarginBoxKind::from_name(&name))
     }
 
     fn parse_block<'t>(
         &mut self,
-        _prelude: Self::Prelude,
+        prelude: Self::Prelude,
         _start: &ParserState,
-        _input: &mut Parser<'i, 't>,
+        input: &mut Parser<'i, 't>,
     ) -> Result<Self::AtRule, ParseError<'i, Self::Error>> {
-        Ok(PageDescriptor::IgnoredMarginBox)
+        if let Some(kind) = prelude {
+            let declarations = parse_declaration_block(input);
+            Ok(PageDescriptor::MarginBox(MarginBoxRule {
+                kind,
+                declarations,
+            }))
+        } else {
+            Ok(PageDescriptor::IgnoredMarginBox)
+        }
     }
 }
 
@@ -607,6 +717,15 @@ fn parse_property(name: &str, input: &mut Parser<'_, '_>) -> Result<Property, cr
         "grid-row-start" => parse_grid_line_placement(input).map(Property::GridRowStart),
         "grid-row-end" => parse_grid_line_placement(input).map(Property::GridRowEnd),
         "object-fit" => parse_object_fit(input).map(Property::ObjectFit),
+        "page" => parse_page_property(input).map(Property::Page),
+        "position" => parse_position(input).map(Property::Position),
+        "string-set" => parse_string_set(input).map(Property::StringSet),
+        "content" => parse_content_value(input).map(Property::Content),
+        "bookmark-level" => parse_bookmark_level(input).map(Property::BookmarkLevel),
+        "bookmark-label" => parse_bookmark_label(input).map(Property::BookmarkLabel),
+        "bookmark-state" => parse_bookmark_state(input).map(Property::BookmarkState),
+        "counter-reset" => parse_counter_ops(input, 0).map(Property::CounterReset),
+        "counter-increment" => parse_counter_ops(input, 1).map(Property::CounterIncrement),
         "break-before" | "page-break-before" => parse_break_rule(input).map(Property::BreakBefore),
         "break-after" | "page-break-after" => parse_break_rule(input).map(Property::BreakAfter),
         "break-inside" | "page-break-inside" => parse_break_rule(input).map(Property::BreakInside),
@@ -628,19 +747,46 @@ mod tests {
                 size: letter landscape;
                 margin: 25mm 20mm;
                 @top-left { content: "HEADER"; font-size: 8pt; }
+                @bottom-center { content: "Page " counter(page) " of " counter(pages); }
             }
             @page :first {
                 margin-top: 10mm;
+                @top-left { content: none; }
+            }
+            @page chapter:left {
+                margin-left: 30mm;
+                @top-left-corner { content: string(chapter, first); }
             }
         "#;
         let sheet = parse_stylesheet(css);
-        assert_eq!(sheet.page_rules.len(), 2);
-        assert_eq!(sheet.page_rules[0].pseudo, None);
+        assert_eq!(sheet.page_rules.len(), 3);
+        assert_eq!(sheet.page_rules[0].selectors, vec![PageSelector::default()]);
         assert_eq!(sheet.page_rules[0].size, Some(PageSize::LETTER.landscape()));
         assert_eq!(sheet.page_rules[0].margin_top, Some(Length::Mm(25.0)));
         assert_eq!(sheet.page_rules[0].margin_right, Some(Length::Mm(20.0)));
-        assert_eq!(sheet.page_rules[1].pseudo, Some(PagePseudo::First));
+        assert_eq!(sheet.page_rules[0].margin_boxes.len(), 2);
+        assert_eq!(sheet.page_rules[0].margin_boxes[0].kind, MarginBoxKind::TopLeft);
+        assert_eq!(sheet.page_rules[0].margin_boxes[1].kind, MarginBoxKind::BottomCenter);
+        assert_eq!(
+            sheet.page_rules[1].selectors,
+            vec![PageSelector {
+                name: None,
+                pseudos: vec![PagePseudo::First]
+            }]
+        );
         assert_eq!(sheet.page_rules[1].margin_top, Some(Length::Mm(10.0)));
+        assert_eq!(sheet.page_rules[1].margin_boxes.len(), 1);
+        assert_eq!(
+            sheet.page_rules[2].selectors,
+            vec![PageSelector {
+                name: Some(String::from("chapter")),
+                pseudos: vec![PagePseudo::Left]
+            }]
+        );
+        assert_eq!(
+            sheet.page_rules[2].margin_boxes[0].kind,
+            MarginBoxKind::TopLeftCorner
+        );
     }
 
     #[test]

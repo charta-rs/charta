@@ -1,11 +1,12 @@
 //! Block formatting context (BFC), box model, margin collapsing, and
 //! fragmentation-first line-level pagination with `orphans`/`widows` and `break-*`.
 
+use std::collections::HashMap;
 use std::path::Path;
 
 use charta_css::{
-    BorderSide, BorderStyle, Borders, BoxSizing, BreakRule, Color, ComputedStyle, CornerRadii,
-    Display, PageStyle, Pt, SizeValue, StyleTree,
+    BookmarkLevel, BookmarkState, BorderSide, BorderStyle, Borders, BoxSizing, BreakRule, Color,
+    ComputedStyle, CornerRadii, Display, PageStyle, Position, Pt, SizeValue, StyleTree,
 };
 use charta_dom::{Document, NodeData, NodeId};
 use parley::{FontContext as ParleyFontContext, LayoutContext};
@@ -13,6 +14,10 @@ use parley::{FontContext as ParleyFontContext, LayoutContext};
 use crate::inline::{InlineItem, TextBrush, shape_inline_items};
 use crate::media::{
     ReplacedNode, build_img_node, build_svg_node, compute_object_fit, resolve_replaced_content_size,
+};
+use crate::paged::{
+    PageTrackingState, collapse_ws, evaluate_node_content_items, extract_page_links_and_resolve,
+    render_all_page_margin_boxes,
 };
 use crate::table::{
     TableNode, build_table_node, layout_table_paginated, measure_table_height,
@@ -23,29 +28,86 @@ use crate::taffy_layout::{
     measure_flex_grid_height, measure_flex_grid_min_start_height,
 };
 use crate::{
-    Fragment, FragmentKind, LayoutDocument, LayoutError, PageFragment, Rect, ShapedLine,
+    BookmarkItem, Fragment, FragmentKind, LayoutDocument, LayoutError, NamedAnchor, PageFragment,
+    Rect, ShapedLine,
 };
+
+/// Resolved bookmark metadata attached to a layout node before pagination assigns page/y.
+#[derive(Debug, Clone)]
+pub(crate) struct PendingBookmark {
+    pub title: String,
+    pub level: u8,
+    pub open: bool,
+}
 
 /// A block-level layout box built from the DOM and resolved [`StyleTree`].
 #[derive(Debug, Clone)]
 pub(crate) struct BlockNode {
+    pub id: Option<String>,
     pub style: ComputedStyle,
     pub is_hr: bool,
+    pub string_sets: Vec<(String, String)>,
+    pub bookmark: Option<PendingBookmark>,
     pub children: Vec<BlockChild>,
 }
 
 /// Either a nested block box, a flex/grid container, an HTML table, a replaced image/SVG,
-/// or an anonymous inline formatting context.
+/// a captured `position: running(...)` element, or an anonymous inline formatting context.
 #[derive(Debug, Clone)]
 pub(crate) enum BlockChild {
     Block(BlockNode),
     FlexGrid(Box<FlexGridNode>),
     Table(TableNode),
     Replaced(ReplacedNode),
+    RunningElement {
+        name: String,
+        block: BlockNode,
+    },
     Inline {
         items: Vec<InlineItem>,
         style: ComputedStyle,
+        anchors: Vec<String>,
+        string_sets: Vec<(String, String)>,
     },
+}
+
+fn evaluate_string_sets(
+    doc: &Document,
+    node_id: NodeId,
+    style: &ComputedStyle,
+) -> Vec<(String, String)> {
+    style
+        .string_set
+        .iter()
+        .map(|entry| {
+            let val = evaluate_node_content_items(doc, node_id, &entry.items);
+            (entry.name.clone(), val)
+        })
+        .collect()
+}
+
+fn build_pending_bookmark(
+    doc: &Document,
+    node_id: NodeId,
+    style: &ComputedStyle,
+) -> Option<PendingBookmark> {
+    let BookmarkLevel::Level(level) = style.bookmark_level else {
+        return None;
+    };
+    let title = match &style.bookmark_label {
+        Some(items) if items.is_empty() => return None,
+        Some(items) => evaluate_node_content_items(doc, node_id, items),
+        None => collapse_ws(&doc.text_content(node_id)),
+    };
+    let trimmed = title.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    Some(PendingBookmark {
+        title: trimmed.to_owned(),
+        level,
+        open: style.bookmark_state == BookmarkState::Open,
+    })
 }
 
 /// Builds the root block tree from `doc` and `style_tree`, skipping `display: none` subtrees.
@@ -58,6 +120,8 @@ pub(crate) fn build_block_tree(
     let root_style = style_tree.get(start).clone();
     let mut children = Vec::new();
     let mut pending_inlines = Vec::new();
+    let mut pending_anchors = Vec::new();
+    let mut pending_string_sets = Vec::new();
 
     for child_id in doc.children(start) {
         collect_node(
@@ -67,15 +131,27 @@ pub(crate) fn build_block_tree(
             &root_style,
             false,
             base_dir,
+            None,
             &mut pending_inlines,
+            &mut pending_anchors,
+            &mut pending_string_sets,
             &mut children,
         );
     }
-    flush_inlines(&mut pending_inlines, &root_style, &mut children);
+    flush_inlines(
+        &mut pending_inlines,
+        &mut pending_anchors,
+        &mut pending_string_sets,
+        &root_style,
+        &mut children,
+    );
 
     BlockNode {
+        id: doc.element(start).and_then(|el| el.id()).map(ToString::to_string),
         style: root_style,
         is_hr: false,
+        string_sets: Vec::new(),
+        bookmark: None,
         children,
     }
 }
@@ -88,7 +164,10 @@ fn collect_node(
     container_style: &ComputedStyle,
     preserve_ws: bool,
     base_dir: Option<&Path>,
+    active_href: Option<&str>,
     pending_inlines: &mut Vec<InlineItem>,
+    pending_anchors: &mut Vec<String>,
+    pending_string_sets: &mut Vec<(String, String)>,
     out_children: &mut Vec<BlockChild>,
 ) {
     let style = style_tree.get(node_id);
@@ -97,6 +176,36 @@ fn collect_node(
             if style.display == Display::None {
                 return;
             }
+            if let Position::Running(name) = &style.position {
+                flush_inlines(
+                    pending_inlines,
+                    pending_anchors,
+                    pending_string_sets,
+                    container_style,
+                    out_children,
+                );
+                let mut block = build_block_element(
+                    doc,
+                    style_tree,
+                    node_id,
+                    preserve_ws || el.tag.eq_ignore_ascii_case("pre"),
+                    base_dir,
+                    active_href,
+                );
+                block.style.position = Position::Static;
+                out_children.push(BlockChild::RunningElement {
+                    name: name.clone(),
+                    block,
+                });
+                return;
+            }
+
+            let next_href = if el.tag.eq_ignore_ascii_case("a") {
+                el.attr("href").or(active_href)
+            } else {
+                active_href
+            };
+
             if el.tag.eq_ignore_ascii_case("br") {
                 pending_inlines.push(InlineItem::LineBreak {
                     style: style.clone(),
@@ -104,7 +213,13 @@ fn collect_node(
                 return;
             }
             if el.tag.eq_ignore_ascii_case("hr") {
-                flush_inlines(pending_inlines, container_style, out_children);
+                flush_inlines(
+                    pending_inlines,
+                    pending_anchors,
+                    pending_string_sets,
+                    container_style,
+                    out_children,
+                );
                 let mut hr_style = style.clone();
                 if hr_style.borders.top.style == BorderStyle::None
                     && hr_style.borders.bottom.style == BorderStyle::None
@@ -120,22 +235,38 @@ fn collect_node(
                     hr_style.margin.bottom = Pt(6.0);
                 }
                 out_children.push(BlockChild::Block(BlockNode {
+                    id: el.id().map(ToString::to_string),
                     style: hr_style,
                     is_hr: true,
+                    string_sets: Vec::new(),
+                    bookmark: None,
                     children: Vec::new(),
                 }));
                 return;
             }
             if el.tag.eq_ignore_ascii_case("img") {
-                flush_inlines(pending_inlines, container_style, out_children);
-                if let Some(replaced) = build_img_node(doc, style_tree, node_id, base_dir) {
+                flush_inlines(
+                    pending_inlines,
+                    pending_anchors,
+                    pending_string_sets,
+                    container_style,
+                    out_children,
+                );
+                if let Some(replaced) = build_img_node(doc, style_tree, node_id, base_dir, next_href)
+                {
                     out_children.push(BlockChild::Replaced(replaced));
                 }
                 return;
             }
             if el.tag.eq_ignore_ascii_case("svg") {
-                flush_inlines(pending_inlines, container_style, out_children);
-                if let Some(replaced) = build_svg_node(doc, style_tree, node_id) {
+                flush_inlines(
+                    pending_inlines,
+                    pending_anchors,
+                    pending_string_sets,
+                    container_style,
+                    out_children,
+                );
+                if let Some(replaced) = build_svg_node(doc, style_tree, node_id, next_href) {
                     out_children.push(BlockChild::Replaced(replaced));
                 }
                 return;
@@ -144,26 +275,74 @@ fn collect_node(
             let child_preserve = preserve_ws || el.tag.eq_ignore_ascii_case("pre");
 
             if style.display == Display::Inline {
+                if let Some(id) = el.id() {
+                    pending_anchors.push(id.to_owned());
+                }
+                if !style.string_set.is_empty() {
+                    pending_string_sets.extend(evaluate_string_sets(doc, node_id, style));
+                }
                 collect_inline_subtree(
                     doc,
                     style_tree,
                     node_id,
                     child_preserve,
                     base_dir,
+                    next_href,
                     pending_inlines,
+                    pending_anchors,
+                    pending_string_sets,
                     out_children,
                 );
             } else if is_flex_or_grid(style.display) {
-                flush_inlines(pending_inlines, container_style, out_children);
-                let fg = build_flex_grid_node(doc, style_tree, node_id, child_preserve, base_dir);
+                flush_inlines(
+                    pending_inlines,
+                    pending_anchors,
+                    pending_string_sets,
+                    container_style,
+                    out_children,
+                );
+                let fg = build_flex_grid_node(
+                    doc,
+                    style_tree,
+                    node_id,
+                    child_preserve,
+                    base_dir,
+                    next_href,
+                );
                 out_children.push(BlockChild::FlexGrid(Box::new(fg)));
             } else if style.display == Display::Table {
-                flush_inlines(pending_inlines, container_style, out_children);
-                let table = build_table_node(doc, style_tree, node_id, child_preserve, base_dir);
+                flush_inlines(
+                    pending_inlines,
+                    pending_anchors,
+                    pending_string_sets,
+                    container_style,
+                    out_children,
+                );
+                let table = build_table_node(
+                    doc,
+                    style_tree,
+                    node_id,
+                    child_preserve,
+                    base_dir,
+                    next_href,
+                );
                 out_children.push(BlockChild::Table(table));
             } else {
-                flush_inlines(pending_inlines, container_style, out_children);
-                let block = build_block_element(doc, style_tree, node_id, child_preserve, base_dir);
+                flush_inlines(
+                    pending_inlines,
+                    pending_anchors,
+                    pending_string_sets,
+                    container_style,
+                    out_children,
+                );
+                let block = build_block_element(
+                    doc,
+                    style_tree,
+                    node_id,
+                    child_preserve,
+                    base_dir,
+                    next_href,
+                );
                 out_children.push(BlockChild::Block(block));
             }
         }
@@ -173,6 +352,7 @@ fn collect_node(
                     text: raw.clone(),
                     style: style.clone(),
                     preserve_whitespace: preserve_ws,
+                    link_href: active_href.map(ToString::to_string),
                 });
             }
         }
@@ -185,7 +365,10 @@ fn collect_node(
                     container_style,
                     preserve_ws,
                     base_dir,
+                    active_href,
                     pending_inlines,
+                    pending_anchors,
+                    pending_string_sets,
                     out_children,
                 );
             }
@@ -196,13 +379,17 @@ fn collect_node(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_inline_subtree(
     doc: &Document,
     style_tree: &StyleTree,
     elem_id: NodeId,
     preserve_ws: bool,
     base_dir: Option<&Path>,
+    active_href: Option<&str>,
     pending_inlines: &mut Vec<InlineItem>,
+    pending_anchors: &mut Vec<String>,
+    pending_string_sets: &mut Vec<(String, String)>,
     out_children: &mut Vec<BlockChild>,
 ) {
     let elem_style = style_tree.get(elem_id);
@@ -214,7 +401,10 @@ fn collect_inline_subtree(
             elem_style,
             preserve_ws,
             base_dir,
+            active_href,
             pending_inlines,
+            pending_anchors,
+            pending_string_sets,
             out_children,
         );
     }
@@ -226,16 +416,26 @@ pub(crate) fn build_block_element(
     elem_id: NodeId,
     preserve_ws: bool,
     base_dir: Option<&Path>,
+    active_href: Option<&str>,
 ) -> BlockNode {
     let style = style_tree.get(elem_id).clone();
+    let el = doc.element(elem_id);
+    let next_href = if el.is_some_and(|e| e.tag.eq_ignore_ascii_case("a")) {
+        el.and_then(|e| e.attr("href")).or(active_href)
+    } else {
+        active_href
+    };
     let mut children = Vec::new();
     let mut pending_inlines = Vec::new();
+    let mut pending_anchors = Vec::new();
+    let mut pending_string_sets = Vec::new();
 
     if style.display == Display::ListItem {
         pending_inlines.push(InlineItem::Text {
             text: String::from("\u{2022} "),
             style: style.clone(),
             preserve_whitespace: true,
+            link_href: None,
         });
     }
 
@@ -247,25 +447,42 @@ pub(crate) fn build_block_element(
             &style,
             preserve_ws,
             base_dir,
+            next_href,
             &mut pending_inlines,
+            &mut pending_anchors,
+            &mut pending_string_sets,
             &mut children,
         );
     }
-    flush_inlines(&mut pending_inlines, &style, &mut children);
+    flush_inlines(
+        &mut pending_inlines,
+        &mut pending_anchors,
+        &mut pending_string_sets,
+        &style,
+        &mut children,
+    );
+
+    let string_sets = evaluate_string_sets(doc, elem_id, &style);
+    let bookmark = build_pending_bookmark(doc, elem_id, &style);
 
     BlockNode {
+        id: el.and_then(|e| e.id()).map(ToString::to_string),
         style,
         is_hr: false,
+        string_sets,
+        bookmark,
         children,
     }
 }
 
 fn flush_inlines(
     pending: &mut Vec<InlineItem>,
+    pending_anchors: &mut Vec<String>,
+    pending_string_sets: &mut Vec<(String, String)>,
     block_style: &ComputedStyle,
     out_children: &mut Vec<BlockChild>,
 ) {
-    if pending.is_empty() {
+    if pending.is_empty() && pending_anchors.is_empty() && pending_string_sets.is_empty() {
         return;
     }
     let has_meaningful_content = pending.iter().any(|item| match item {
@@ -276,13 +493,17 @@ fn flush_inlines(
             ..
         } => *preserve_whitespace || !text.trim().is_empty(),
     });
-    if has_meaningful_content {
+    if has_meaningful_content || !pending_anchors.is_empty() || !pending_string_sets.is_empty() {
         out_children.push(BlockChild::Inline {
             items: std::mem::take(pending),
             style: block_style.clone(),
+            anchors: std::mem::take(pending_anchors),
+            string_sets: std::mem::take(pending_string_sets),
         });
     } else {
         pending.clear();
+        pending_anchors.clear();
+        pending_string_sets.clear();
     }
 }
 
@@ -303,6 +524,8 @@ pub(crate) struct Paginator<'a> {
     pub(crate) pages: Vec<PageFragment>,
     current_page_idx: usize,
     pub(crate) base_page: PageStyle,
+    style_tree: &'a StyleTree,
+    current_page_name: Option<String>,
     max_pages: usize,
     pub(crate) cursor_y: Pt,
     pub(crate) pending_margin_bottom: Pt,
@@ -310,27 +533,36 @@ pub(crate) struct Paginator<'a> {
     pub(crate) active_boxes: Vec<ActiveBox>,
     pub(crate) font_cx: &'a mut ParleyFontContext,
     pub(crate) layout_cx: LayoutContext<TextBrush>,
+    pub(crate) tracking: PageTrackingState,
+    pub(crate) anchors: Vec<NamedAnchor>,
+    pub(crate) anchor_map: HashMap<String, (usize, Pt, Pt)>,
+    pub(crate) bookmarks: Vec<BookmarkItem>,
+    pub(crate) explicit_links: Vec<(usize, Rect, String)>,
 }
 
 impl<'a> Paginator<'a> {
     fn new(
-        base_page: PageStyle,
-        first_page: Option<PageStyle>,
+        style_tree: &'a StyleTree,
         max_pages: usize,
         font_cx: &'a mut ParleyFontContext,
     ) -> Result<Self, LayoutError> {
         if max_pages == 0 {
             return Err(LayoutError::PageBudgetExceeded { limit: 0 });
         }
-        let page_1_style = first_page.unwrap_or(base_page);
+        let page_1_style = style_tree.resolve_page(1, None, false).page;
         Ok(Self {
             pages: vec![PageFragment {
                 page_number: 1,
+                page_name: None,
+                is_blank: false,
                 style: page_1_style,
                 fragments: Vec::new(),
+                links: Vec::new(),
             }],
             current_page_idx: 0,
-            base_page,
+            base_page: page_1_style,
+            style_tree,
+            current_page_name: None,
             max_pages,
             cursor_y: Pt::ZERO,
             pending_margin_bottom: Pt::ZERO,
@@ -338,7 +570,116 @@ impl<'a> Paginator<'a> {
             active_boxes: Vec::new(),
             font_cx,
             layout_cx: LayoutContext::new(),
+            tracking: PageTrackingState::default(),
+            anchors: Vec::new(),
+            anchor_map: HashMap::new(),
+            bookmarks: Vec::new(),
+            explicit_links: Vec::new(),
         })
+    }
+
+    pub(crate) fn record_anchor(&mut self, name: &str, x: Pt, y: Pt) {
+        if name.is_empty() || self.anchor_map.contains_key(name) {
+            return;
+        }
+        let page_index = self.current_page_idx;
+        self.anchor_map.insert(name.to_owned(), (page_index, x, y));
+        self.anchors.push(NamedAnchor {
+            name: name.to_owned(),
+            page_index,
+            x,
+            y,
+        });
+    }
+
+    pub(crate) fn record_bookmark(&mut self, bm: &PendingBookmark, x: Pt, y: Pt) {
+        self.bookmarks.push(BookmarkItem {
+            title: bm.title.clone(),
+            level: bm.level,
+            page_index: self.current_page_idx,
+            x,
+            y,
+            open: bm.open,
+        });
+    }
+
+    pub(crate) fn record_element_counter_reset(&mut self, style: &ComputedStyle) {
+        if let Some((_, val)) = style
+            .counter_reset
+            .iter()
+            .rev()
+            .find(|(name, _)| name.eq_ignore_ascii_case("page"))
+        {
+            self.tracking
+                .record_page_counter_reset(self.current_page_idx, *val);
+        }
+    }
+
+    /// Switches the active named page if `target` differs from the current page's name.
+    ///
+    /// If the current page already contains content, starts a new page with `target`;
+    /// otherwise re-resolves the current empty page in-place.
+    pub(crate) fn switch_page_name(&mut self, target: Option<&str>) -> Result<bool, LayoutError> {
+        if target == self.current_page_name.as_deref() {
+            return Ok(false);
+        }
+        self.current_page_name = target.map(ToString::to_string);
+        if self.page_has_content {
+            self.new_page()?;
+        } else {
+            let page_num = self.pages[self.current_page_idx].page_number;
+            let resolved = self.style_tree.resolve_page(page_num, target, false).page;
+            self.pages[self.current_page_idx].page_name = self.current_page_name.clone();
+            self.pages[self.current_page_idx].style = resolved;
+            self.base_page = resolved;
+        }
+        Ok(true)
+    }
+
+    /// Executes a forced page break (`always`, `left`, or `right`), inserting a `:blank`
+    /// page if needed to land on the required even (left) or odd (right) page parity.
+    pub(crate) fn apply_forced_break(&mut self, rule: BreakRule) -> Result<(), LayoutError> {
+        match rule {
+            BreakRule::Auto | BreakRule::Avoid => Ok(()),
+            BreakRule::Always => {
+                if self.page_has_content {
+                    self.new_page()?;
+                }
+                Ok(())
+            }
+            BreakRule::Left => {
+                if self.page_has_content {
+                    self.new_page()?;
+                }
+                if self.current_page().page_number % 2 != 0 {
+                    self.mark_current_page_blank();
+                    self.new_page()?;
+                }
+                Ok(())
+            }
+            BreakRule::Right => {
+                if self.page_has_content {
+                    self.new_page()?;
+                }
+                if self.current_page().page_number % 2 != 1 {
+                    self.mark_current_page_blank();
+                    self.new_page()?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn mark_current_page_blank(&mut self) {
+        let idx = self.current_page_idx;
+        let page_num = self.pages[idx].page_number;
+        let page_name = self.pages[idx].page_name.clone();
+        let blank_style = self
+            .style_tree
+            .resolve_page(page_num, page_name.as_deref(), true)
+            .page;
+        self.pages[idx].is_blank = true;
+        self.pages[idx].style = blank_style;
     }
 
     pub(crate) const fn current_page_index(&self) -> usize {
@@ -538,10 +879,18 @@ impl<'a> Paginator<'a> {
             }
 
             let next_page_num = self.pages.len() + 1;
+            let next_style = self
+                .style_tree
+                .resolve_page(next_page_num, self.current_page_name.as_deref(), false)
+                .page;
+            self.base_page = next_style;
             self.pages.push(PageFragment {
                 page_number: next_page_num,
-                style: self.base_page,
+                page_name: self.current_page_name.clone(),
+                is_blank: false,
+                style: next_style,
                 fragments: Vec::new(),
+                links: Vec::new(),
             });
             self.current_page_idx = self.pages.len() - 1;
         }
@@ -594,22 +943,62 @@ impl<'a> Paginator<'a> {
         collapse_margins(self.pending_margin_bottom, top_margin).raw()
     }
 
+    #[allow(clippy::too_many_lines)]
     pub(crate) fn layout_block(
         &mut self,
         block: &BlockNode,
-        container_x: Pt,
-        container_width: Pt,
+        mut container_x: Pt,
+        mut container_width: Pt,
         is_root: bool,
     ) -> Result<(), LayoutError> {
         let style = &block.style;
 
-        // Honor `break-before: always` (skip if already at the top of a fresh page).
-        if !is_root && style.break_before == BreakRule::Always && self.page_has_content {
-            self.new_page()?;
+        let initial_origin_x = self.current_page().style.margin.left;
+        let initial_content_w = self.current_page().style.content_width();
+        let matches_page_box = (container_x.raw() - initial_origin_x.raw()).abs() < 0.05
+            && (container_width.raw() - initial_content_w.raw()).abs() < 0.05;
+
+        if !is_root {
+            // 1. Honor CSS named page transitions (`page: <name>`).
+            let switched = self.switch_page_name(style.page.as_deref())?;
+            // 2. Honor `break-before: always | left | right`.
+            self.apply_forced_break(style.break_before)?;
+            if (switched || style.break_before.is_forced()) && matches_page_box {
+                container_x = self.current_page().style.margin.left;
+                container_width = self.current_page().style.content_width();
+            }
         }
 
         let border_widths = style.borders.widths();
         let h_chrome = border_widths.horizontal().raw() + style.padding.horizontal().raw();
+
+        // Check `break-inside: avoid` or minimum starting height to avoid empty slivers.
+        if !is_root && self.page_has_content {
+            let margin_gap = self.peek_collapsed_margin(style.margin.top);
+            let remaining = self.remaining_height();
+            let page_h = self.current_page().style.content_height().raw();
+
+            if style.break_inside == BreakRule::Avoid {
+                let full_h = self.measure_block_height(block, container_width);
+                if margin_gap + full_h > remaining && full_h <= page_h {
+                    self.new_page()?;
+                    if matches_page_box {
+                        container_x = self.current_page().style.margin.left;
+                        container_width = self.current_page().style.content_width();
+                    }
+                }
+            } else {
+                let min_start = self.measure_min_start_height(block, container_width);
+                if min_start > 0.0 && margin_gap + min_start > remaining && min_start <= page_h {
+                    self.new_page()?;
+                    if matches_page_box {
+                        container_x = self.current_page().style.margin.left;
+                        container_width = self.current_page().style.content_width();
+                    }
+                }
+            }
+        }
+
         let avail_border_box =
             (container_width.raw() - style.margin.horizontal().raw()).max(1.0);
         let mut border_box_w = if !is_root
@@ -648,27 +1037,28 @@ impl<'a> Paginator<'a> {
             - style.padding.horizontal().raw())
         .max(1.0));
 
-        // Check `break-inside: avoid` or minimum starting height to avoid empty slivers.
-        if !is_root && self.page_has_content {
-            let margin_gap = self.peek_collapsed_margin(style.margin.top);
-            let remaining = self.remaining_height();
-            let page_h = self.base_page.content_height().raw();
-
-            if style.break_inside == BreakRule::Avoid {
-                let full_h = self.measure_block_height(block, container_width);
-                if margin_gap + full_h > remaining && full_h <= page_h {
-                    self.new_page()?;
-                }
-            } else {
-                let min_start = self.measure_min_start_height(block, container_width);
-                if min_start > 0.0 && margin_gap + min_start > remaining && min_start <= page_h {
-                    self.new_page()?;
-                }
-            }
-        }
-
         if !is_root {
             self.apply_collapsed_margin(style.margin.top);
+
+            let at_page_start = !self.page_has_content;
+            let (_, origin_y) = self.content_origin();
+            let top_y = Pt(origin_y.raw() + self.cursor_y.raw());
+
+            if let Some(id) = &block.id {
+                self.record_anchor(id, border_box_x, top_y);
+            }
+            if let Some(bm) = &block.bookmark {
+                self.record_bookmark(bm, border_box_x, top_y);
+            }
+            for (name, val) in &block.string_sets {
+                self.tracking.record_string_set(
+                    self.current_page_idx,
+                    name.clone(),
+                    val.clone(),
+                    at_page_start,
+                );
+            }
+            self.record_element_counter_reset(style);
         }
 
         let has_box_chrome = has_visible_box(style);
@@ -689,7 +1079,7 @@ impl<'a> Paginator<'a> {
             self.cursor_y = Pt(self.cursor_y.raw() + 1.0);
             self.page_has_content = true;
         } else {
-            self.layout_children(&block.children, content_x, content_width)?;
+            self.layout_children(&block.children, content_x, content_width, is_root)?;
         }
 
         // Flush any trailing child margin inside a box that has bottom padding or border.
@@ -709,8 +1099,8 @@ impl<'a> Paginator<'a> {
         if !is_root {
             self.pending_margin_bottom =
                 collapse_margins(self.pending_margin_bottom, style.margin.bottom);
-            if style.break_after == BreakRule::Always && self.page_has_content {
-                self.new_page()?;
+            if style.break_after.is_forced() && self.page_has_content {
+                self.apply_forced_break(style.break_after)?;
             }
         }
 
@@ -794,12 +1184,14 @@ impl<'a> Paginator<'a> {
     pub(crate) fn layout_replaced(
         &mut self,
         replaced: &ReplacedNode,
-        container_x: Pt,
-        container_width: Pt,
+        mut container_x: Pt,
+        mut container_width: Pt,
     ) -> Result<(), LayoutError> {
         let style = &replaced.style;
-        if style.break_before == BreakRule::Always && self.page_has_content {
-            self.new_page()?;
+        if self.switch_page_name(style.page.as_deref())? || style.break_before.is_forced() {
+            self.apply_forced_break(style.break_before)?;
+            container_x = self.current_page().style.margin.left;
+            container_width = self.current_page().style.content_width();
         }
 
         let (total_h, mut frags) =
@@ -807,7 +1199,7 @@ impl<'a> Paginator<'a> {
 
         if self.page_has_content {
             let margin_gap = self.peek_collapsed_margin(style.margin.top);
-            let page_h = self.base_page.content_height().raw();
+            let page_h = self.current_page().style.content_height().raw();
             if margin_gap + total_h > self.remaining_height() + 0.05 && total_h <= page_h + 0.05 {
                 self.new_page()?;
             }
@@ -817,34 +1209,65 @@ impl<'a> Paginator<'a> {
         let (_, origin_y) = self.content_origin();
         let top_y = origin_y.raw() + self.cursor_y.raw();
         crate::table::translate_fragments(&mut frags, 0.0, top_y);
+        if let Some(id) = &replaced.id {
+            self.record_anchor(id, container_x, Pt(top_y));
+        }
+        if let Some(href) = &replaced.link_href
+            && let Some(first_frag) = frags.first()
+        {
+            self.explicit_links
+                .push((self.current_page_idx, first_frag.rect, href.clone()));
+        }
         self.current_page_mut().fragments.extend(frags);
         self.cursor_y = Pt(self.cursor_y.raw() + total_h);
         self.page_has_content = true;
         self.pending_margin_bottom =
             collapse_margins(self.pending_margin_bottom, style.margin.bottom);
 
-        if style.break_after == BreakRule::Always && self.page_has_content {
-            self.new_page()?;
+        if style.break_after.is_forced() && self.page_has_content {
+            self.apply_forced_break(style.break_after)?;
         }
         Ok(())
     }
 
+    #[allow(clippy::too_many_lines)]
     fn layout_children(
         &mut self,
         children: &[BlockChild],
         content_x: Pt,
         content_width: Pt,
+        is_root: bool,
     ) -> Result<(), LayoutError> {
         for (i, child) in children.iter().enumerate() {
+            let (cur_x, cur_w) = if is_root {
+                (
+                    self.current_page().style.margin.left,
+                    self.current_page().style.content_width(),
+                )
+            } else {
+                (content_x, content_width)
+            };
+
             match child {
+                BlockChild::RunningElement { name, block } => {
+                    let at_page_start = !self.page_has_content;
+                    self.tracking.record_running(
+                        self.current_page_idx,
+                        name.clone(),
+                        block.clone(),
+                        at_page_start,
+                    );
+                }
                 BlockChild::Block(child_block) => {
                     // Honor `break-after: avoid` (keep headings attached to their following sibling).
                     if child_block.style.break_after == BreakRule::Avoid
                         && self.page_has_content
+                        && child_block.style.page.as_deref() == self.current_page_name.as_deref()
+                        && !child_block.style.break_before.is_forced()
                         && let Some(next_sibling) = children.get(i + 1)
                     {
                         let margin_gap = self.peek_collapsed_margin(child_block.style.margin.top);
-                        let this_h = self.measure_block_height(child_block, content_width);
+                        let this_h = self.measure_block_height(child_block, cur_w);
                         let next_margin = match next_sibling {
                             BlockChild::Block(nb) => {
                                 collapse_margins(child_block.style.margin.bottom, nb.style.margin.top)
@@ -862,57 +1285,76 @@ impl<'a> Paginator<'a> {
                                 collapse_margins(child_block.style.margin.bottom, nr.style.margin.top)
                                     .raw()
                             }
-                            BlockChild::Inline { .. } => child_block.style.margin.bottom.raw(),
+                            BlockChild::Inline { .. } | BlockChild::RunningElement { .. } => {
+                                child_block.style.margin.bottom.raw()
+                            }
                         };
                         let next_min_h = match next_sibling {
-                            BlockChild::Block(nb) => self.measure_min_start_height(nb, content_width),
+                            BlockChild::Block(nb) => self.measure_min_start_height(nb, cur_w),
                             BlockChild::FlexGrid(nf) => measure_flex_grid_min_start_height(
                                 nf,
-                                content_width,
+                                cur_w,
                                 self.font_cx,
                                 &mut self.layout_cx,
                             ),
                             BlockChild::Table(nt) => measure_table_min_start_height(
                                 nt,
-                                content_width,
+                                cur_w,
                                 self.font_cx,
                                 &mut self.layout_cx,
                             ),
-                            BlockChild::Replaced(nr) => measure_replaced_height(nr, content_width),
-                            BlockChild::Inline { items, style } => {
-                                self.measure_inline_min_height(items, style, content_width)
+                            BlockChild::Replaced(nr) => measure_replaced_height(nr, cur_w),
+                            BlockChild::Inline { items, style, .. } => {
+                                self.measure_inline_min_height(items, style, cur_w)
                             }
+                            BlockChild::RunningElement { .. } => 0.0,
                         };
                         let keep_total = margin_gap + this_h + next_margin + next_min_h;
-                        let page_h = self.base_page.content_height().raw();
+                        let page_h = self.current_page().style.content_height().raw();
                         if keep_total > self.remaining_height() && keep_total <= page_h {
                             self.new_page()?;
                         }
                     }
 
-                    self.layout_block(child_block, content_x, content_width, false)?;
+                    let (bx, bw) = if is_root {
+                        (
+                            self.current_page().style.margin.left,
+                            self.current_page().style.content_width(),
+                        )
+                    } else {
+                        (cur_x, cur_w)
+                    };
+                    self.layout_block(child_block, bx, bw, false)?;
                 }
                 BlockChild::FlexGrid(fg_node) => {
-                    layout_flex_grid_paginated(self, fg_node, content_x, content_width)?;
+                    layout_flex_grid_paginated(self, fg_node, cur_x, cur_w)?;
                 }
                 BlockChild::Table(table_node) => {
-                    layout_table_paginated(self, table_node, content_x, content_width)?;
+                    layout_table_paginated(self, table_node, cur_x, cur_w)?;
                 }
                 BlockChild::Replaced(replaced_node) => {
-                    self.layout_replaced(replaced_node, content_x, content_width)?;
+                    self.layout_replaced(replaced_node, cur_x, cur_w)?;
                 }
-                BlockChild::Inline { items, style } => {
-                    self.layout_inline_block(items, style, content_x, content_width)?;
+                BlockChild::Inline {
+                    items,
+                    style,
+                    anchors,
+                    string_sets,
+                } => {
+                    self.layout_inline_block(items, style, anchors, string_sets, cur_x, cur_w)?;
                 }
             }
         }
         Ok(())
     }
 
+    #[allow(clippy::too_many_lines)]
     fn layout_inline_block(
         &mut self,
         items: &[InlineItem],
         style: &ComputedStyle,
+        anchors: &[String],
+        string_sets: &[(String, String)],
         content_x: Pt,
         content_width: Pt,
     ) -> Result<(), LayoutError> {
@@ -924,6 +1366,22 @@ impl<'a> Paginator<'a> {
             &mut self.layout_cx,
         );
         if lines.is_empty() {
+            if !anchors.is_empty() || !string_sets.is_empty() {
+                let (_, origin_y) = self.content_origin();
+                let top_y = Pt(origin_y.raw() + self.cursor_y.raw());
+                for id in anchors {
+                    self.record_anchor(id, content_x, top_y);
+                }
+                let at_start = !self.page_has_content;
+                for (name, val) in string_sets {
+                    self.tracking.record_string_set(
+                        self.current_page_idx,
+                        name.clone(),
+                        val.clone(),
+                        at_start,
+                    );
+                }
+            }
             return Ok(());
         }
 
@@ -936,6 +1394,7 @@ impl<'a> Paginator<'a> {
         let orphans = usize::from(style.orphans.max(1));
         let widows = usize::from(style.widows.max(1));
 
+        let mut recorded_meta = false;
         let mut idx = 0;
         while idx < lines.len() {
             let remaining_lines = lines.len() - idx;
@@ -943,6 +1402,22 @@ impl<'a> Paginator<'a> {
             let fit_count = count_fitting_lines(&lines[idx..], remaining_h);
 
             if fit_count == remaining_lines {
+                if !recorded_meta {
+                    let (_, origin_y) = self.content_origin();
+                    let top_y = Pt(origin_y.raw() + self.cursor_y.raw());
+                    for id in anchors {
+                        self.record_anchor(id, content_x, top_y);
+                    }
+                    let at_start = !self.page_has_content;
+                    for (name, val) in string_sets {
+                        self.tracking.record_string_set(
+                            self.current_page_idx,
+                            name.clone(),
+                            val.clone(),
+                            at_start,
+                        );
+                    }
+                }
                 self.place_lines(&lines[idx..], content_x, content_width);
                 break;
             }
@@ -971,6 +1446,24 @@ impl<'a> Paginator<'a> {
                     fit_count
                 }
             };
+
+            if !recorded_meta {
+                let (_, origin_y) = self.content_origin();
+                let top_y = Pt(origin_y.raw() + self.cursor_y.raw());
+                for id in anchors {
+                    self.record_anchor(id, content_x, top_y);
+                }
+                let at_start = !self.page_has_content;
+                for (name, val) in string_sets {
+                    self.tracking.record_string_set(
+                        self.current_page_idx,
+                        name.clone(),
+                        val.clone(),
+                        at_start,
+                    );
+                }
+                recorded_meta = true;
+            }
 
             self.place_lines(&lines[idx..idx + take], content_x, content_width);
             idx += take;
@@ -1064,7 +1557,7 @@ impl<'a> Paginator<'a> {
                     prev_margin = rep.style.margin.bottom;
                     first = false;
                 }
-                BlockChild::Inline { items, style } => {
+                BlockChild::Inline { items, style, .. } => {
                     if !first {
                         total += prev_margin.raw();
                     }
@@ -1079,6 +1572,7 @@ impl<'a> Paginator<'a> {
                     prev_margin = Pt::ZERO;
                     first = false;
                 }
+                BlockChild::RunningElement { .. } => {}
             }
         }
         total
@@ -1100,8 +1594,12 @@ impl<'a> Paginator<'a> {
             - style.padding.horizontal().raw())
         .max(1.0));
 
-        let first_child_h = match block.children.first() {
-            Some(BlockChild::Inline { items, style }) => {
+        let first_child_h = match block
+            .children
+            .iter()
+            .find(|c| !matches!(c, BlockChild::RunningElement { .. }))
+        {
+            Some(BlockChild::Inline { items, style, .. }) => {
                 self.measure_inline_min_height(items, style, content_width)
             }
             Some(BlockChild::Block(cb)) => self.measure_min_start_height(cb, content_width),
@@ -1118,7 +1616,9 @@ impl<'a> Paginator<'a> {
                 &mut self.layout_cx,
             ),
             Some(BlockChild::Replaced(rep)) => measure_replaced_height(rep, content_width),
-            None => bw.bottom.raw() + style.padding.bottom.raw(),
+            Some(BlockChild::RunningElement { .. }) | None => {
+                bw.bottom.raw() + style.padding.bottom.raw()
+            }
         };
 
         top_chrome + first_child_h
@@ -1153,15 +1653,42 @@ pub(crate) fn layout_tree(
     max_pages: usize,
     base_dir: Option<&Path>,
 ) -> Result<LayoutDocument, LayoutError> {
+    let title = doc
+        .descendants(doc.root())
+        .find(|&id| {
+            doc.element(id)
+                .is_some_and(|el| el.tag.eq_ignore_ascii_case("title"))
+        })
+        .map(|id| collapse_ws(&doc.text_content(id)))
+        .filter(|t| !t.is_empty());
+
     let root = build_block_tree(doc, style_tree, base_dir);
-    let mut paginator = Paginator::new(style_tree.page, style_tree.first_page, max_pages, font_cx)?;
+    let mut paginator = Paginator::new(style_tree, max_pages, font_cx)?;
 
     let (origin_x, _) = paginator.content_origin();
     let content_w = paginator.current_page().style.content_width();
     paginator.layout_block(&root, origin_x, content_w, true)?;
 
+    // Phase 2: render all 16 `@page` margin boxes with exact `counter(pages)`,
+    // `string-set`, and `running()` state, then extract & resolve PDF link annotations.
+    render_all_page_margin_boxes(
+        &mut paginator.pages,
+        style_tree,
+        &paginator.tracking,
+        paginator.font_cx,
+        &mut paginator.layout_cx,
+    );
+    extract_page_links_and_resolve(
+        &mut paginator.pages,
+        &paginator.explicit_links,
+        &paginator.anchor_map,
+    );
+
     Ok(LayoutDocument {
         pages: paginator.pages,
+        bookmarks: paginator.bookmarks,
+        anchors: paginator.anchors,
+        title,
     })
 }
 

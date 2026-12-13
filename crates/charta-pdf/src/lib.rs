@@ -4,17 +4,24 @@
 //! renders shaped glyph runs, vector rectangles, and CSS borders into
 //! deterministic PDF documents.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 
 use charta_css::{BorderStyle, Color, CornerRadii};
-use charta_layout::{FontRef, ImageSource, Rect, ShapedGlyph};
+use charta_layout::{
+    BookmarkItem, FontRef, ImageSource, LinkTarget, NamedAnchor, Rect, ShapedGlyph,
+};
 use charta_paint::{DrawCommand, PageDisplayList};
+use krilla::action::LinkAction;
+use krilla::annotation::{Annotation, LinkAnnotation as KrillaLinkAnnotation, Target};
 use krilla::color::rgb;
+use krilla::destination::{NamedDestination, XyzDestination};
 use krilla::geom::{Path, PathBuilder, Point, Rect as KrillaRect, Size as KrillaSize, Transform};
 use krilla::image::Image as KrillaImage;
+use krilla::metadata::Metadata;
 use krilla::num::NormalizedF32;
+use krilla::outline::{Outline, OutlineNode};
 use krilla::page::PageSettings;
 use krilla::paint::{Fill, FillRule, LineCap, LineJoin, Stroke, StrokeDash};
 use krilla::surface::Location;
@@ -22,6 +29,14 @@ use krilla::text::{Font, Glyph, GlyphId, Tag};
 use krilla::{Data, Document, SerializeSettings};
 use krilla_svg::{SurfaceExt, SvgSettings};
 use thiserror::Error;
+
+/// Document-level PDF metadata, bookmarks (outline), and named anchor destinations.
+#[derive(Debug, Clone, Default)]
+pub struct PdfDocumentMetadata {
+    pub title: Option<String>,
+    pub bookmarks: Vec<BookmarkItem>,
+    pub anchors: Vec<NamedAnchor>,
+}
 
 /// Errors emitted while serializing PDF bytes.
 #[derive(Debug, Error)]
@@ -84,8 +99,21 @@ impl Glyph for PdfGlyph<'_> {
 /// # Errors
 /// Returns [`PdfError`] if `pages` is empty, a page has non-positive dimensions,
 /// a font cannot be parsed, or `krilla` serialization fails.
-#[allow(clippy::too_many_lines)]
 pub fn emit_pdf(pages: &[PageDisplayList]) -> Result<Vec<u8>, PdfError> {
+    emit_pdf_with_metadata(pages, &PdfDocumentMetadata::default())
+}
+
+/// Serializes per-page display lists along with PDF bookmarks, named destinations,
+/// and document metadata into a deterministic PDF byte buffer using `krilla`.
+///
+/// # Errors
+/// Returns [`PdfError`] if `pages` is empty, a page has non-positive dimensions,
+/// a font cannot be parsed, or `krilla` serialization fails.
+#[allow(clippy::too_many_lines)]
+pub fn emit_pdf_with_metadata(
+    pages: &[PageDisplayList],
+    metadata: &PdfDocumentMetadata,
+) -> Result<Vec<u8>, PdfError> {
     if pages.is_empty() {
         return Err(PdfError::EmptyDocument);
     }
@@ -98,7 +126,18 @@ pub fn emit_pdf(pages: &[PageDisplayList]) -> Result<Vec<u8>, PdfError> {
     };
 
     let mut document = Document::new_with(settings);
+    if let Some(title) = &metadata.title
+        && !title.is_empty()
+    {
+        document.set_metadata(
+            Metadata::new()
+                .title(title.clone())
+                .producer(String::from("Charta")),
+        );
+    }
+
     let mut font_cache: HashMap<FontCacheKey, Font> = HashMap::new();
+    let page_count = pages.len();
 
     for page_dl in pages {
         let w = page_dl.size.width.raw();
@@ -276,12 +315,103 @@ pub fn emit_pdf(pages: &[PageDisplayList]) -> Result<Vec<u8>, PdfError> {
         }
 
         surface.finish();
+
+        // Emit clickable link annotations on this page.
+        for link in &page_dl.links {
+            let Some(krect) = KrillaRect::from_xywh(
+                link.rect.x.raw(),
+                link.rect.y.raw(),
+                link.rect.width.raw(),
+                link.rect.height.raw(),
+            ) else {
+                continue;
+            };
+            let target = match &link.target {
+                LinkTarget::Uri(uri) => Target::Action(LinkAction::new(uri.clone()).into()),
+                LinkTarget::Internal {
+                    page_index, x, y, ..
+                } => {
+                    if *page_index >= page_count {
+                        continue;
+                    }
+                    Target::Destination(
+                        XyzDestination::new(*page_index, Point::from_xy(x.raw(), y.raw())).into(),
+                    )
+                }
+            };
+            let annot = Annotation::new_link(
+                KrillaLinkAnnotation::new(krect, target),
+                link.alt_text.clone(),
+            );
+            page.add_annotation(annot);
+        }
+
         page.finish();
+    }
+
+    // Register unique PDF Named Destinations for HTML element `id="..."` anchors.
+    let mut seen_anchors = HashSet::new();
+    for anchor in &metadata.anchors {
+        if anchor.page_index < page_count && seen_anchors.insert(anchor.name.as_str()) {
+            let dest = NamedDestination::new(
+                anchor.name.clone(),
+                XyzDestination::new(
+                    anchor.page_index,
+                    Point::from_xy(anchor.x.raw(), anchor.y.raw()),
+                ),
+            );
+            let _ = document.register_named_destination(dest);
+        }
+    }
+
+    // Build hierarchical PDF outline (bookmarks) from document-order heading levels.
+    if let Some(outline) = build_pdf_outline(&metadata.bookmarks, page_count) {
+        document.set_outline(outline);
     }
 
     document
         .finish()
         .map_err(|err| PdfError::Serialization(format!("{err:?}")))
+}
+
+fn build_pdf_outline(bookmarks: &[BookmarkItem], page_count: usize) -> Option<Outline> {
+    let mut outline = Outline::new();
+    let mut stack: Vec<(u8, OutlineNode)> = Vec::new();
+    let mut count = 0_usize;
+
+    for bm in bookmarks {
+        if bm.page_index >= page_count || bm.title.is_empty() {
+            continue;
+        }
+        let dest = XyzDestination::new(bm.page_index, Point::from_xy(bm.x.raw(), bm.y.raw()));
+        let node = OutlineNode::new(bm.title.clone(), dest).with_open(bm.open);
+
+        while let Some(&(top_level, _)) = stack.last() {
+            if top_level >= bm.level {
+                let (_, finished) = stack.pop().expect("non-empty stack");
+                if let Some((_, parent)) = stack.last_mut() {
+                    parent.push_child(finished);
+                } else {
+                    outline.push_child(finished);
+                }
+            } else {
+                break;
+            }
+        }
+
+        stack.push((bm.level, node));
+        count += 1;
+    }
+
+    while let Some((_, finished)) = stack.pop() {
+        if let Some((_, parent)) = stack.last_mut() {
+            parent.push_child(finished);
+        } else {
+            outline.push_child(finished);
+        }
+    }
+
+    if count > 0 { Some(outline) } else { None }
 }
 
 fn resolve_krilla_font(
@@ -448,6 +578,7 @@ mod tests {
         let page = PageDisplayList {
             page_number: 1,
             size: PageSize::A4,
+            links: Vec::new(),
             commands: vec![
                 DrawCommand::FillRect {
                     rect: Rect {
@@ -515,5 +646,97 @@ mod tests {
     #[test]
     fn rejects_empty_document() {
         assert!(matches!(emit_pdf(&[]), Err(PdfError::EmptyDocument)));
+    }
+
+    #[test]
+    fn emits_links_named_destinations_and_hierarchical_outlines() {
+        use charta_layout::LinkAnnotation;
+
+        let p1 = PageDisplayList {
+            page_number: 1,
+            size: PageSize::A4,
+            commands: Vec::new(),
+            links: vec![
+                LinkAnnotation {
+                    rect: Rect {
+                        x: Pt(40.0),
+                        y: Pt(80.0),
+                        width: Pt(120.0),
+                        height: Pt(14.0),
+                    },
+                    target: LinkTarget::Uri(String::from("https://charta.dev")),
+                    alt_text: Some(String::from("Charta Website")),
+                },
+                LinkAnnotation {
+                    rect: Rect {
+                        x: Pt(40.0),
+                        y: Pt(100.0),
+                        width: Pt(100.0),
+                        height: Pt(14.0),
+                    },
+                    target: LinkTarget::Internal {
+                        page_index: 1,
+                        x: Pt(40.0),
+                        y: Pt(60.0),
+                        anchor: Some(String::from("chapter-2")),
+                    },
+                    alt_text: None,
+                },
+            ],
+        };
+        let p2 = PageDisplayList {
+            page_number: 2,
+            size: PageSize::A4.landscape(),
+            commands: Vec::new(),
+            links: Vec::new(),
+        };
+
+        let meta = PdfDocumentMetadata {
+            title: Some(String::from("Charta Paged Media")),
+            bookmarks: vec![
+                BookmarkItem {
+                    title: String::from("Chapter 1"),
+                    level: 1,
+                    page_index: 0,
+                    x: Pt(40.0),
+                    y: Pt(40.0),
+                    open: true,
+                },
+                BookmarkItem {
+                    title: String::from("Section 1.1"),
+                    level: 2,
+                    page_index: 0,
+                    x: Pt(40.0),
+                    y: Pt(120.0),
+                    open: true,
+                },
+                BookmarkItem {
+                    title: String::from("Chapter 2"),
+                    level: 1,
+                    page_index: 1,
+                    x: Pt(40.0),
+                    y: Pt(60.0),
+                    open: false,
+                },
+            ],
+            anchors: vec![NamedAnchor {
+                name: String::from("chapter-2"),
+                page_index: 1,
+                x: Pt(40.0),
+                y: Pt(60.0),
+            }],
+        };
+
+        let pages = [p1, p2];
+        let pdf1 = emit_pdf_with_metadata(&pages, &meta).unwrap();
+        let pdf2 = emit_pdf_with_metadata(&pages, &meta).unwrap();
+        assert_eq!(pdf1, pdf2, "annotated PDF must be byte-for-byte deterministic");
+
+        let lossy = String::from_utf8_lossy(&pdf1);
+        assert!(lossy.contains("/Subtype /Link") || lossy.contains("/Subtype/Link"));
+        assert!(lossy.contains("https://charta.dev"));
+        assert!(lossy.contains("/Outlines"));
+        assert!(lossy.contains("/Title (Charta Paged Media)") || lossy.contains("/Title(Charta Paged Media)"));
+        assert!(lossy.contains("chapter-2"));
     }
 }

@@ -4,7 +4,9 @@
 //! commands, making page rendering trivially parallelizable in later phases.
 
 use charta_css::{BorderSide, BorderStyle, Borders, Color, CornerRadii, PageSize, Pt};
-use charta_layout::{FragmentKind, ImageSource, LayoutDocument, PageFragment, Rect, ShapedGlyphRun};
+use charta_layout::{
+    FragmentKind, ImageSource, LayoutDocument, LinkAnnotation, PageFragment, Rect, ShapedGlyphRun,
+};
 
 /// A backend-agnostic drawing primitive on a single page (top-left origin, PDF points).
 #[derive(Debug, Clone, PartialEq)]
@@ -49,12 +51,13 @@ pub enum DrawCommand {
     },
 }
 
-/// Ordered draw commands for one physical page.
+/// Ordered draw commands and interactive link annotations for one physical page.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PageDisplayList {
     pub page_number: usize,
     pub size: PageSize,
     pub commands: Vec<DrawCommand>,
+    pub links: Vec<LinkAnnotation>,
 }
 
 /// Converts a laid-out [`PageFragment`] into a [`PageDisplayList`].
@@ -115,6 +118,7 @@ pub fn paint_page(page: &PageFragment) -> PageDisplayList {
         page_number: page.page_number,
         size: page.style.size,
         commands,
+        links: page.links.clone(),
     }
 }
 
@@ -346,7 +350,10 @@ mod tests {
     fn paints_box_fill_and_mixed_border_styles() {
         let page = PageFragment {
             page_number: 1,
+            page_name: None,
+            is_blank: false,
             style: PageStyle::default(),
+            links: Vec::new(),
             fragments: vec![Fragment {
                 rect: Rect {
                     x: Pt(20.0),

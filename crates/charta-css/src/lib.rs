@@ -9,10 +9,10 @@ pub mod parser;
 pub mod selector;
 pub mod values;
 
-pub use cascade::{StyleTree, resolve_styles};
+pub use cascade::{MarginBoxStyle, ResolvedPageStyle, StyleTree, resolve_styles};
 pub use parser::{
-    Declaration, PagePseudo, PageRule, Property, StyleRule, Stylesheet, parse_inline_declarations,
-    parse_stylesheet,
+    Declaration, MarginBoxRule, PagePseudo, PageRule, PageSelector, Property, StyleRule,
+    Stylesheet, parse_inline_declarations, parse_stylesheet,
 };
 pub use selector::{Combinator, CompoundSelector, Selector, Specificity, parse_selector_list};
 pub use values::{
@@ -482,6 +482,264 @@ pub enum BreakRule {
     Auto,
     Always,
     Avoid,
+    /// Force a break to the next left (even / verso) page.
+    Left,
+    /// Force a break to the next right (odd / recto) page.
+    Right,
+}
+
+impl BreakRule {
+    /// Returns `true` if this rule forces a page break (`always`, `left`, or `right`).
+    #[must_use]
+    pub const fn is_forced(self) -> bool {
+        matches!(self, Self::Always | Self::Left | Self::Right)
+    }
+}
+
+/// All 16 W3C CSS Paged Media Level 3 `@page` margin box types.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MarginBoxKind {
+    TopLeftCorner,
+    TopLeft,
+    TopCenter,
+    TopRight,
+    TopRightCorner,
+    RightTop,
+    RightMiddle,
+    RightBottom,
+    BottomRightCorner,
+    BottomRight,
+    BottomCenter,
+    BottomLeft,
+    BottomLeftCorner,
+    LeftBottom,
+    LeftMiddle,
+    LeftTop,
+}
+
+impl MarginBoxKind {
+    /// All 16 margin boxes in clockwise W3C spec order starting from `@top-left-corner`.
+    pub const ALL: [Self; 16] = [
+        Self::TopLeftCorner,
+        Self::TopLeft,
+        Self::TopCenter,
+        Self::TopRight,
+        Self::TopRightCorner,
+        Self::RightTop,
+        Self::RightMiddle,
+        Self::RightBottom,
+        Self::BottomRightCorner,
+        Self::BottomRight,
+        Self::BottomCenter,
+        Self::BottomLeft,
+        Self::BottomLeftCorner,
+        Self::LeftBottom,
+        Self::LeftMiddle,
+        Self::LeftTop,
+    ];
+
+    /// Parses a CSS margin at-rule name (without leading `@`, case-insensitive).
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        let lower = name.to_ascii_lowercase();
+        match lower.as_str() {
+            "top-left-corner" => Some(Self::TopLeftCorner),
+            "top-left" => Some(Self::TopLeft),
+            "top-center" => Some(Self::TopCenter),
+            "top-right" => Some(Self::TopRight),
+            "top-right-corner" => Some(Self::TopRightCorner),
+            "right-top" => Some(Self::RightTop),
+            "right-middle" => Some(Self::RightMiddle),
+            "right-bottom" => Some(Self::RightBottom),
+            "bottom-right-corner" => Some(Self::BottomRightCorner),
+            "bottom-right" => Some(Self::BottomRight),
+            "bottom-center" => Some(Self::BottomCenter),
+            "bottom-left" => Some(Self::BottomLeft),
+            "bottom-left-corner" => Some(Self::BottomLeftCorner),
+            "left-bottom" => Some(Self::LeftBottom),
+            "left-middle" => Some(Self::LeftMiddle),
+            "left-top" => Some(Self::LeftTop),
+            _ => None,
+        }
+    }
+
+    /// Default horizontal `text-align` per CSS Paged Media Level 3 §4.2 Table 1.
+    #[must_use]
+    pub const fn default_text_align(self) -> TextAlign {
+        match self {
+            Self::TopLeft | Self::BottomLeft | Self::TopRightCorner | Self::BottomRightCorner => {
+                TextAlign::Left
+            }
+            Self::TopRight | Self::BottomRight | Self::TopLeftCorner | Self::BottomLeftCorner => {
+                TextAlign::Right
+            }
+            Self::TopCenter
+            | Self::BottomCenter
+            | Self::LeftTop
+            | Self::LeftMiddle
+            | Self::LeftBottom
+            | Self::RightTop
+            | Self::RightMiddle
+            | Self::RightBottom => TextAlign::Center,
+        }
+    }
+
+    /// Default `vertical-align` per CSS Paged Media Level 3 §4.2 Table 1.
+    #[must_use]
+    pub const fn default_vertical_align(self) -> VerticalAlign {
+        match self {
+            Self::LeftTop | Self::RightTop => VerticalAlign::Top,
+            Self::LeftBottom | Self::RightBottom => VerticalAlign::Bottom,
+            _ => VerticalAlign::Middle,
+        }
+    }
+}
+
+/// CSS counter formatting style used in `counter(name, style)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CounterStyle {
+    #[default]
+    Decimal,
+    DecimalLeadingZero,
+    LowerRoman,
+    UpperRoman,
+    LowerAlpha,
+    UpperAlpha,
+}
+
+impl CounterStyle {
+    /// Formats a counter integer according to this CSS Counter Styles Level 3 style.
+    #[must_use]
+    pub fn format(self, value: i32) -> String {
+        match self {
+            Self::Decimal => value.to_string(),
+            Self::DecimalLeadingZero => {
+                if (0..10).contains(&value) {
+                    format!("0{value}")
+                } else {
+                    value.to_string()
+                }
+            }
+            Self::LowerRoman => format_roman(value, false),
+            Self::UpperRoman => format_roman(value, true),
+            Self::LowerAlpha => format_alpha(value, false),
+            Self::UpperAlpha => format_alpha(value, true),
+        }
+    }
+}
+
+fn format_roman(value: i32, upper: bool) -> String {
+    const TABLE: &[(i32, &str)] = &[
+        (1000, "M"),
+        (900, "CM"),
+        (500, "D"),
+        (400, "CD"),
+        (100, "C"),
+        (90, "XC"),
+        (50, "L"),
+        (40, "XL"),
+        (10, "X"),
+        (9, "IX"),
+        (5, "V"),
+        (4, "IV"),
+        (1, "I"),
+    ];
+    if !(1..=3999).contains(&value) {
+        return value.to_string();
+    }
+    let mut rem = value;
+    let mut out = String::new();
+    for &(n, sym) in TABLE {
+        while rem >= n {
+            out.push_str(sym);
+            rem -= n;
+        }
+    }
+    if upper { out } else { out.to_ascii_lowercase() }
+}
+
+fn format_alpha(value: i32, upper: bool) -> String {
+    if value <= 0 {
+        return value.to_string();
+    }
+    let mut n = value as u32;
+    let mut chars = Vec::new();
+    let base = if upper { b'A' } else { b'a' };
+    while n > 0 {
+        n -= 1;
+        chars.push((base + (n % 26) as u8) as char);
+        n /= 26;
+    }
+    chars.into_iter().rev().collect()
+}
+
+/// CSS GCPM page-resolution policy for `string(name, policy)` and `element(name, policy)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum StringPolicy {
+    #[default]
+    First,
+    Start,
+    Last,
+    FirstExcept,
+}
+
+/// One component inside a CSS `content`, `string-set`, or `bookmark-label` expression.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ContentItem {
+    /// Literal quoted string.
+    Literal(String),
+    /// `counter(<name> [, <style>])` (e.g. `counter(page)`, `counter(pages)`).
+    Counter { name: String, style: CounterStyle },
+    /// `string(<name> [, <policy>])` reading a value assigned via `string-set`.
+    StringRef { name: String, policy: StringPolicy },
+    /// `element(<name> [, <policy>])` placing a `position: running(<name>)` element.
+    ElementRef { name: String, policy: StringPolicy },
+    /// `attr(<name>)` reading an HTML attribute from the owning element.
+    Attr(String),
+    /// `content()` or `content(text)` extracting the element's text content.
+    ContentText,
+    /// `content(first-letter)` extracting the first Unicode scalar of the element's text.
+    ContentFirstLetter,
+}
+
+/// CSS `content` property value.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum ContentValue {
+    #[default]
+    Normal,
+    None,
+    Items(Vec<ContentItem>),
+}
+
+/// One `<ident> <content-list>` assignment in `string-set`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StringSetEntry {
+    pub name: String,
+    pub items: Vec<ContentItem>,
+}
+
+/// CSS `position` property (including CSS GCPM `running(<ident>)`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum Position {
+    #[default]
+    Static,
+    Running(String),
+}
+
+/// CSS GCPM `bookmark-level` property for PDF document outlines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BookmarkLevel {
+    #[default]
+    None,
+    Level(u8),
+}
+
+/// CSS GCPM `bookmark-state` property for PDF document outlines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BookmarkState {
+    #[default]
+    Open,
+    Closed,
 }
 
 /// Physical page dimensions from `@page { size: ... }`.
@@ -639,6 +897,15 @@ pub struct ComputedStyle {
     pub grid_row_start: GridLinePlacement,
     pub grid_row_end: GridLinePlacement,
     pub object_fit: ObjectFit,
+    pub page: Option<String>,
+    pub position: Position,
+    pub string_set: Vec<StringSetEntry>,
+    pub content: ContentValue,
+    pub bookmark_level: BookmarkLevel,
+    pub bookmark_label: Option<Vec<ContentItem>>,
+    pub bookmark_state: BookmarkState,
+    pub counter_reset: Vec<(String, i32)>,
+    pub counter_increment: Vec<(String, i32)>,
     pub break_before: BreakRule,
     pub break_after: BreakRule,
     pub break_inside: BreakRule,
@@ -705,6 +972,15 @@ impl Default for ComputedStyle {
             grid_row_start: GridLinePlacement::Auto,
             grid_row_end: GridLinePlacement::Auto,
             object_fit: ObjectFit::Fill,
+            page: None,
+            position: Position::Static,
+            string_set: Vec::new(),
+            content: ContentValue::Normal,
+            bookmark_level: BookmarkLevel::None,
+            bookmark_label: None,
+            bookmark_state: BookmarkState::Open,
+            counter_reset: Vec::new(),
+            counter_increment: Vec::new(),
             break_before: BreakRule::Auto,
             break_after: BreakRule::Auto,
             break_inside: BreakRule::Auto,
