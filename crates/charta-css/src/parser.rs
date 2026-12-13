@@ -9,12 +9,18 @@ use cssparser::{
 use crate::selector::{Selector, parse_selector_list};
 use crate::values::{
     BorderShorthand, BoxLengths, ColorValue, FontSizeValue, Length, LineHeightValue,
-    parse_border_shorthand, parse_border_style, parse_border_width, parse_box_shorthand,
-    parse_break_rule, parse_color, parse_display, parse_font_family, parse_font_size,
-    parse_font_style, parse_font_weight, parse_length, parse_line_height, parse_margin_length,
-    parse_page_size, parse_positive_u16, parse_text_align,
+    MarginBoxLengths, MarginLength, SizeLength, parse_border_collapse, parse_border_shorthand,
+    parse_border_spacing, parse_border_style, parse_border_width, parse_box_shorthand,
+    parse_break_rule, parse_caption_side, parse_color, parse_display, parse_font_family,
+    parse_font_size, parse_font_style, parse_font_weight, parse_length, parse_line_height,
+    parse_margin_box_shorthand, parse_margin_length, parse_page_size, parse_positive_u16,
+    parse_size_length, parse_table_layout, parse_text_align, parse_text_transform,
+    parse_vertical_align,
 };
-use crate::{BorderStyle, BreakRule, Display, FontStyle, PageSize, TextAlign};
+use crate::{
+    BorderCollapse, BorderStyle, BreakRule, CaptionSide, Display, FontStyle, PageSize, TableLayout,
+    TextAlign, TextTransform, VerticalAlign,
+};
 
 /// A parsed CSS stylesheet containing style rules and `@page` rules in source order.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -56,10 +62,11 @@ pub struct Declaration {
     pub important: bool,
 }
 
-/// Supported CSS properties for Phase 1.
+/// Supported CSS properties.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Property {
     Display(Display),
+    Width(SizeLength),
     Color(ColorValue),
     BackgroundColor(ColorValue),
     FontFamily(Vec<String>),
@@ -68,11 +75,13 @@ pub enum Property {
     FontStyle(FontStyle),
     LineHeight(LineHeightValue),
     TextAlign(TextAlign),
-    Margin(BoxLengths),
-    MarginTop(Length),
-    MarginRight(Length),
-    MarginBottom(Length),
-    MarginLeft(Length),
+    TextTransform(TextTransform),
+    VerticalAlign(VerticalAlign),
+    Margin(MarginBoxLengths),
+    MarginTop(MarginLength),
+    MarginRight(MarginLength),
+    MarginBottom(MarginLength),
+    MarginLeft(MarginLength),
     Padding(BoxLengths),
     PaddingTop(Length),
     PaddingRight(Length),
@@ -98,6 +107,10 @@ pub enum Property {
     BorderRightColor(ColorValue),
     BorderBottomColor(ColorValue),
     BorderLeftColor(ColorValue),
+    BorderCollapse(BorderCollapse),
+    BorderSpacing(Length, Length),
+    TableLayout(TableLayout),
+    CaptionSide(CaptionSide),
     BreakBefore(BreakRule),
     BreakAfter(BreakRule),
     BreakInside(BreakRule),
@@ -452,6 +465,7 @@ fn parse_property(name: &str, input: &mut Parser<'_, '_>) -> Result<Property, cr
     let lower = name.to_ascii_lowercase();
     match lower.as_str() {
         "display" => parse_display(input).map(Property::Display),
+        "width" => parse_size_length(input).map(Property::Width),
         "color" => parse_color(input).map(Property::Color),
         "background" | "background-color" => parse_color(input).map(Property::BackgroundColor),
         "font-family" => parse_font_family(input).map(Property::FontFamily),
@@ -460,7 +474,9 @@ fn parse_property(name: &str, input: &mut Parser<'_, '_>) -> Result<Property, cr
         "font-style" => parse_font_style(input).map(Property::FontStyle),
         "line-height" => parse_line_height(input).map(Property::LineHeight),
         "text-align" => parse_text_align(input).map(Property::TextAlign),
-        "margin" => parse_box_shorthand(input, true).map(Property::Margin),
+        "text-transform" => parse_text_transform(input).map(Property::TextTransform),
+        "vertical-align" => parse_vertical_align(input).map(Property::VerticalAlign),
+        "margin" => parse_margin_box_shorthand(input).map(Property::Margin),
         "margin-top" => parse_margin_length(input).map(Property::MarginTop),
         "margin-right" => parse_margin_length(input).map(Property::MarginRight),
         "margin-bottom" => parse_margin_length(input).map(Property::MarginBottom),
@@ -490,6 +506,12 @@ fn parse_property(name: &str, input: &mut Parser<'_, '_>) -> Result<Property, cr
         "border-right-color" => parse_color(input).map(Property::BorderRightColor),
         "border-bottom-color" => parse_color(input).map(Property::BorderBottomColor),
         "border-left-color" => parse_color(input).map(Property::BorderLeftColor),
+        "border-collapse" => parse_border_collapse(input).map(Property::BorderCollapse),
+        "border-spacing" => {
+            parse_border_spacing(input).map(|(h, v)| Property::BorderSpacing(h, v))
+        }
+        "table-layout" => parse_table_layout(input).map(Property::TableLayout),
+        "caption-side" => parse_caption_side(input).map(Property::CaptionSide),
         "break-before" | "page-break-before" => parse_break_rule(input).map(Property::BreakBefore),
         "break-after" | "page-break-after" => parse_break_rule(input).map(Property::BreakAfter),
         "break-inside" | "page-break-inside" => parse_break_rule(input).map(Property::BreakInside),

@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::ops::Range;
 use std::sync::Arc;
 
-use charta_css::{Color, ComputedStyle, FontStyle as CssFontStyle, Pt, TextAlign};
+use charta_css::{Color, ComputedStyle, FontStyle as CssFontStyle, Pt, TextAlign, TextTransform};
 use parley::{
     Alignment, AlignmentOptions, FontContext as ParleyFontContext, FontFamily, FontFamilyName,
     FontStyle as ParleyFontStyle, FontWeight, GenericFamily, Layout, LayoutContext, LineHeight,
@@ -36,6 +36,118 @@ pub(crate) enum InlineItem {
     LineBreak { style: ComputedStyle },
 }
 
+/// A shaped (pre-line-break) inline formatting context that can report its
+/// intrinsic `(min_content, max_content)` widths and then break lines at a
+/// resolved width without repeating OpenType shaping.
+pub(crate) struct PreparedInline {
+    layout: Layout<TextBrush>,
+    text: String,
+    empty: bool,
+}
+
+impl PreparedInline {
+    /// Shapes `items` once into a reusable `parley::Layout`.
+    pub(crate) fn prepare(
+        items: &[InlineItem],
+        block_style: &ComputedStyle,
+        font_cx: &mut ParleyFontContext,
+        layout_cx: &mut LayoutContext<TextBrush>,
+    ) -> Self {
+        if items.is_empty() {
+            return Self {
+                layout: Layout::new(),
+                text: String::new(),
+                empty: true,
+            };
+        }
+
+        let root_families = to_parley_families(&block_style.font_family);
+        let root_text_style = make_text_style(block_style, &root_families, false);
+
+        // `scale = 1.0`, `quantize = false`: PDF output is vector-space points, not pixel-snapped.
+        let mut builder = layout_cx.tree_builder(font_cx, 1.0, false, &root_text_style);
+
+        for item in items {
+            match item {
+                InlineItem::Text {
+                    text,
+                    style,
+                    preserve_whitespace,
+                } => {
+                    if text.is_empty() {
+                        continue;
+                    }
+                    let families = to_parley_families(&style.font_family);
+                    let span_style = make_text_style(style, &families, *preserve_whitespace);
+                    let transformed = apply_text_transform(text, style.text_transform);
+                    builder.push_style_span(span_style);
+                    builder.push_text(&transformed);
+                    builder.pop_style_span();
+                }
+                InlineItem::LineBreak { style } => {
+                    let families = to_parley_families(&style.font_family);
+                    let mut span_style = make_text_style(style, &families, false);
+                    span_style.white_space_collapse = WhiteSpaceCollapse::PreserveBreaks;
+                    builder.push_style_span(span_style);
+                    builder.push_text("\n");
+                    builder.pop_style_span();
+                }
+            }
+        }
+
+        let (mut layout, text) = builder.build();
+        if text.trim().is_empty() && !text.contains('\n') {
+            return Self {
+                layout,
+                text,
+                empty: true,
+            };
+        }
+
+        let alignment = match block_style.text_align {
+            TextAlign::Left => Alignment::Left,
+            TextAlign::Right => Alignment::Right,
+            TextAlign::Center => Alignment::Center,
+            TextAlign::Justify => Alignment::Justify,
+        };
+        layout.set_alignment(alignment, AlignmentOptions::default());
+
+        Self {
+            layout,
+            text,
+            empty: false,
+        }
+    }
+
+    /// Returns `(min_content_width, max_content_width)` in PDF points.
+    #[must_use]
+    pub(crate) fn content_widths(&self) -> (f32, f32) {
+        if self.empty {
+            return (0.0, 0.0);
+        }
+        let cw = self.layout.calculate_content_widths();
+        (cw.min.max(0.0), cw.max.max(0.0))
+    }
+
+    /// Breaks and aligns the already-shaped text within `max_width`.
+    pub(crate) fn break_lines(&mut self, max_width: Pt) -> Vec<ShapedLine> {
+        if self.empty {
+            return Vec::new();
+        }
+        let wrap_width = max_width.raw().max(1.0);
+        self.layout.break_all_lines(Some(wrap_width));
+        extract_shaped_lines(&self.layout, &self.text)
+    }
+}
+
+fn apply_text_transform(text: &str, transform: TextTransform) -> Cow<'_, str> {
+    match transform {
+        TextTransform::None => Cow::Borrowed(text),
+        TextTransform::Uppercase => Cow::Owned(text.to_uppercase()),
+        TextTransform::Lowercase => Cow::Owned(text.to_lowercase()),
+    }
+}
+
 /// Shapes a sequence of [`InlineItem`]s into wrapped, aligned [`ShapedLine`]s within `max_width`.
 pub(crate) fn shape_inline_items(
     items: &[InlineItem],
@@ -44,60 +156,8 @@ pub(crate) fn shape_inline_items(
     font_cx: &mut ParleyFontContext,
     layout_cx: &mut LayoutContext<TextBrush>,
 ) -> Vec<ShapedLine> {
-    if items.is_empty() {
-        return Vec::new();
-    }
-
-    let root_families = to_parley_families(&block_style.font_family);
-    let root_text_style = make_text_style(block_style, &root_families, false);
-
-    // `scale = 1.0`, `quantize = false`: PDF output is vector-space points, not pixel-snapped.
-    let mut builder = layout_cx.tree_builder(font_cx, 1.0, false, &root_text_style);
-
-    for item in items {
-        match item {
-            InlineItem::Text {
-                text,
-                style,
-                preserve_whitespace,
-            } => {
-                if text.is_empty() {
-                    continue;
-                }
-                let families = to_parley_families(&style.font_family);
-                let span_style = make_text_style(style, &families, *preserve_whitespace);
-                builder.push_style_span(span_style);
-                builder.push_text(text);
-                builder.pop_style_span();
-            }
-            InlineItem::LineBreak { style } => {
-                let families = to_parley_families(&style.font_family);
-                let mut span_style = make_text_style(style, &families, false);
-                span_style.white_space_collapse = WhiteSpaceCollapse::PreserveBreaks;
-                builder.push_style_span(span_style);
-                builder.push_text("\n");
-                builder.pop_style_span();
-            }
-        }
-    }
-
-    let (mut layout, text) = builder.build();
-    if text.trim().is_empty() && !text.contains('\n') {
-        return Vec::new();
-    }
-
-    let alignment = match block_style.text_align {
-        TextAlign::Left => Alignment::Left,
-        TextAlign::Right => Alignment::Right,
-        TextAlign::Center => Alignment::Center,
-        TextAlign::Justify => Alignment::Justify,
-    };
-    layout.set_alignment(alignment, AlignmentOptions::default());
-
-    let wrap_width = max_width.raw().max(1.0);
-    layout.break_all_lines(Some(wrap_width));
-
-    extract_shaped_lines(&layout, &text)
+    let mut prepared = PreparedInline::prepare(items, block_style, font_cx, layout_cx);
+    prepared.break_lines(max_width)
 }
 
 fn make_text_style<'a>(

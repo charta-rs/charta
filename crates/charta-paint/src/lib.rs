@@ -118,7 +118,7 @@ fn emit_horizontal_border(
     let top_y = if inward_down { edge_y } else { edge_y - bw };
 
     match side.style {
-        BorderStyle::None => {}
+        BorderStyle::None | BorderStyle::Hidden => {}
         BorderStyle::Solid => {
             out.push(DrawCommand::FillRect {
                 rect: Rect {
@@ -194,7 +194,7 @@ fn emit_vertical_border(
     let left_x = if inward_right { edge_x } else { edge_x - bw };
 
     match side.style {
-        BorderStyle::None => {}
+        BorderStyle::None | BorderStyle::Hidden => {}
         BorderStyle::Solid => {
             out.push(DrawCommand::FillRect {
                 rect: Rect {

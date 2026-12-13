@@ -289,5 +289,45 @@ mod tests {
             let pdf = engine.render_html(&html).unwrap();
             assert_valid_pdf(&pdf, &path.display().to_string());
         }
+
+        // Verify the multi-page financial ledger repeats <thead> on every page and zebra-stripes rows.
+        let report_path = corpus_dir.join("02_financial_report.html");
+        if report_path.exists() {
+            let html = fs::read_to_string(&report_path).unwrap();
+            let layout = engine
+                .layout_html_with(&html, RenderOptions::default())
+                .unwrap();
+            assert!(
+                layout.pages.len() >= 50,
+                "expected multi-page financial ledger, got {} pages",
+                layout.pages.len()
+            );
+            for idx in [0, 1, layout.pages.len() / 2, layout.pages.len() - 1] {
+                let page_text: String = layout.pages[idx]
+                    .fragments
+                    .iter()
+                    .filter_map(|f| match &f.kind {
+                        FragmentKind::TextLine { runs, .. } => {
+                            Some(runs.iter().map(|r| r.text.as_str()).collect::<String>())
+                        }
+                        FragmentKind::Box { .. } => None,
+                    })
+                    .collect();
+                assert!(
+                    page_text.contains("Transaction ID"),
+                    "financial ledger page {} missing repeated <thead>",
+                    idx + 1
+                );
+            }
+            // Even rows get zebra background `#f9fafb` via `tbody tr:nth-child(even)`.
+            let has_zebra_bg = layout.pages[0].fragments.iter().any(|f| {
+                matches!(
+                    f.kind,
+                    FragmentKind::Box { background, .. }
+                    if background == Color::rgb(249, 250, 251)
+                )
+            });
+            assert!(has_zebra_bg, "expected zebra-striped row background from :nth-child(even)");
+        }
     }
 }

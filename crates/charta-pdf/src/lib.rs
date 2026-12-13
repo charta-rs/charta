@@ -141,7 +141,7 @@ pub fn emit_pdf(pages: &[PageDisplayList]) -> Result<Vec<u8>, PdfError> {
                     style,
                     color,
                 } => {
-                    if color.a == 0 || width.raw() <= 0.0 || *style == BorderStyle::None {
+                    if color.a == 0 || width.raw() <= 0.0 || matches!(*style, BorderStyle::None | BorderStyle::Hidden) {
                         continue;
                     }
                     let mut pb = PathBuilder::new();
@@ -250,7 +250,9 @@ fn make_stroke(color: Color, width: f32, style: BorderStyle) -> Stroke {
                 offset: 0.0,
             }),
         ),
-        BorderStyle::None | BorderStyle::Solid | BorderStyle::Double => (LineCap::Butt, None),
+        BorderStyle::None | BorderStyle::Hidden | BorderStyle::Solid | BorderStyle::Double => {
+            (LineCap::Butt, None)
+        }
     };
 
     Stroke {

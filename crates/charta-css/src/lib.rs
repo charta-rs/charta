@@ -15,7 +15,10 @@ pub use parser::{
     parse_stylesheet,
 };
 pub use selector::{Combinator, CompoundSelector, Selector, Specificity, parse_selector_list};
-pub use values::{BoxLengths, ColorValue, FontSizeValue, Length, LineHeightValue};
+pub use values::{
+    BoxLengths, ColorValue, FontSizeValue, Length, LineHeightValue, MarginBoxLengths, MarginLength,
+    SizeLength,
+};
 
 /// Error returned when a CSS selector or value token stream cannot be parsed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -119,10 +122,80 @@ pub enum Display {
     InlineBlock,
     Flex,
     Table,
+    TableHeaderGroup,
+    TableFooterGroup,
+    TableRowGroup,
     TableRow,
     TableCell,
+    TableColumn,
+    TableColumnGroup,
+    TableCaption,
     ListItem,
     None,
+}
+
+/// CSS `border-collapse` model for tables.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BorderCollapse {
+    #[default]
+    Separate,
+    Collapse,
+}
+
+/// CSS `table-layout` sizing algorithm.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TableLayout {
+    #[default]
+    Auto,
+    Fixed,
+}
+
+/// CSS `vertical-align` keyword (used for table cell vertical alignment).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VerticalAlign {
+    Top,
+    Middle,
+    Bottom,
+    #[default]
+    Baseline,
+}
+
+/// CSS `caption-side` placement for table `<caption>` elements.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CaptionSide {
+    #[default]
+    Top,
+    Bottom,
+}
+
+/// CSS `text-transform` keyword.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TextTransform {
+    #[default]
+    None,
+    Uppercase,
+    Lowercase,
+}
+
+/// Resolved CSS dimension (`auto`, absolute/em length in points, or percentage).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum SizeValue {
+    #[default]
+    Auto,
+    Length(Pt),
+    Percent(f32),
+}
+
+impl SizeValue {
+    /// Resolves this dimension against `reference` width, returning `None` for `auto`.
+    #[must_use]
+    pub fn resolve(self, reference: Pt) -> Option<Pt> {
+        match self {
+            Self::Auto => None,
+            Self::Length(pt) => Some(Pt(pt.raw().max(0.0))),
+            Self::Percent(pct) => Some(Pt(((pct / 100.0) * reference.raw()).max(0.0))),
+        }
+    }
 }
 
 /// CSS `font-style` value.
@@ -149,6 +222,7 @@ pub enum TextAlign {
 pub enum BorderStyle {
     #[default]
     None,
+    Hidden,
     Solid,
     Dashed,
     Dotted,
@@ -174,11 +248,11 @@ impl Default for BorderSide {
 }
 
 impl BorderSide {
-    /// Returns the effective border width (`0pt` when style is [`BorderStyle::None`]).
+    /// Returns the effective border width (`0pt` when style is [`BorderStyle::None`] or [`BorderStyle::Hidden`]).
     #[must_use]
     pub const fn effective_width(self) -> Pt {
         match self.style {
-            BorderStyle::None => Pt::ZERO,
+            BorderStyle::None | BorderStyle::Hidden => Pt::ZERO,
             BorderStyle::Solid | BorderStyle::Dashed | BorderStyle::Dotted | BorderStyle::Double => {
                 self.width
             }
@@ -316,6 +390,7 @@ impl PageStyle {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ComputedStyle {
     pub display: Display,
+    pub width: SizeValue,
     pub color: Color,
     pub background_color: Color,
     pub font_family: Vec<String>,
@@ -324,9 +399,17 @@ pub struct ComputedStyle {
     pub font_style: FontStyle,
     pub line_height: f32,
     pub text_align: TextAlign,
+    pub text_transform: TextTransform,
+    pub vertical_align: VerticalAlign,
     pub margin: Edges,
+    pub margin_left_auto: bool,
+    pub margin_right_auto: bool,
     pub padding: Edges,
     pub borders: Borders,
+    pub border_collapse: BorderCollapse,
+    pub border_spacing: (Pt, Pt),
+    pub table_layout: TableLayout,
+    pub caption_side: CaptionSide,
     pub break_before: BreakRule,
     pub break_after: BreakRule,
     pub break_inside: BreakRule,
@@ -338,6 +421,7 @@ impl Default for ComputedStyle {
     fn default() -> Self {
         Self {
             display: Display::Block,
+            width: SizeValue::Auto,
             color: Color::BLACK,
             background_color: Color::TRANSPARENT,
             font_family: vec![String::from("sans-serif")],
@@ -346,9 +430,17 @@ impl Default for ComputedStyle {
             font_style: FontStyle::Normal,
             line_height: 1.4,
             text_align: TextAlign::Left,
+            text_transform: TextTransform::None,
+            vertical_align: VerticalAlign::Baseline,
             margin: Edges::default(),
+            margin_left_auto: false,
+            margin_right_auto: false,
             padding: Edges::default(),
             borders: Borders::default(),
+            border_collapse: BorderCollapse::Separate,
+            border_spacing: (Pt::ZERO, Pt::ZERO),
+            table_layout: TableLayout::Auto,
+            caption_side: CaptionSide::Top,
             break_before: BreakRule::Auto,
             break_after: BreakRule::Auto,
             break_inside: BreakRule::Auto,

@@ -9,6 +9,10 @@ use charta_dom::{Document, NodeData, NodeId};
 use parley::{FontContext as ParleyFontContext, LayoutContext};
 
 use crate::inline::{InlineItem, TextBrush, shape_inline_items};
+use crate::table::{
+    TableNode, build_table_node, layout_table_paginated, measure_table_height,
+    measure_table_min_start_height,
+};
 use crate::{
     Fragment, FragmentKind, LayoutDocument, LayoutError, PageFragment, Rect, ShapedLine,
 };
@@ -21,10 +25,11 @@ pub(crate) struct BlockNode {
     pub children: Vec<BlockChild>,
 }
 
-/// Either a nested block box or an anonymous inline formatting context.
+/// Either a nested block box, an HTML table, or an anonymous inline formatting context.
 #[derive(Debug, Clone)]
 pub(crate) enum BlockChild {
     Block(BlockNode),
+    Table(TableNode),
     Inline {
         items: Vec<InlineItem>,
         style: ComputedStyle,
@@ -114,6 +119,10 @@ fn collect_node(
                     pending_inlines,
                     out_children,
                 );
+            } else if style.display == Display::Table {
+                flush_inlines(pending_inlines, container_style, out_children);
+                let table = build_table_node(doc, style_tree, node_id, child_preserve);
+                out_children.push(BlockChild::Table(table));
             } else {
                 flush_inlines(pending_inlines, container_style, out_children);
                 let block = build_block_element(doc, style_tree, node_id, child_preserve);
@@ -170,7 +179,7 @@ fn collect_inline_subtree(
     }
 }
 
-fn build_block_element(
+pub(crate) fn build_block_element(
     doc: &Document,
     style_tree: &StyleTree,
     elem_id: NodeId,
@@ -246,16 +255,16 @@ struct ActiveBox {
 }
 
 /// Fragmentation-first page flow cursor and container stack.
-struct Paginator<'a> {
-    pages: Vec<PageFragment>,
-    base_page: PageStyle,
+pub(crate) struct Paginator<'a> {
+    pub(crate) pages: Vec<PageFragment>,
+    pub(crate) base_page: PageStyle,
     max_pages: usize,
-    cursor_y: Pt,
-    pending_margin_bottom: Pt,
-    page_has_content: bool,
+    pub(crate) cursor_y: Pt,
+    pub(crate) pending_margin_bottom: Pt,
+    pub(crate) page_has_content: bool,
     active_boxes: Vec<ActiveBox>,
-    font_cx: &'a mut ParleyFontContext,
-    layout_cx: LayoutContext<TextBrush>,
+    pub(crate) font_cx: &'a mut ParleyFontContext,
+    pub(crate) layout_cx: LayoutContext<TextBrush>,
 }
 
 impl<'a> Paginator<'a> {
@@ -286,13 +295,13 @@ impl<'a> Paginator<'a> {
         })
     }
 
-    fn current_page(&self) -> &PageFragment {
+    pub(crate) fn current_page(&self) -> &PageFragment {
         self.pages
             .last()
             .expect("paginator always has at least one page")
     }
 
-    fn current_page_mut(&mut self) -> &mut PageFragment {
+    pub(crate) fn current_page_mut(&mut self) -> &mut PageFragment {
         self.pages
             .last_mut()
             .expect("paginator always has at least one page")
@@ -302,17 +311,17 @@ impl<'a> Paginator<'a> {
         self.current_page().style.content_height()
     }
 
-    fn content_origin(&self) -> (Pt, Pt) {
+    pub(crate) fn content_origin(&self) -> (Pt, Pt) {
         let style = self.current_page().style;
         (style.margin.left, style.margin.top)
     }
 
-    fn remaining_height(&self) -> f32 {
+    pub(crate) fn remaining_height(&self) -> f32 {
         (self.content_height().raw() - self.cursor_y.raw()).max(0.0)
     }
 
     /// Advances to a fresh page, slicing any currently open container boxes cleanly.
-    fn new_page(&mut self) -> Result<(), LayoutError> {
+    pub(crate) fn new_page(&mut self) -> Result<(), LayoutError> {
         // Finalize open box slices on the outgoing page (bottom borders omitted on split).
         let outgoing_origin_y = self.current_page().style.margin.top;
         let outgoing_cursor = self.cursor_y;
@@ -385,7 +394,7 @@ impl<'a> Paginator<'a> {
         Ok(())
     }
 
-    fn apply_collapsed_margin(&mut self, top_margin: Pt) {
+    pub(crate) fn apply_collapsed_margin(&mut self, top_margin: Pt) {
         if !self.page_has_content && self.cursor_y.raw() == 0.0 {
             self.pending_margin_bottom = Pt::ZERO;
             return;
@@ -395,14 +404,14 @@ impl<'a> Paginator<'a> {
         self.pending_margin_bottom = Pt::ZERO;
     }
 
-    fn peek_collapsed_margin(&self, top_margin: Pt) -> f32 {
+    pub(crate) fn peek_collapsed_margin(&self, top_margin: Pt) -> f32 {
         if !self.page_has_content && self.cursor_y.raw() == 0.0 {
             return 0.0;
         }
         collapse_margins(self.pending_margin_bottom, top_margin).raw()
     }
 
-    fn layout_block(
+    pub(crate) fn layout_block(
         &mut self,
         block: &BlockNode,
         container_x: Pt,
@@ -416,9 +425,23 @@ impl<'a> Paginator<'a> {
             self.new_page()?;
         }
 
-        let border_box_x = Pt(container_x.raw() + style.margin.left.raw());
-        let border_box_width =
-            Pt((container_width.raw() - style.margin.horizontal().raw()).max(1.0));
+        let avail_border_box =
+            (container_width.raw() - style.margin.horizontal().raw()).max(1.0);
+        let border_box_width = if !is_root
+            && let Some(spec_w) = style.width.resolve(container_width)
+        {
+            Pt(spec_w.raw().min(avail_border_box).max(1.0))
+        } else {
+            Pt(avail_border_box)
+        };
+        let border_box_x = if !is_root && style.margin_left_auto && style.margin_right_auto {
+            Pt(container_x.raw() + ((container_width.raw() - border_box_width.raw()).max(0.0)) * 0.5)
+        } else if !is_root && style.margin_left_auto {
+            let right_edge = container_x.raw() + container_width.raw() - style.margin.right.raw();
+            Pt((right_edge - border_box_width.raw()).max(container_x.raw()))
+        } else {
+            Pt(container_x.raw() + style.margin.left.raw())
+        };
         let border_widths = style.borders.widths();
         let content_x =
             Pt(border_box_x.raw() + border_widths.left.raw() + style.padding.left.raw());
@@ -426,28 +449,6 @@ impl<'a> Paginator<'a> {
             - border_widths.horizontal().raw()
             - style.padding.horizontal().raw())
         .max(1.0));
-
-        // Special handling for `display: table-row` preview (Milestone 3 replaces with full table engine).
-        if !is_root && style.display == Display::TableRow {
-            let cells: Vec<&BlockNode> = block
-                .children
-                .iter()
-                .filter_map(|c| match c {
-                    BlockChild::Block(b) => Some(b),
-                    BlockChild::Inline { .. } => None,
-                })
-                .collect();
-            if cells.len() >= 2 && content_width.raw() / (cells.len() as f32) >= 24.0 {
-                return self.layout_table_row_preview(
-                    block,
-                    &cells,
-                    border_box_x,
-                    border_box_width,
-                    content_x,
-                    content_width,
-                );
-            }
-        }
 
         // Check `break-inside: avoid` or minimum starting height to avoid empty slivers.
         if !is_root && self.page_has_content {
@@ -595,10 +596,20 @@ impl<'a> Paginator<'a> {
                                 collapse_margins(child_block.style.margin.bottom, nb.style.margin.top)
                                     .raw()
                             }
+                            BlockChild::Table(nt) => {
+                                collapse_margins(child_block.style.margin.bottom, nt.style.margin.top)
+                                    .raw()
+                            }
                             BlockChild::Inline { .. } => child_block.style.margin.bottom.raw(),
                         };
                         let next_min_h = match next_sibling {
                             BlockChild::Block(nb) => self.measure_min_start_height(nb, content_width),
+                            BlockChild::Table(nt) => measure_table_min_start_height(
+                                nt,
+                                content_width,
+                                self.font_cx,
+                                &mut self.layout_cx,
+                            ),
                             BlockChild::Inline { items, style } => {
                                 self.measure_inline_min_height(items, style, content_width)
                             }
@@ -611,6 +622,9 @@ impl<'a> Paginator<'a> {
                     }
 
                     self.layout_block(child_block, content_x, content_width, false)?;
+                }
+                BlockChild::Table(table_node) => {
+                    layout_table_paginated(self, table_node, content_x, content_width)?;
                 }
                 BlockChild::Inline { items, style } => {
                     self.layout_inline_block(items, style, content_x, content_width)?;
@@ -714,146 +728,6 @@ impl<'a> Paginator<'a> {
         }
     }
 
-    /// Lightweight horizontal multi-column preview for `<tr>` cells until Milestone 3's
-    /// full table engine (`colspan`/`rowspan`, `border-collapse`, repeating `<thead>`/`<tfoot>`).
-    fn layout_table_row_preview(
-        &mut self,
-        row: &BlockNode,
-        cells: &[&BlockNode],
-        border_box_x: Pt,
-        border_box_width: Pt,
-        content_x: Pt,
-        content_width: Pt,
-    ) -> Result<(), LayoutError> {
-        let col_count = cells.len();
-        let col_width = Pt(content_width.raw() / (col_count as f32));
-
-        // Measure each cell's shaped lines and height.
-        let mut cell_layouts: Vec<(Vec<ShapedLine>, f32)> = Vec::with_capacity(col_count);
-        let mut max_cell_h = 0.0_f32;
-
-        for cell in cells {
-            let cell_bw = cell.style.borders.widths();
-            let inner_w = Pt((col_width.raw()
-                - cell_bw.horizontal().raw()
-                - cell.style.padding.horizontal().raw())
-            .max(1.0));
-            let lines = self.shape_all_descendant_lines(cell, inner_w);
-            let text_h: f32 = lines.iter().map(|l| l.height.raw()).sum();
-            let total_h = text_h + cell_bw.vertical().raw() + cell.style.padding.vertical().raw();
-            max_cell_h = max_cell_h.max(total_h);
-            cell_layouts.push((lines, total_h));
-        }
-
-        let row_bw = row.style.borders.widths();
-        let row_h = max_cell_h + row_bw.vertical().raw() + row.style.padding.vertical().raw();
-
-        if self.page_has_content
-            && self.peek_collapsed_margin(row.style.margin.top) + row_h > self.remaining_height()
-            && row_h <= self.base_page.content_height().raw()
-        {
-            self.new_page()?;
-        }
-
-        self.apply_collapsed_margin(row.style.margin.top);
-
-        let (_, origin_y) = self.content_origin();
-        let row_top = Pt(origin_y.raw() + self.cursor_y.raw());
-
-        if has_visible_box(&row.style) {
-            self.current_page_mut().fragments.push(Fragment {
-                rect: Rect {
-                    x: border_box_x,
-                    y: row_top,
-                    width: border_box_width,
-                    height: Pt(row_h),
-                },
-                kind: FragmentKind::Box {
-                    background: row.style.background_color,
-                    borders: row.style.borders,
-                },
-            });
-        }
-
-        let cell_y_top = Pt(row_top.raw() + row_bw.top.raw() + row.style.padding.top.raw());
-
-        for (col_idx, (cell, (lines, _))) in cells.iter().zip(cell_layouts).enumerate() {
-            let cell_x = Pt(content_x.raw() + (col_idx as f32) * col_width.raw());
-            let cell_bw = cell.style.borders.widths();
-
-            if has_visible_box(&cell.style) {
-                self.current_page_mut().fragments.push(Fragment {
-                    rect: Rect {
-                        x: cell_x,
-                        y: cell_y_top,
-                        width: col_width,
-                        height: Pt(max_cell_h),
-                    },
-                    kind: FragmentKind::Box {
-                        background: cell.style.background_color,
-                        borders: cell.style.borders,
-                    },
-                });
-            }
-
-            let text_x = Pt(cell_x.raw() + cell_bw.left.raw() + cell.style.padding.left.raw());
-            let inner_w = Pt((col_width.raw()
-                - cell_bw.horizontal().raw()
-                - cell.style.padding.horizontal().raw())
-            .max(1.0));
-            let mut line_y = cell_y_top.raw() + cell_bw.top.raw() + cell.style.padding.top.raw();
-
-            for line in lines {
-                self.current_page_mut().fragments.push(Fragment {
-                    rect: Rect {
-                        x: text_x,
-                        y: Pt(line_y),
-                        width: inner_w,
-                        height: line.height,
-                    },
-                    kind: FragmentKind::TextLine {
-                        runs: line.runs,
-                        baseline: line.baseline,
-                    },
-                });
-                line_y += line.height.raw();
-            }
-        }
-
-        self.cursor_y = Pt(self.cursor_y.raw() + row_h);
-        self.page_has_content = true;
-        self.pending_margin_bottom =
-            collapse_margins(self.pending_margin_bottom, row.style.margin.bottom);
-        Ok(())
-    }
-
-    fn shape_all_descendant_lines(&mut self, block: &BlockNode, width: Pt) -> Vec<ShapedLine> {
-        let mut out = Vec::new();
-        for child in &block.children {
-            match child {
-                BlockChild::Inline { items, style } => {
-                    out.extend(shape_inline_items(
-                        items,
-                        style,
-                        width,
-                        self.font_cx,
-                        &mut self.layout_cx,
-                    ));
-                }
-                BlockChild::Block(b) => {
-                    let bw = b.style.borders.widths();
-                    let inner_w = Pt((width.raw()
-                        - b.style.margin.horizontal().raw()
-                        - bw.horizontal().raw()
-                        - b.style.padding.horizontal().raw())
-                    .max(1.0));
-                    out.extend(self.shape_all_descendant_lines(b, inner_w));
-                }
-            }
-        }
-        out
-    }
-
     /// Measures the full unsplit height of a block (for `break-inside: avoid` and `break-after: avoid`).
     fn measure_block_height(&mut self, block: &BlockNode, container_width: Pt) -> f32 {
         let style = &block.style;
@@ -879,6 +753,19 @@ impl<'a> Paginator<'a> {
                     }
                     total += self.measure_block_height(cb, content_width);
                     prev_margin = cb.style.margin.bottom;
+                    first = false;
+                }
+                BlockChild::Table(tb) => {
+                    if !first {
+                        total += collapse_margins(prev_margin, tb.style.margin.top).raw();
+                    }
+                    total += measure_table_height(
+                        tb,
+                        content_width,
+                        self.font_cx,
+                        &mut self.layout_cx,
+                    );
+                    prev_margin = tb.style.margin.bottom;
                     first = false;
                 }
                 BlockChild::Inline { items, style } => {
@@ -922,6 +809,12 @@ impl<'a> Paginator<'a> {
                 self.measure_inline_min_height(items, style, content_width)
             }
             Some(BlockChild::Block(cb)) => self.measure_min_start_height(cb, content_width),
+            Some(BlockChild::Table(tb)) => measure_table_min_start_height(
+                tb,
+                content_width,
+                self.font_cx,
+                &mut self.layout_cx,
+            ),
             None => bw.bottom.raw() + style.padding.bottom.raw(),
         };
 
@@ -968,7 +861,7 @@ pub(crate) fn layout_tree(
     })
 }
 
-fn has_visible_box(style: &ComputedStyle) -> bool {
+pub(crate) fn has_visible_box(style: &ComputedStyle) -> bool {
     if style.background_color.a > 0 {
         return true;
     }
@@ -978,12 +871,14 @@ fn has_visible_box(style: &ComputedStyle) -> bool {
         style.borders.bottom,
         style.borders.left,
     ];
-    sides
-        .iter()
-        .any(|s| s.style != BorderStyle::None && s.width.raw() > 0.0 && s.color.a > 0)
+    sides.iter().any(|s| {
+        !matches!(s.style, BorderStyle::None | BorderStyle::Hidden)
+            && s.width.raw() > 0.0
+            && s.color.a > 0
+    })
 }
 
-fn collapse_margins(a: Pt, b: Pt) -> Pt {
+pub(crate) fn collapse_margins(a: Pt, b: Pt) -> Pt {
     if a.raw() >= 0.0 && b.raw() >= 0.0 {
         Pt(a.raw().max(b.raw()))
     } else if a.raw() < 0.0 && b.raw() < 0.0 {

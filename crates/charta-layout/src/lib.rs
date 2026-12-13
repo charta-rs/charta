@@ -8,6 +8,7 @@
 
 mod block;
 mod inline;
+mod table;
 
 use std::fmt;
 use std::ops::Range;
@@ -353,5 +354,311 @@ mod tests {
             layout_html(html, 2),
             Err(LayoutError::PageBudgetExceeded { limit: 2 })
         );
+    }
+
+    fn find_text_rect(page: &PageFragment, needle: &str) -> Option<Rect> {
+        for frag in &page.fragments {
+            if let FragmentKind::TextLine { runs, .. } = &frag.kind {
+                let text: String = runs.iter().map(|r| r.text.as_str()).collect();
+                if text.contains(needle) {
+                    return Some(frag.rect);
+                }
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn table_auto_vs_fixed_column_sizing() {
+        // Auto layout: long Description column gets significantly more width than short Qty column.
+        let auto_html = r"
+            <style>
+              @page { size: 440pt 300pt; margin: 20pt; }
+              table { width: 100%; border-collapse: collapse; font-size: 10pt; }
+              td, th { padding: 4pt; }
+            </style>
+            <table>
+              <tr><th>Description</th><th>Qty</th></tr>
+              <tr><td>Enterprise PDF Typesetting Engine Annual License</td><td>1</td></tr>
+            </table>
+        ";
+        let auto_layout = layout_html(auto_html, 5).unwrap();
+        let desc_rect = find_text_rect(&auto_layout.pages[0], "Enterprise").unwrap();
+        let qty_rect = find_text_rect(&auto_layout.pages[0], "Qty").unwrap();
+        assert!(
+            desc_rect.width.raw() > qty_rect.width.raw() * 2.0,
+            "auto layout should allocate much wider column to Description ({}) than Qty ({})",
+            desc_rect.width.raw(),
+            qty_rect.width.raw()
+        );
+
+        // Fixed layout: <col> widths strictly determine column widths regardless of cell content.
+        let fixed_html = r"
+            <style>
+              @page { size: 440pt 300pt; margin: 20pt; }
+              table { width: 400pt; table-layout: fixed; border-collapse: collapse; font-size: 10pt; }
+              td { padding: 0; }
+            </style>
+            <table>
+              <colgroup><col style='width: 100pt'><col></colgroup>
+              <tr><td>Short</td><td>Second column takes remaining 300pt</td></tr>
+            </table>
+        ";
+        let fixed_layout = layout_html(fixed_html, 5).unwrap();
+        let c1 = find_text_rect(&fixed_layout.pages[0], "Short").unwrap();
+        let c2 = find_text_rect(&fixed_layout.pages[0], "Second column").unwrap();
+        assert!((c1.width.raw() - 100.0).abs() < 1.0, "col1 width={}", c1.width.raw());
+        assert!((c2.width.raw() - 300.0).abs() < 1.0, "col2 width={}", c2.width.raw());
+        assert!((c2.x.raw() - (c1.x.raw() + 100.0)).abs() < 1.0);
+    }
+
+    #[test]
+    fn table_colspan_and_rowspan_occupancy_and_alignment() {
+        let html = r"
+            <style>
+              @page { size: 340pt 400pt; margin: 20pt; }
+              table { width: 300pt; table-layout: fixed; border-collapse: collapse; font-size: 10pt; line-height: 1.5; }
+              th, td { border: 1pt solid #000; padding: 4pt; vertical-align: top; }
+              .bottom { vertical-align: bottom; }
+            </style>
+            <table>
+              <thead>
+                <tr>
+                  <th rowspan='2'>Group</th>
+                  <th colspan='2'>Metrics</th>
+                </tr>
+                <tr>
+                  <th>Q1</th>
+                  <th>Q2</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td rowspan='0' class='bottom'>SpanAll</td>
+                  <td>R1C1</td>
+                  <td>R1C2</td>
+                </tr>
+                <tr>
+                  <td>R2C1</td>
+                  <td>R2C2</td>
+                </tr>
+              </tbody>
+            </table>
+        ";
+        let layout = layout_html(html, 5).unwrap();
+        assert_eq!(layout.pages.len(), 1);
+        let page = &layout.pages[0];
+
+        let group = find_text_rect(page, "Group").unwrap();
+        let metrics = find_text_rect(page, "Metrics").unwrap();
+        let q1 = find_text_rect(page, "Q1").unwrap();
+        let q2 = find_text_rect(page, "Q2").unwrap();
+        let span_all = find_text_rect(page, "SpanAll").unwrap();
+        let r1c1 = find_text_rect(page, "R1C1").unwrap();
+        let r2c1 = find_text_rect(page, "R2C1").unwrap();
+
+        // `Metrics` spans columns 1 and 2 (width ~ 2x single column).
+        assert!(
+            metrics.width.raw() > q1.width.raw() * 1.8,
+            "colspan=2 Metrics width={} should be ~2x Q1 width={}",
+            metrics.width.raw(),
+            q1.width.raw()
+        );
+        // Q1 and Q2 sit to the right of Group, below Metrics.
+        assert!(q1.x.raw() > group.x.raw() + 50.0);
+        assert!(q2.x.raw() > q1.x.raw() + 50.0);
+        assert!(q1.y.raw() > metrics.y.raw());
+
+        // `SpanAll` has `rowspan="0"` + `vertical-align: bottom`, so its text sits near R2C1, below R1C1!
+        assert!(
+            span_all.y.raw() > r1c1.y.raw() + 5.0,
+            "bottom-aligned rowspan=0 text y={} should sit below R1C1 y={}",
+            span_all.y.raw(),
+            r1c1.y.raw()
+        );
+        assert!((span_all.y.raw() - r2c1.y.raw()).abs() < 4.0);
+    }
+
+    #[test]
+    fn table_collapsed_borders_conflict_resolution_and_hidden() {
+        let html = r"
+            <style>
+              @page { size: 340pt 300pt; margin: 20pt; }
+              table { width: 300pt; table-layout: fixed; border-collapse: collapse; border: 1pt solid #000000; }
+              td { padding: 4pt; border: 1pt solid #888888; }
+              .wide { border-right: 4pt solid #ff0000; }
+              .hidden-edge { border-right: 1pt hidden #00ff00; }
+            </style>
+            <table>
+              <tr>
+                <td class='wide'>Left</td>
+                <td class='hidden-edge'>Middle</td>
+                <td>Right</td>
+              </tr>
+            </table>
+        ";
+        let layout = layout_html(html, 5).unwrap();
+        let page = &layout.pages[0];
+
+        // 1. The 4pt red border between Left and Middle must win over Middle's 1pt gray left border.
+        let saw_red_4pt_vertical = page.fragments.iter().any(|f| {
+            matches!(
+                f.kind,
+                FragmentKind::Box { borders, .. }
+                if borders.left.color == Color::rgb(255, 0, 0)
+                    && (borders.left.width.raw() - 4.0).abs() < 0.05
+            )
+        });
+        assert!(saw_red_4pt_vertical, "expected 4pt red collapsed border to win");
+
+        // 2. The `hidden` border between Middle (col 1) and Right (col 2) must suppress the shared edge.
+        let middle = find_text_rect(page, "Middle").unwrap();
+        let right = find_text_rect(page, "Right").unwrap();
+        let boundary_x = (middle.x.raw() + middle.width.raw() + right.x.raw()) * 0.5;
+        let has_border_at_hidden_seam = page.fragments.iter().any(|f| {
+            matches!(
+                f.kind,
+                FragmentKind::Box { borders, .. }
+                if borders.left.effective_width().raw() > 0.0
+                    && (f.rect.x.raw() - boundary_x).abs() < 8.0
+            )
+        });
+        assert!(
+            !has_border_at_hidden_seam,
+            "border-style: hidden must suppress the collapsed seam between Middle and Right"
+        );
+    }
+
+    #[test]
+    fn table_repeats_thead_and_tfoot_across_page_breaks() {
+        use std::fmt::Write;
+        let mut rows = String::new();
+        for i in 1..=18 {
+            let _ = write!(rows, "<tr><td>Row {i}</td><td>Value {i}</td></tr>");
+        }
+        let html = format!(
+            r"
+            <style>
+              @page {{ size: 300pt 180pt; margin: 20pt; }}
+              body {{ margin: 0; font-size: 10pt; line-height: 1.5; }}
+              table {{ width: 100%; border-collapse: collapse; }}
+              th, td {{ padding: 4pt; border-bottom: 1pt solid #ccc; }}
+            </style>
+            <table>
+              <thead><tr><th>HDR-COL-A</th><th>HDR-COL-B</th></tr></thead>
+              <tbody>{rows}</tbody>
+              <tfoot><tr><td>FTR-TOTAL</td><td>END</td></tr></tfoot>
+            </table>
+        "
+        );
+
+        let layout = layout_html(&html, 20).unwrap();
+        assert!(
+            layout.pages.len() >= 3,
+            "expected table to span >= 3 pages, got {}",
+            layout.pages.len()
+        );
+
+        for page in &layout.pages {
+            let txt = page_text(page);
+            assert!(
+                txt.contains("HDR-COL-A"),
+                "page {} missing repeated <thead>",
+                page.page_number
+            );
+            assert!(
+                txt.contains("FTR-TOTAL"),
+                "page {} missing repeated <tfoot>",
+                page.page_number
+            );
+            // Verify header appears above footer on every page.
+            let hdr_y = find_text_rect(page, "HDR-COL-A").unwrap().y.raw();
+            let ftr_y = find_text_rect(page, "FTR-TOTAL").unwrap().y.raw();
+            assert!(
+                hdr_y < ftr_y,
+                "page {}: header y={hdr_y} must be above footer y={ftr_y}",
+                page.page_number
+            );
+        }
+
+        // Every body row 1..=18 appears exactly once across all pages.
+        let all_text: String = layout.pages.iter().map(page_text).collect();
+        for i in 1..=18 {
+            let marker = format!("Row {i}\n");
+            let count = all_text.matches(&marker).count();
+            assert_eq!(count, 1, "expected Row {i} exactly once, found {count}");
+        }
+    }
+
+    #[test]
+    fn table_keeps_rowspan_cluster_intact_across_page_break() {
+        // Content height = 100pt. Each single row = 20pt (font 10pt * 1.4 = 14pt + 6pt pad).
+        // Row 1 (20pt) + Row 2 (20pt) + Row 3 (20pt) = 60pt; leaves 40pt.
+        // Next is a 3-row rowspan cluster (60pt > 40pt remaining) -> entire cluster must move to page 2!
+        let html = r"
+            <style>
+              @page { size: 300pt 140pt; margin: 20pt; }
+              body { margin: 0; font-size: 10pt; line-height: 1.4; }
+              table { width: 100%; border-collapse: collapse; }
+              td { padding: 3pt; }
+            </style>
+            <table>
+              <tbody>
+                <tr><td>R1</td><td>A</td></tr>
+                <tr><td>R2</td><td>B</td></tr>
+                <tr><td>R3</td><td>C</td></tr>
+                <tr><td rowspan='3'>CLUSTER</td><td>C1</td></tr>
+                <tr><td>C2</td></tr>
+                <tr><td>C3</td></tr>
+              </tbody>
+            </table>
+        ";
+        let layout = layout_html(html, 5).unwrap();
+        assert_eq!(layout.pages.len(), 2);
+        let p1 = page_text(&layout.pages[0]);
+        let p2 = page_text(&layout.pages[1]);
+        assert!(p1.contains("R1") && p1.contains("R3"));
+        assert!(!p1.contains("CLUSTER") && !p1.contains("C1"));
+        assert!(p2.contains("CLUSTER") && p2.contains("C1") && p2.contains("C2") && p2.contains("C3"));
+    }
+
+    #[test]
+    fn table_honors_margin_left_auto_and_caption_and_nested_table() {
+        let html = r"
+            <style>
+              @page { size: 440pt 400pt; margin: 20pt; }
+              body { margin: 0; font-size: 10pt; }
+              .totals { width: 40%; margin-left: auto; border-collapse: collapse; }
+              td { padding: 4pt; }
+              .nested { width: 100%; border-collapse: collapse; }
+            </style>
+            <table class='totals'>
+              <caption>Invoice Totals</caption>
+              <tr>
+                <td>Outer</td>
+                <td>
+                  <table class='nested'>
+                    <tr><td>InnerA</td><td>InnerB</td></tr>
+                  </table>
+                </td>
+              </tr>
+            </table>
+        ";
+        let layout = layout_html(html, 5).unwrap();
+        assert_eq!(layout.pages.len(), 1);
+        let page = &layout.pages[0];
+
+        // Printable area is x=20..420 (width 400pt). 40% = 160pt -> right-aligned starts at x = 260pt!
+        let outer = find_text_rect(page, "Outer").unwrap();
+        assert!(
+            outer.x.raw() >= 258.0,
+            "margin-left: auto table should be right-aligned (outer x={})",
+            outer.x.raw()
+        );
+        let caption = find_text_rect(page, "Invoice Totals").unwrap();
+        assert!(caption.y.raw() < outer.y.raw(), "top caption must appear above rows");
+        let inner_a = find_text_rect(page, "InnerA").unwrap();
+        let inner_b = find_text_rect(page, "InnerB").unwrap();
+        assert!(inner_b.x.raw() > inner_a.x.raw());
     }
 }

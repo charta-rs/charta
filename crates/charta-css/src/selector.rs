@@ -1,7 +1,7 @@
 //! CSS selector AST, `cssparser`-based parser, specificity, and DOM matching.
 
 use charta_dom::{Document, ElementData, NodeId};
-use cssparser::{Parser, Token};
+use cssparser::{Parser, Token, parse_nth};
 
 use crate::CssParseError;
 
@@ -33,6 +33,7 @@ pub enum PseudoClass {
     Root,
     FirstChild,
     LastChild,
+    NthChild(i32, i32),
 }
 
 /// Simple attribute selector (`[attr]` or `[attr="value"]`).
@@ -108,6 +109,12 @@ impl CompoundSelector {
                 }
                 PseudoClass::LastChild => {
                     if next_element_sibling(doc, node_id).is_some() {
+                        return false;
+                    }
+                }
+                PseudoClass::NthChild(a, b) => {
+                    let index = element_child_index(doc, node_id);
+                    if !matches_an_plus_b(*a, *b, index) {
                         return false;
                     }
                 }
@@ -231,6 +238,29 @@ fn next_element_sibling(doc: &Document, node_id: NodeId) -> Option<NodeId> {
         cursor = doc.get(id).next_sibling;
     }
     None
+}
+
+/// Returns the 1-based element index of `node_id` among its parent's element children.
+fn element_child_index(doc: &Document, node_id: NodeId) -> i32 {
+    let mut index = 1_i32;
+    let mut cursor = doc.get(node_id).prev_sibling;
+    while let Some(id) = cursor {
+        if doc.element(id).is_some() {
+            index = index.saturating_add(1);
+        }
+        cursor = doc.get(id).prev_sibling;
+    }
+    index
+}
+
+const fn matches_an_plus_b(a: i32, b: i32, index: i32) -> bool {
+    if a == 0 {
+        index == b
+    } else if a > 0 {
+        index >= b && (index - b) % a == 0
+    } else {
+        index <= b && (b - index) % (-a) == 0
+    }
 }
 
 /// Parses a comma-separated CSS selector list from a `cssparser::Parser`.
@@ -370,20 +400,33 @@ fn parse_compound_selector(input: &mut Parser<'_, '_>) -> Result<CompoundSelecto
                     .map_err(|_: cssparser::ParseError<'_, ()>| CssParseError)?;
                 compound.attrs.push(attr);
             }
-            Token::Colon => {
-                let Ok(Token::Ident(pseudo)) = input.next_including_whitespace() else {
-                    return Err(CssParseError);
-                };
-                if pseudo.eq_ignore_ascii_case("root") {
-                    compound.pseudos.push(PseudoClass::Root);
-                } else if pseudo.eq_ignore_ascii_case("first-child") {
-                    compound.pseudos.push(PseudoClass::FirstChild);
-                } else if pseudo.eq_ignore_ascii_case("last-child") {
-                    compound.pseudos.push(PseudoClass::LastChild);
-                } else {
-                    return Err(CssParseError);
+            Token::Colon => match input.next_including_whitespace() {
+                Ok(Token::Ident(pseudo)) => {
+                    if pseudo.eq_ignore_ascii_case("root") {
+                        compound.pseudos.push(PseudoClass::Root);
+                    } else if pseudo.eq_ignore_ascii_case("first-child") {
+                        compound.pseudos.push(PseudoClass::FirstChild);
+                    } else if pseudo.eq_ignore_ascii_case("last-child") {
+                        compound.pseudos.push(PseudoClass::LastChild);
+                    } else {
+                        return Err(CssParseError);
+                    }
                 }
-            }
+                Ok(Token::Function(func)) if func.eq_ignore_ascii_case("nth-child") => {
+                    let (a, b) = input
+                        .parse_nested_block(|nested| {
+                            let res = parse_nth(nested)?;
+                            nested.skip_whitespace();
+                            if !nested.is_exhausted() {
+                                return Err(nested.new_custom_error(()));
+                            }
+                            Ok(res)
+                        })
+                        .map_err(|_: cssparser::ParseError<'_, ()>| CssParseError)?;
+                    compound.pseudos.push(PseudoClass::NthChild(a, b));
+                }
+                _ => return Err(CssParseError),
+            },
             _ => return Err(CssParseError),
         }
     }
@@ -440,5 +483,40 @@ mod tests {
         assert!(parse("td.num + td")[0].matches(&doc, tds[1]));
         assert!(parse("td:last-child")[0].matches(&doc, tds[1]));
         assert!(!parse(".other td")[0].matches(&doc, tds[0]));
+    }
+
+    #[test]
+    fn matches_nth_child_selectors() {
+        let doc = Document::parse_html(
+            "<table><tbody><tr><td>1</td></tr><tr><td>2</td></tr><tr><td>3</td></tr><tr><td>4</td></tr></tbody></table>",
+        )
+        .unwrap();
+        let trs: Vec<NodeId> = doc
+            .descendants(doc.root())
+            .filter(|&id| doc.element(id).is_some_and(|el| el.tag == "tr"))
+            .collect();
+        assert_eq!(trs.len(), 4);
+
+        let even = &parse("tbody tr:nth-child(even)")[0];
+        let odd = &parse("tr:nth-child(odd)")[0];
+        let third = &parse("tr:nth-child(3)")[0];
+        let first_two = &parse("tr:nth-child(-n+2)")[0];
+
+        assert!(!even.matches(&doc, trs[0]));
+        assert!(even.matches(&doc, trs[1]));
+        assert!(!even.matches(&doc, trs[2]));
+        assert!(even.matches(&doc, trs[3]));
+
+        assert!(odd.matches(&doc, trs[0]));
+        assert!(!odd.matches(&doc, trs[1]));
+        assert!(odd.matches(&doc, trs[2]));
+
+        assert!(!third.matches(&doc, trs[1]));
+        assert!(third.matches(&doc, trs[2]));
+        assert!(!third.matches(&doc, trs[3]));
+
+        assert!(first_two.matches(&doc, trs[0]));
+        assert!(first_two.matches(&doc, trs[1]));
+        assert!(!first_two.matches(&doc, trs[2]));
     }
 }

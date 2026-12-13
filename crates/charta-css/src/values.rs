@@ -3,7 +3,8 @@
 use cssparser::{Parser, Token, color};
 
 use crate::{
-    BorderStyle, BreakRule, Color, CssParseError, Display, FontStyle, PageSize, Pt, TextAlign,
+    BorderCollapse, BorderStyle, BreakRule, CaptionSide, Color, CssParseError, Display, FontStyle,
+    PageSize, Pt, TableLayout, TextAlign, TextTransform, VerticalAlign,
 };
 
 /// An un-resolved CSS length value (resolved during style cascade).
@@ -52,6 +53,41 @@ impl Length {
             Self::Em(_) | Self::Rem(_) | Self::Percent(_) => None,
         }
     }
+}
+
+/// An un-resolved CSS margin value (`auto` or [`Length`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum MarginLength {
+    Auto,
+    Length(Length),
+}
+
+/// Four-sided un-resolved margin lengths (`auto` or [`Length`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MarginBoxLengths {
+    pub top: MarginLength,
+    pub right: MarginLength,
+    pub bottom: MarginLength,
+    pub left: MarginLength,
+}
+
+impl MarginBoxLengths {
+    #[must_use]
+    pub const fn uniform(value: MarginLength) -> Self {
+        Self {
+            top: value,
+            right: value,
+            bottom: value,
+            left: value,
+        }
+    }
+}
+
+/// An un-resolved CSS `width` / dimension value (`auto` or [`Length`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SizeLength {
+    Auto,
+    Length(Length),
 }
 
 /// Four-sided un-resolved box lengths (top, right, bottom, left).
@@ -138,21 +174,74 @@ pub fn parse_length(input: &mut Parser<'_, '_>) -> Result<Length, CssParseError>
     }
 }
 
-/// Parses a CSS margin length (supports `auto` mapped to `0pt` for Phase 1 block flow).
+/// Parses a CSS margin length (`auto` or a length/percentage).
 ///
 /// # Errors
 /// Returns [`CssParseError`] if the token is neither a length nor `auto`.
-pub fn parse_margin_length(input: &mut Parser<'_, '_>) -> Result<Length, CssParseError> {
+pub fn parse_margin_length(input: &mut Parser<'_, '_>) -> Result<MarginLength, CssParseError> {
     if input
         .try_parse(|p| p.expect_ident_matching("auto"))
         .is_ok()
     {
-        return Ok(Length::Zero);
+        return Ok(MarginLength::Auto);
     }
-    parse_length(input)
+    parse_length(input).map(MarginLength::Length)
 }
 
-/// Parses a 1-, 2-, 3-, or 4-value box shorthand (e.g. `margin: 10pt 12pt`).
+/// Parses a 1-, 2-, 3-, or 4-value margin shorthand (preserving `auto`).
+///
+/// # Errors
+/// Returns [`CssParseError`] if no valid margin length is found.
+pub fn parse_margin_box_shorthand(
+    input: &mut Parser<'_, '_>,
+) -> Result<MarginBoxLengths, CssParseError> {
+    let mut vals = Vec::with_capacity(4);
+    while vals.len() < 4 {
+        match input.try_parse(parse_margin_length) {
+            Ok(len) => vals.push(len),
+            Err(CssParseError) => break,
+        }
+    }
+
+    match vals.as_slice() {
+        [a] => Ok(MarginBoxLengths::uniform(*a)),
+        [v, h] => Ok(MarginBoxLengths {
+            top: *v,
+            right: *h,
+            bottom: *v,
+            left: *h,
+        }),
+        [t, h, b] => Ok(MarginBoxLengths {
+            top: *t,
+            right: *h,
+            bottom: *b,
+            left: *h,
+        }),
+        [t, r, b, l] => Ok(MarginBoxLengths {
+            top: *t,
+            right: *r,
+            bottom: *b,
+            left: *l,
+        }),
+        _ => Err(CssParseError),
+    }
+}
+
+/// Parses a CSS `width` value (`auto`, length, or percentage).
+///
+/// # Errors
+/// Returns [`CssParseError`] if the token is neither a length/percentage nor `auto`.
+pub fn parse_size_length(input: &mut Parser<'_, '_>) -> Result<SizeLength, CssParseError> {
+    if input
+        .try_parse(|p| p.expect_ident_matching("auto"))
+        .is_ok()
+    {
+        return Ok(SizeLength::Auto);
+    }
+    parse_length(input).map(SizeLength::Length)
+}
+
+/// Parses a 1-, 2-, 3-, or 4-value box shorthand (e.g. `padding: 10pt 12pt`).
 ///
 /// # Errors
 /// Returns [`CssParseError`] if no valid length is found.
@@ -163,11 +252,13 @@ pub fn parse_box_shorthand(
     let mut vals = Vec::with_capacity(4);
     while vals.len() < 4 {
         let parsed = input.try_parse(|p| {
-            if allow_auto {
-                parse_margin_length(p)
-            } else {
-                parse_length(p)
+            if allow_auto
+                && p.try_parse(|inner| inner.expect_ident_matching("auto"))
+                    .is_ok()
+            {
+                return Ok(Length::Zero);
             }
+            parse_length(p)
         });
         match parsed {
             Ok(len) => vals.push(len),
@@ -425,10 +516,22 @@ pub fn parse_display(input: &mut Parser<'_, '_>) -> Result<Display, CssParseErro
         Ok(Display::Flex)
     } else if ident.eq_ignore_ascii_case("table") {
         Ok(Display::Table)
+    } else if ident.eq_ignore_ascii_case("table-header-group") {
+        Ok(Display::TableHeaderGroup)
+    } else if ident.eq_ignore_ascii_case("table-footer-group") {
+        Ok(Display::TableFooterGroup)
+    } else if ident.eq_ignore_ascii_case("table-row-group") {
+        Ok(Display::TableRowGroup)
     } else if ident.eq_ignore_ascii_case("table-row") {
         Ok(Display::TableRow)
     } else if ident.eq_ignore_ascii_case("table-cell") {
         Ok(Display::TableCell)
+    } else if ident.eq_ignore_ascii_case("table-column") {
+        Ok(Display::TableColumn)
+    } else if ident.eq_ignore_ascii_case("table-column-group") {
+        Ok(Display::TableColumnGroup)
+    } else if ident.eq_ignore_ascii_case("table-caption") {
+        Ok(Display::TableCaption)
     } else if ident.eq_ignore_ascii_case("list-item") {
         Ok(Display::ListItem)
     } else if ident.eq_ignore_ascii_case("none") {
@@ -504,8 +607,10 @@ pub fn parse_border_width(input: &mut Parser<'_, '_>) -> Result<Length, CssParse
 /// Returns [`CssParseError`] on unrecognized keywords.
 pub fn parse_border_style(input: &mut Parser<'_, '_>) -> Result<BorderStyle, CssParseError> {
     let ident = input.expect_ident().map_err(|_| CssParseError)?;
-    if ident.eq_ignore_ascii_case("none") || ident.eq_ignore_ascii_case("hidden") {
+    if ident.eq_ignore_ascii_case("none") {
         Ok(BorderStyle::None)
+    } else if ident.eq_ignore_ascii_case("hidden") {
+        Ok(BorderStyle::Hidden)
     } else if ident.eq_ignore_ascii_case("solid") {
         Ok(BorderStyle::Solid)
     } else if ident.eq_ignore_ascii_case("dashed") {
@@ -514,6 +619,97 @@ pub fn parse_border_style(input: &mut Parser<'_, '_>) -> Result<BorderStyle, Css
         Ok(BorderStyle::Dotted)
     } else if ident.eq_ignore_ascii_case("double") {
         Ok(BorderStyle::Double)
+    } else {
+        Err(CssParseError)
+    }
+}
+
+/// Parses CSS `border-collapse` (`separate` or `collapse`).
+///
+/// # Errors
+/// Returns [`CssParseError`] on unrecognized keywords.
+pub fn parse_border_collapse(input: &mut Parser<'_, '_>) -> Result<BorderCollapse, CssParseError> {
+    let ident = input.expect_ident().map_err(|_| CssParseError)?;
+    if ident.eq_ignore_ascii_case("separate") {
+        Ok(BorderCollapse::Separate)
+    } else if ident.eq_ignore_ascii_case("collapse") {
+        Ok(BorderCollapse::Collapse)
+    } else {
+        Err(CssParseError)
+    }
+}
+
+/// Parses CSS `border-spacing` (1 or 2 lengths: `h` or `h v`).
+///
+/// # Errors
+/// Returns [`CssParseError`] if no valid length is found.
+pub fn parse_border_spacing(input: &mut Parser<'_, '_>) -> Result<(Length, Length), CssParseError> {
+    let first = parse_length(input)?;
+    let second = input.try_parse(parse_length).unwrap_or(first);
+    Ok((first, second))
+}
+
+/// Parses CSS `table-layout` (`auto` or `fixed`).
+///
+/// # Errors
+/// Returns [`CssParseError`] on unrecognized keywords.
+pub fn parse_table_layout(input: &mut Parser<'_, '_>) -> Result<TableLayout, CssParseError> {
+    let ident = input.expect_ident().map_err(|_| CssParseError)?;
+    if ident.eq_ignore_ascii_case("auto") {
+        Ok(TableLayout::Auto)
+    } else if ident.eq_ignore_ascii_case("fixed") {
+        Ok(TableLayout::Fixed)
+    } else {
+        Err(CssParseError)
+    }
+}
+
+/// Parses CSS `vertical-align` (`top`, `middle`, `bottom`, `baseline`).
+///
+/// # Errors
+/// Returns [`CssParseError`] on unrecognized keywords.
+pub fn parse_vertical_align(input: &mut Parser<'_, '_>) -> Result<VerticalAlign, CssParseError> {
+    let ident = input.expect_ident().map_err(|_| CssParseError)?;
+    if ident.eq_ignore_ascii_case("top") || ident.eq_ignore_ascii_case("text-top") {
+        Ok(VerticalAlign::Top)
+    } else if ident.eq_ignore_ascii_case("middle") {
+        Ok(VerticalAlign::Middle)
+    } else if ident.eq_ignore_ascii_case("bottom") || ident.eq_ignore_ascii_case("text-bottom") {
+        Ok(VerticalAlign::Bottom)
+    } else if ident.eq_ignore_ascii_case("baseline") {
+        Ok(VerticalAlign::Baseline)
+    } else {
+        Err(CssParseError)
+    }
+}
+
+/// Parses CSS `caption-side` (`top` or `bottom`).
+///
+/// # Errors
+/// Returns [`CssParseError`] on unrecognized keywords.
+pub fn parse_caption_side(input: &mut Parser<'_, '_>) -> Result<CaptionSide, CssParseError> {
+    let ident = input.expect_ident().map_err(|_| CssParseError)?;
+    if ident.eq_ignore_ascii_case("top") {
+        Ok(CaptionSide::Top)
+    } else if ident.eq_ignore_ascii_case("bottom") {
+        Ok(CaptionSide::Bottom)
+    } else {
+        Err(CssParseError)
+    }
+}
+
+/// Parses CSS `text-transform` (`none`, `uppercase`, `lowercase`).
+///
+/// # Errors
+/// Returns [`CssParseError`] on unrecognized keywords.
+pub fn parse_text_transform(input: &mut Parser<'_, '_>) -> Result<TextTransform, CssParseError> {
+    let ident = input.expect_ident().map_err(|_| CssParseError)?;
+    if ident.eq_ignore_ascii_case("none") {
+        Ok(TextTransform::None)
+    } else if ident.eq_ignore_ascii_case("uppercase") {
+        Ok(TextTransform::Uppercase)
+    } else if ident.eq_ignore_ascii_case("lowercase") {
+        Ok(TextTransform::Lowercase)
     } else {
         Err(CssParseError)
     }

@@ -8,19 +8,28 @@ use crate::parser::{
     Declaration, PagePseudo, Property, Stylesheet, parse_inline_declarations, parse_stylesheet,
 };
 use crate::selector::Specificity;
-use crate::values::{BorderShorthand, ColorValue, FontSizeValue, Length, LineHeightValue};
-use crate::{BorderSide, BorderStyle, Borders, Color, ComputedStyle, Edges, PageStyle, Pt};
+use crate::values::{
+    BorderShorthand, ColorValue, FontSizeValue, Length, LineHeightValue, MarginLength, SizeLength,
+};
+use crate::{
+    BorderSide, BorderStyle, Borders, Color, ComputedStyle, Edges, PageStyle, Pt, SizeValue,
+};
 
 /// Minimal built-in User-Agent stylesheet providing print-sane HTML defaults.
 const UA_STYLESHEET_CSS: &str = r"
 head, style, script, title, meta, link, template { display: none; }
 html, body, div, p, h1, h2, h3, h4, h5, h6, ul, ol, blockquote, pre, hr,
-section, article, header, footer, main, nav, aside, figure, figcaption,
-thead, tbody, tfoot { display: block; }
+section, article, header, footer, main, nav, aside, figure, figcaption { display: block; }
 li { display: list-item; }
-table { display: table; }
-tr { display: table-row; }
-th, td { display: table-cell; }
+table { display: table; border-spacing: 2px; }
+thead { display: table-header-group; vertical-align: middle; }
+tbody { display: table-row-group; vertical-align: middle; }
+tfoot { display: table-footer-group; vertical-align: middle; }
+tr { display: table-row; vertical-align: middle; }
+th, td { display: table-cell; vertical-align: middle; }
+col { display: table-column; }
+colgroup { display: table-column-group; }
+caption { display: table-caption; text-align: center; }
 span, a, strong, b, em, i, small, code, br, u, s, sub, sup, label { display: inline; }
 body { margin: 0; font-size: 12pt; line-height: 1.4; }
 h1 { font-size: 24pt; font-weight: 700; margin: 12pt 0; break-after: avoid; }
@@ -31,6 +40,7 @@ h5 { font-size: 10pt; font-weight: 700; margin: 4pt 0; break-after: avoid; }
 h6 { font-size: 9pt; font-weight: 700; margin: 4pt 0; break-after: avoid; }
 p { margin: 6pt 0; }
 strong, b, th { font-weight: 700; }
+th { text-align: center; }
 em, i { font-style: italic; }
 small { font-size: 0.833em; }
 code, pre { font-family: monospace; }
@@ -165,6 +175,10 @@ fn inherit_from(parent: &ComputedStyle) -> ComputedStyle {
         font_style: parent.font_style,
         line_height: parent.line_height,
         text_align: parent.text_align,
+        text_transform: parent.text_transform,
+        border_collapse: parent.border_collapse,
+        border_spacing: parent.border_spacing,
+        caption_side: parent.caption_side,
         orphans: parent.orphans,
         widows: parent.widows,
         ..ComputedStyle::default()
@@ -340,7 +354,7 @@ impl PendingBorders {
         let resolve_side = |w: Option<Length>, s: Option<BorderStyle>, c: Option<ColorValue>| {
             let style = s.unwrap_or(BorderStyle::None);
             let width = match style {
-                BorderStyle::None => Pt::ZERO,
+                BorderStyle::None | BorderStyle::Hidden => Pt::ZERO,
                 _ => w.map_or(Pt::from_px(3.0), |len| len.resolve(em, rem, em)),
             };
             let color = match c.unwrap_or(ColorValue::CurrentColor) {
@@ -406,6 +420,13 @@ fn apply_declarations(
     for entry in decls {
         match entry.property.as_ref() {
             Property::Display(d) => computed.display = *d,
+            Property::Width(sz) => {
+                computed.width = match *sz {
+                    SizeLength::Auto => SizeValue::Auto,
+                    SizeLength::Length(Length::Percent(p)) => SizeValue::Percent(p),
+                    SizeLength::Length(len) => SizeValue::Length(len.resolve(em, rem, em)),
+                };
+            }
             Property::Color(_) | Property::FontSize(_) => {}
             Property::BackgroundColor(c) => {
                 computed.background_color = match *c {
@@ -431,18 +452,54 @@ fn apply_declarations(
                 };
             }
             Property::TextAlign(a) => computed.text_align = *a,
+            Property::TextTransform(t) => computed.text_transform = *t,
+            Property::VerticalAlign(v) => computed.vertical_align = *v,
             Property::Margin(b) => {
-                computed.margin = Edges {
-                    top: b.top.resolve(em, rem, em),
-                    right: b.right.resolve(em, rem, em),
-                    bottom: b.bottom.resolve(em, rem, em),
-                    left: b.left.resolve(em, rem, em),
-                };
+                computed.margin.top = resolve_margin_len(b.top, em, rem);
+                computed.margin.bottom = resolve_margin_len(b.bottom, em, rem);
+                match b.right {
+                    MarginLength::Auto => {
+                        computed.margin.right = Pt::ZERO;
+                        computed.margin_right_auto = true;
+                    }
+                    MarginLength::Length(l) => {
+                        computed.margin.right = l.resolve(em, rem, em);
+                        computed.margin_right_auto = false;
+                    }
+                }
+                match b.left {
+                    MarginLength::Auto => {
+                        computed.margin.left = Pt::ZERO;
+                        computed.margin_left_auto = true;
+                    }
+                    MarginLength::Length(l) => {
+                        computed.margin.left = l.resolve(em, rem, em);
+                        computed.margin_left_auto = false;
+                    }
+                }
             }
-            Property::MarginTop(l) => computed.margin.top = l.resolve(em, rem, em),
-            Property::MarginRight(l) => computed.margin.right = l.resolve(em, rem, em),
-            Property::MarginBottom(l) => computed.margin.bottom = l.resolve(em, rem, em),
-            Property::MarginLeft(l) => computed.margin.left = l.resolve(em, rem, em),
+            Property::MarginTop(l) => computed.margin.top = resolve_margin_len(*l, em, rem),
+            Property::MarginRight(l) => match *l {
+                MarginLength::Auto => {
+                    computed.margin.right = Pt::ZERO;
+                    computed.margin_right_auto = true;
+                }
+                MarginLength::Length(len) => {
+                    computed.margin.right = len.resolve(em, rem, em);
+                    computed.margin_right_auto = false;
+                }
+            },
+            Property::MarginBottom(l) => computed.margin.bottom = resolve_margin_len(*l, em, rem),
+            Property::MarginLeft(l) => match *l {
+                MarginLength::Auto => {
+                    computed.margin.left = Pt::ZERO;
+                    computed.margin_left_auto = true;
+                }
+                MarginLength::Length(len) => {
+                    computed.margin.left = len.resolve(em, rem, em);
+                    computed.margin_left_auto = false;
+                }
+            },
             Property::Padding(b) => {
                 computed.padding = Edges {
                     top: b.top.resolve(em, rem, em),
@@ -495,6 +552,12 @@ fn apply_declarations(
             Property::BorderRightColor(c) => pending_borders.right_color = Some(*c),
             Property::BorderBottomColor(c) => pending_borders.bottom_color = Some(*c),
             Property::BorderLeftColor(c) => pending_borders.left_color = Some(*c),
+            Property::BorderCollapse(bc) => computed.border_collapse = *bc,
+            Property::BorderSpacing(h, v) => {
+                computed.border_spacing = (h.resolve(em, rem, em), v.resolve(em, rem, em));
+            }
+            Property::TableLayout(tl) => computed.table_layout = *tl,
+            Property::CaptionSide(cs) => computed.caption_side = *cs,
             Property::BreakBefore(r) => computed.break_before = *r,
             Property::BreakAfter(r) => computed.break_after = *r,
             Property::BreakInside(r) => computed.break_inside = *r,
@@ -504,6 +567,13 @@ fn apply_declarations(
     }
 
     computed.borders = pending_borders.resolve(current_color, em, rem);
+}
+
+fn resolve_margin_len(ml: MarginLength, em: Pt, rem: Pt) -> Pt {
+    match ml {
+        MarginLength::Auto => Pt::ZERO,
+        MarginLength::Length(len) => len.resolve(em, rem, em),
+    }
 }
 
 #[cfg(test)]
@@ -583,5 +653,62 @@ mod tests {
         assert_eq!(span_style.color, Color::rgb(255, 0, 0));
         assert_eq!(span_style.margin, Edges::default());
         assert_eq!(span_style.text_align, TextAlign::Left);
+    }
+
+    #[test]
+    fn cascades_table_properties_width_and_auto_margins() {
+        let html = r#"
+            <style>
+              table { width: 42%; margin-left: auto; border-collapse: collapse; table-layout: fixed; caption-side: bottom; }
+              td { border-bottom: hidden; vertical-align: bottom; }
+              th { text-transform: uppercase; }
+              table.sep { border-collapse: separate; border-spacing: 4pt 8pt; }
+            </style>
+            <table>
+              <caption>Summary</caption>
+              <thead><tr><th>Item</th></tr></thead>
+              <tbody><tr><td>Val</td></tr></tbody>
+            </table>
+            <table class="sep"><tr><td>A</td></tr></table>
+        "#;
+
+        let doc = Document::parse_html(html).unwrap();
+        let mut sheet = Stylesheet::default();
+        for css in doc.style_sheets() {
+            crate::parser::parse_stylesheet_into(&css, &mut sheet);
+        }
+        let tree = resolve_styles(&doc, &sheet, PageStyle::default());
+
+        let tables: Vec<NodeId> = doc
+            .descendants(doc.root())
+            .filter(|&id| doc.element(id).is_some_and(|e| e.tag == "table"))
+            .collect();
+        let t1 = tree.get(tables[0]);
+        assert_eq!(t1.width, SizeValue::Percent(42.0));
+        assert!(t1.margin_left_auto);
+        assert!(!t1.margin_right_auto);
+        assert_eq!(t1.border_collapse, crate::BorderCollapse::Collapse);
+        assert_eq!(t1.table_layout, crate::TableLayout::Fixed);
+        assert_eq!(t1.caption_side, crate::CaptionSide::Bottom);
+
+        let thead = doc
+            .descendants(tables[0])
+            .find(|&id| doc.element(id).is_some_and(|e| e.tag == "thead"))
+            .unwrap();
+        assert_eq!(tree.get(thead).display, Display::TableHeaderGroup);
+
+        let td = doc
+            .descendants(tables[0])
+            .find(|&id| doc.element(id).is_some_and(|e| e.tag == "td"))
+            .unwrap();
+        // `border-collapse` is inherited from `table`.
+        assert_eq!(tree.get(td).border_collapse, crate::BorderCollapse::Collapse);
+        assert_eq!(tree.get(td).borders.bottom.style, BorderStyle::Hidden);
+        assert_eq!(tree.get(td).vertical_align, crate::VerticalAlign::Bottom);
+
+        let t2 = tree.get(tables[1]);
+        assert_eq!(t2.border_collapse, crate::BorderCollapse::Separate);
+        assert!((t2.border_spacing.0.raw() - 4.0).abs() < 0.01);
+        assert!((t2.border_spacing.1.raw() - 8.0).abs() < 0.01);
     }
 }
