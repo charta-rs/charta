@@ -192,9 +192,15 @@ impl TreeSink for ArenaSink {
         let mut state = self.state.borrow_mut();
         let converted_attrs = attrs
             .into_iter()
-            .map(|a| Attribute {
-                name: a.name.local.to_string(),
-                value: a.value.to_string(),
+            .map(|a| {
+                let attr_name = match &a.name.prefix {
+                    Some(prefix) if !prefix.is_empty() => format!("{prefix}:{}", a.name.local),
+                    _ => a.name.local.to_string(),
+                };
+                Attribute {
+                    name: attr_name,
+                    value: a.value.to_string(),
+                }
             })
             .collect();
         let tag = name.local.to_string();

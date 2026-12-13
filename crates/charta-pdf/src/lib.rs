@@ -6,19 +6,21 @@
 
 use std::collections::HashMap;
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
-use charta_css::{BorderStyle, Color};
-use charta_layout::{FontRef, ShapedGlyph};
+use charta_css::{BorderStyle, Color, CornerRadii};
+use charta_layout::{FontRef, ImageSource, Rect, ShapedGlyph};
 use charta_paint::{DrawCommand, PageDisplayList};
 use krilla::color::rgb;
-use krilla::geom::{PathBuilder, Point, Rect as KrillaRect};
+use krilla::geom::{Path, PathBuilder, Point, Rect as KrillaRect, Size as KrillaSize, Transform};
+use krilla::image::Image as KrillaImage;
 use krilla::num::NormalizedF32;
 use krilla::page::PageSettings;
 use krilla::paint::{Fill, FillRule, LineCap, LineJoin, Stroke, StrokeDash};
 use krilla::surface::Location;
 use krilla::text::{Font, Glyph, GlyphId, Tag};
 use krilla::{Data, Document, SerializeSettings};
+use krilla_svg::{SurfaceExt, SvgSettings};
 use thiserror::Error;
 
 /// Errors emitted while serializing PDF bytes.
@@ -82,6 +84,7 @@ impl Glyph for PdfGlyph<'_> {
 /// # Errors
 /// Returns [`PdfError`] if `pages` is empty, a page has non-positive dimensions,
 /// a font cannot be parsed, or `krilla` serialization fails.
+#[allow(clippy::too_many_lines)]
 pub fn emit_pdf(pages: &[PageDisplayList]) -> Result<Vec<u8>, PdfError> {
     if pages.is_empty() {
         return Err(PdfError::EmptyDocument);
@@ -129,6 +132,35 @@ pub fn emit_pdf(pages: &[PageDisplayList]) -> Result<Vec<u8>, PdfError> {
                     if let Some(path) = pb.finish() {
                         surface.set_fill(Some(make_fill(*color)));
                         surface.set_stroke(None);
+                        surface.draw_path(&path);
+                    }
+                }
+                DrawCommand::FillRoundedRect { rect, radii, color } => {
+                    if color.a == 0 {
+                        continue;
+                    }
+                    if let Some(path) = build_rounded_rect_path(*rect, *radii) {
+                        surface.set_fill(Some(make_fill(*color)));
+                        surface.set_stroke(None);
+                        surface.draw_path(&path);
+                    }
+                }
+                DrawCommand::StrokeRoundedRect {
+                    rect,
+                    radii,
+                    width,
+                    style,
+                    color,
+                } => {
+                    if color.a == 0
+                        || width.raw() <= 0.0
+                        || matches!(*style, BorderStyle::None | BorderStyle::Hidden)
+                    {
+                        continue;
+                    }
+                    if let Some(path) = build_rounded_rect_path(*rect, *radii) {
+                        surface.set_fill(None);
+                        surface.set_stroke(Some(make_stroke(*color, width.raw(), *style)));
                         surface.draw_path(&path);
                     }
                 }
@@ -180,6 +212,66 @@ pub fn emit_pdf(pages: &[PageDisplayList]) -> Result<Vec<u8>, PdfError> {
                         false,
                     );
                 }
+                DrawCommand::DrawImage {
+                    rect,
+                    clip_rect,
+                    source,
+                } => {
+                    let Some(size) = KrillaSize::from_wh(rect.width.raw(), rect.height.raw()) else {
+                        continue;
+                    };
+
+                    let mut pushed_clip = false;
+                    if let Some(clip) = clip_rect
+                        && let Some(kclip) = KrillaRect::from_xywh(
+                            clip.x.raw(),
+                            clip.y.raw(),
+                            clip.width.raw(),
+                            clip.height.raw(),
+                        )
+                    {
+                        let mut pb = PathBuilder::new();
+                        pb.push_rect(kclip);
+                        if let Some(clip_path) = pb.finish() {
+                            surface.push_clip_path(&clip_path, &FillRule::NonZero);
+                            pushed_clip = true;
+                        }
+                    }
+
+                    let translate = Transform::from_translate(rect.x.raw(), rect.y.raw());
+                    surface.push_transform(&translate);
+
+                    match source {
+                        ImageSource::Png(bytes) => {
+                            if let Ok(image) =
+                                KrillaImage::from_png(Data::from(Arc::clone(bytes)), true)
+                            {
+                                surface.draw_image(image, size);
+                            }
+                        }
+                        ImageSource::Jpeg(bytes) => {
+                            if let Ok(image) =
+                                KrillaImage::from_jpeg(Data::from(Arc::clone(bytes)), true)
+                            {
+                                surface.draw_image(image, size);
+                            }
+                        }
+                        ImageSource::Svg(bytes) => {
+                            let opts = usvg::Options {
+                                fontdb: Arc::clone(shared_svg_fontdb()),
+                                ..usvg::Options::default()
+                            };
+                            if let Ok(tree) = usvg::Tree::from_data(bytes, &opts) {
+                                let _ = surface.draw_svg(&tree, size, SvgSettings::default());
+                            }
+                        }
+                    }
+
+                    surface.pop();
+                    if pushed_clip {
+                        surface.pop();
+                    }
+                }
             }
         }
 
@@ -224,6 +316,85 @@ fn resolve_krilla_font(
 
     cache.insert(key, font.clone());
     Ok(font)
+}
+
+fn shared_svg_fontdb() -> &'static Arc<usvg::fontdb::Database> {
+    static FONTDB: OnceLock<Arc<usvg::fontdb::Database>> = OnceLock::new();
+    FONTDB.get_or_init(|| {
+        let mut db = usvg::fontdb::Database::new();
+        db.load_system_fonts();
+        Arc::new(db)
+    })
+}
+
+/// Builds a CSS rounded-rectangle path using cubic Bezier quarter-circle arcs,
+/// clamping corner radii per CSS Backgrounds & Borders Level 3 §5.5.
+fn build_rounded_rect_path(rect: Rect, radii: CornerRadii) -> Option<Path> {
+    const KAPPA: f32 = 0.552_284_8;
+
+    let x = rect.x.raw();
+    let y = rect.y.raw();
+    let w = rect.width.raw();
+    let h = rect.height.raw();
+    if w <= 0.0 || h <= 0.0 {
+        return None;
+    }
+
+    let mut tl = radii.top_left.raw().max(0.0);
+    let mut tr = radii.top_right.raw().max(0.0);
+    let mut br = radii.bottom_right.raw().max(0.0);
+    let mut bl = radii.bottom_left.raw().max(0.0);
+
+    // Scale down proportionally if adjacent corner radii exceed box dimensions.
+    let mut scale = 1.0_f32;
+    if tl + tr > w && (tl + tr) > 0.0 {
+        scale = scale.min(w / (tl + tr));
+    }
+    if bl + br > w && (bl + br) > 0.0 {
+        scale = scale.min(w / (bl + br));
+    }
+    if tl + bl > h && (tl + bl) > 0.0 {
+        scale = scale.min(h / (tl + bl));
+    }
+    if tr + br > h && (tr + br) > 0.0 {
+        scale = scale.min(h / (tr + br));
+    }
+    tl *= scale;
+    tr *= scale;
+    br *= scale;
+    bl *= scale;
+
+    let mut pb = PathBuilder::new();
+    pb.move_to(x + tl, y);
+    pb.line_to(x + w - tr, y);
+    if tr > 0.0 {
+        let ctrl = tr * KAPPA;
+        pb.cubic_to(x + w - tr + ctrl, y, x + w, y + tr - ctrl, x + w, y + tr);
+    }
+    pb.line_to(x + w, y + h - br);
+    if br > 0.0 {
+        let ctrl = br * KAPPA;
+        pb.cubic_to(
+            x + w,
+            y + h - br + ctrl,
+            x + w - br + ctrl,
+            y + h,
+            x + w - br,
+            y + h,
+        );
+    }
+    pb.line_to(x + bl, y + h);
+    if bl > 0.0 {
+        let ctrl = bl * KAPPA;
+        pb.cubic_to(x + bl - ctrl, y + h, x, y + h - bl + ctrl, x, y + h - bl);
+    }
+    pb.line_to(x, y + tl);
+    if tl > 0.0 {
+        let ctrl = tl * KAPPA;
+        pb.cubic_to(x, y + tl - ctrl, x + tl - ctrl, y, x + tl, y);
+    }
+    pb.close();
+    pb.finish()
 }
 
 fn make_fill(color: Color) -> Fill {
@@ -286,6 +457,40 @@ mod tests {
                         height: Pt(40.0),
                     },
                     color: Color::rgb(37, 99, 235),
+                },
+                DrawCommand::FillRoundedRect {
+                    rect: Rect {
+                        x: Pt(36.0),
+                        y: Pt(110.0),
+                        width: Pt(120.0),
+                        height: Pt(32.0),
+                    },
+                    radii: CornerRadii::uniform(Pt(6.0)),
+                    color: Color::rgb(241, 245, 249),
+                },
+                DrawCommand::StrokeRoundedRect {
+                    rect: Rect {
+                        x: Pt(36.5),
+                        y: Pt(110.5),
+                        width: Pt(119.0),
+                        height: Pt(31.0),
+                    },
+                    radii: CornerRadii::uniform(Pt(5.5)),
+                    width: Pt(1.0),
+                    style: BorderStyle::Solid,
+                    color: Color::rgb(148, 163, 184),
+                },
+                DrawCommand::DrawImage {
+                    rect: Rect {
+                        x: Pt(36.0),
+                        y: Pt(160.0),
+                        width: Pt(120.0),
+                        height: Pt(60.0),
+                    },
+                    clip_rect: None,
+                    source: ImageSource::Svg(Arc::new(
+                        br##"<svg xmlns="http://www.w3.org/2000/svg" width="120" height="60" viewBox="0 0 120 60"><rect x="4" y="4" width="112" height="52" rx="6" fill="#2563eb"/></svg>"##.to_vec(),
+                    )),
                 },
                 DrawCommand::StrokeLine {
                     x1: Pt(36.0),

@@ -175,6 +175,7 @@ fn make_text_style<'a>(
             CssFontStyle::Oblique => ParleyFontStyle::Oblique(None),
         },
         line_height: LineHeight::FontSizeRelative(style.line_height.max(0.5)),
+        letter_spacing: style.letter_spacing.raw(),
         brush: TextBrush(style.color),
         white_space_collapse: if preserve_whitespace {
             WhiteSpaceCollapse::Preserve

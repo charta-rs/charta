@@ -9,10 +9,12 @@ use crate::parser::{
 };
 use crate::selector::Specificity;
 use crate::values::{
-    BorderShorthand, ColorValue, FontSizeValue, Length, LineHeightValue, MarginLength, SizeLength,
+    BorderShorthand, ColorValue, FontSizeValue, Length, LineHeightValue, MarginLength,
+    RawGridTrackBreadth, RawGridTrackEntry, RawGridTrackSize, SizeLength,
 };
 use crate::{
-    BorderSide, BorderStyle, Borders, Color, ComputedStyle, Edges, PageStyle, Pt, SizeValue,
+    BorderSide, BorderStyle, Borders, Color, ComputedStyle, CornerRadii, Edges, GridTrackBreadth,
+    GridTrackEntry, GridTrackSize, PageStyle, Pt, SizeValue,
 };
 
 /// Minimal built-in User-Agent stylesheet providing print-sane HTML defaults.
@@ -30,6 +32,7 @@ th, td { display: table-cell; vertical-align: middle; }
 col { display: table-column; }
 colgroup { display: table-column-group; }
 caption { display: table-caption; text-align: center; }
+img, svg { display: inline-block; }
 span, a, strong, b, em, i, small, code, br, u, s, sub, sup, label { display: inline; }
 body { margin: 0; font-size: 12pt; line-height: 1.4; }
 h1 { font-size: 24pt; font-weight: 700; margin: 12pt 0; break-after: avoid; }
@@ -174,6 +177,7 @@ fn inherit_from(parent: &ComputedStyle) -> ComputedStyle {
         font_weight: parent.font_weight,
         font_style: parent.font_style,
         line_height: parent.line_height,
+        letter_spacing: parent.letter_spacing,
         text_align: parent.text_align,
         text_transform: parent.text_transform,
         border_collapse: parent.border_collapse,
@@ -420,13 +424,14 @@ fn apply_declarations(
     for entry in decls {
         match entry.property.as_ref() {
             Property::Display(d) => computed.display = *d,
-            Property::Width(sz) => {
-                computed.width = match *sz {
-                    SizeLength::Auto => SizeValue::Auto,
-                    SizeLength::Length(Length::Percent(p)) => SizeValue::Percent(p),
-                    SizeLength::Length(len) => SizeValue::Length(len.resolve(em, rem, em)),
-                };
-            }
+            Property::BoxSizing(bs) => computed.box_sizing = *bs,
+            Property::Width(sz) => computed.width = resolve_size_len(*sz, em, rem),
+            Property::Height(sz) => computed.height = resolve_size_len(*sz, em, rem),
+            Property::MinWidth(sz) => computed.min_width = resolve_size_len(*sz, em, rem),
+            Property::MaxWidth(sz) => computed.max_width = resolve_size_len(*sz, em, rem),
+            Property::MinHeight(sz) => computed.min_height = resolve_size_len(*sz, em, rem),
+            Property::MaxHeight(sz) => computed.max_height = resolve_size_len(*sz, em, rem),
+            Property::AspectRatio(ar) => computed.aspect_ratio = *ar,
             Property::Color(_) | Property::FontSize(_) => {}
             Property::BackgroundColor(c) => {
                 computed.background_color = match *c {
@@ -451,12 +456,31 @@ fn apply_declarations(
                     }
                 };
             }
+            Property::LetterSpacing(len) => computed.letter_spacing = len.resolve(em, rem, em),
             Property::TextAlign(a) => computed.text_align = *a,
             Property::TextTransform(t) => computed.text_transform = *t,
             Property::VerticalAlign(v) => computed.vertical_align = *v,
             Property::Margin(b) => {
-                computed.margin.top = resolve_margin_len(b.top, em, rem);
-                computed.margin.bottom = resolve_margin_len(b.bottom, em, rem);
+                match b.top {
+                    MarginLength::Auto => {
+                        computed.margin.top = Pt::ZERO;
+                        computed.margin_top_auto = true;
+                    }
+                    MarginLength::Length(l) => {
+                        computed.margin.top = l.resolve(em, rem, em);
+                        computed.margin_top_auto = false;
+                    }
+                }
+                match b.bottom {
+                    MarginLength::Auto => {
+                        computed.margin.bottom = Pt::ZERO;
+                        computed.margin_bottom_auto = true;
+                    }
+                    MarginLength::Length(l) => {
+                        computed.margin.bottom = l.resolve(em, rem, em);
+                        computed.margin_bottom_auto = false;
+                    }
+                }
                 match b.right {
                     MarginLength::Auto => {
                         computed.margin.right = Pt::ZERO;
@@ -478,7 +502,16 @@ fn apply_declarations(
                     }
                 }
             }
-            Property::MarginTop(l) => computed.margin.top = resolve_margin_len(*l, em, rem),
+            Property::MarginTop(l) => match *l {
+                MarginLength::Auto => {
+                    computed.margin.top = Pt::ZERO;
+                    computed.margin_top_auto = true;
+                }
+                MarginLength::Length(len) => {
+                    computed.margin.top = len.resolve(em, rem, em);
+                    computed.margin_top_auto = false;
+                }
+            },
             Property::MarginRight(l) => match *l {
                 MarginLength::Auto => {
                     computed.margin.right = Pt::ZERO;
@@ -489,7 +522,16 @@ fn apply_declarations(
                     computed.margin_right_auto = false;
                 }
             },
-            Property::MarginBottom(l) => computed.margin.bottom = resolve_margin_len(*l, em, rem),
+            Property::MarginBottom(l) => match *l {
+                MarginLength::Auto => {
+                    computed.margin.bottom = Pt::ZERO;
+                    computed.margin_bottom_auto = true;
+                }
+                MarginLength::Length(len) => {
+                    computed.margin.bottom = len.resolve(em, rem, em);
+                    computed.margin_bottom_auto = false;
+                }
+            },
             Property::MarginLeft(l) => match *l {
                 MarginLength::Auto => {
                     computed.margin.left = Pt::ZERO;
@@ -552,12 +594,101 @@ fn apply_declarations(
             Property::BorderRightColor(c) => pending_borders.right_color = Some(*c),
             Property::BorderBottomColor(c) => pending_borders.bottom_color = Some(*c),
             Property::BorderLeftColor(c) => pending_borders.left_color = Some(*c),
+            Property::BorderRadius(r) => {
+                computed.border_radius = CornerRadii {
+                    top_left: Pt(r.top_left.resolve(em, rem, em).raw().max(0.0)),
+                    top_right: Pt(r.top_right.resolve(em, rem, em).raw().max(0.0)),
+                    bottom_right: Pt(r.bottom_right.resolve(em, rem, em).raw().max(0.0)),
+                    bottom_left: Pt(r.bottom_left.resolve(em, rem, em).raw().max(0.0)),
+                };
+            }
+            Property::BorderTopLeftRadius(l) => {
+                computed.border_radius.top_left = Pt(l.resolve(em, rem, em).raw().max(0.0));
+            }
+            Property::BorderTopRightRadius(l) => {
+                computed.border_radius.top_right = Pt(l.resolve(em, rem, em).raw().max(0.0));
+            }
+            Property::BorderBottomRightRadius(l) => {
+                computed.border_radius.bottom_right = Pt(l.resolve(em, rem, em).raw().max(0.0));
+            }
+            Property::BorderBottomLeftRadius(l) => {
+                computed.border_radius.bottom_left = Pt(l.resolve(em, rem, em).raw().max(0.0));
+            }
             Property::BorderCollapse(bc) => computed.border_collapse = *bc,
             Property::BorderSpacing(h, v) => {
                 computed.border_spacing = (h.resolve(em, rem, em), v.resolve(em, rem, em));
             }
             Property::TableLayout(tl) => computed.table_layout = *tl,
             Property::CaptionSide(cs) => computed.caption_side = *cs,
+            Property::FlexDirection(d) => computed.flex_direction = *d,
+            Property::FlexWrap(w) => computed.flex_wrap = *w,
+            Property::FlexFlow(d, w) => {
+                if let Some(dir) = d {
+                    computed.flex_direction = *dir;
+                }
+                if let Some(wrap) = w {
+                    computed.flex_wrap = *wrap;
+                }
+            }
+            Property::FlexGrow(g) => computed.flex_grow = *g,
+            Property::FlexShrink(s) => computed.flex_shrink = *s,
+            Property::FlexBasis(b) => computed.flex_basis = resolve_size_len(*b, em, rem),
+            Property::Flex(sh) => {
+                computed.flex_grow = sh.grow;
+                computed.flex_shrink = sh.shrink;
+                computed.flex_basis = resolve_size_len(sh.basis, em, rem);
+            }
+            Property::JustifyContent(jc) => computed.justify_content = *jc,
+            Property::AlignItems(ai) => computed.align_items = *ai,
+            Property::AlignSelf(aself) => computed.align_self = *aself,
+            Property::AlignContent(ac) => computed.align_content = *ac,
+            Property::JustifyItems(ji) => computed.justify_items = *ji,
+            Property::JustifySelf(js) => computed.justify_self = *js,
+            Property::Gap(g) => {
+                computed.row_gap = resolve_gap_len(g.row, em, rem);
+                computed.column_gap = resolve_gap_len(g.column, em, rem);
+            }
+            Property::RowGap(l) => computed.row_gap = resolve_gap_len(*l, em, rem),
+            Property::ColumnGap(l) => computed.column_gap = resolve_gap_len(*l, em, rem),
+            Property::Order(o) => computed.order = *o,
+            Property::GridTemplateColumns(entries) => {
+                computed.grid_template_columns = entries
+                    .iter()
+                    .map(|e| resolve_grid_track_entry(e, em, rem))
+                    .collect();
+            }
+            Property::GridTemplateRows(entries) => {
+                computed.grid_template_rows = entries
+                    .iter()
+                    .map(|e| resolve_grid_track_entry(e, em, rem))
+                    .collect();
+            }
+            Property::GridAutoColumns(tracks) => {
+                computed.grid_auto_columns = tracks
+                    .iter()
+                    .map(|t| resolve_grid_track_size(*t, em, rem))
+                    .collect();
+            }
+            Property::GridAutoRows(tracks) => {
+                computed.grid_auto_rows = tracks
+                    .iter()
+                    .map(|t| resolve_grid_track_size(*t, em, rem))
+                    .collect();
+            }
+            Property::GridAutoFlow(flow) => computed.grid_auto_flow = *flow,
+            Property::GridColumn(s, e) => {
+                computed.grid_column_start = *s;
+                computed.grid_column_end = *e;
+            }
+            Property::GridColumnStart(s) => computed.grid_column_start = *s,
+            Property::GridColumnEnd(e) => computed.grid_column_end = *e,
+            Property::GridRow(s, e) => {
+                computed.grid_row_start = *s;
+                computed.grid_row_end = *e;
+            }
+            Property::GridRowStart(s) => computed.grid_row_start = *s,
+            Property::GridRowEnd(e) => computed.grid_row_end = *e,
+            Property::ObjectFit(of) => computed.object_fit = *of,
             Property::BreakBefore(r) => computed.break_before = *r,
             Property::BreakAfter(r) => computed.break_after = *r,
             Property::BreakInside(r) => computed.break_inside = *r,
@@ -569,10 +700,56 @@ fn apply_declarations(
     computed.borders = pending_borders.resolve(current_color, em, rem);
 }
 
-fn resolve_margin_len(ml: MarginLength, em: Pt, rem: Pt) -> Pt {
-    match ml {
-        MarginLength::Auto => Pt::ZERO,
-        MarginLength::Length(len) => len.resolve(em, rem, em),
+fn resolve_size_len(sz: SizeLength, em: Pt, rem: Pt) -> SizeValue {
+    match sz {
+        SizeLength::Auto => SizeValue::Auto,
+        SizeLength::Length(Length::Percent(p)) => SizeValue::Percent(p),
+        SizeLength::Length(len) => SizeValue::Length(len.resolve(em, rem, em)),
+    }
+}
+
+fn resolve_gap_len(len: Length, em: Pt, rem: Pt) -> SizeValue {
+    match len {
+        Length::Percent(p) => SizeValue::Percent(p),
+        other => SizeValue::Length(Pt(other.resolve(em, rem, em).raw().max(0.0))),
+    }
+}
+
+fn resolve_grid_breadth(b: RawGridTrackBreadth, em: Pt, rem: Pt) -> GridTrackBreadth {
+    match b {
+        RawGridTrackBreadth::Auto => GridTrackBreadth::Auto,
+        RawGridTrackBreadth::MinContent => GridTrackBreadth::MinContent,
+        RawGridTrackBreadth::MaxContent => GridTrackBreadth::MaxContent,
+        RawGridTrackBreadth::Fr(fr) => GridTrackBreadth::Fr(fr),
+        RawGridTrackBreadth::Length(Length::Percent(p)) => GridTrackBreadth::Percent(p),
+        RawGridTrackBreadth::Length(len) => {
+            GridTrackBreadth::Length(Pt(len.resolve(em, rem, em).raw().max(0.0)))
+        }
+    }
+}
+
+fn resolve_grid_track_size(sz: RawGridTrackSize, em: Pt, rem: Pt) -> GridTrackSize {
+    match sz {
+        RawGridTrackSize::Single(b) => GridTrackSize::Single(resolve_grid_breadth(b, em, rem)),
+        RawGridTrackSize::MinMax(min_b, max_b) => GridTrackSize::MinMax(
+            resolve_grid_breadth(min_b, em, rem),
+            resolve_grid_breadth(max_b, em, rem),
+        ),
+    }
+}
+
+fn resolve_grid_track_entry(entry: &RawGridTrackEntry, em: Pt, rem: Pt) -> GridTrackEntry {
+    match entry {
+        RawGridTrackEntry::Single(sz) => {
+            GridTrackEntry::Single(resolve_grid_track_size(*sz, em, rem))
+        }
+        RawGridTrackEntry::Repeat(count, tracks) => GridTrackEntry::Repeat(
+            *count,
+            tracks
+                .iter()
+                .map(|t| resolve_grid_track_size(*t, em, rem))
+                .collect(),
+        ),
     }
 }
 
@@ -710,5 +887,79 @@ mod tests {
         assert_eq!(t2.border_collapse, crate::BorderCollapse::Separate);
         assert!((t2.border_spacing.0.raw() - 4.0).abs() < 0.01);
         assert!((t2.border_spacing.1.raw() - 8.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn cascades_flex_grid_sizing_and_border_radius_properties() {
+        let html = r#"
+            <style>
+              .flex { display: flex; flex-flow: row wrap; justify-content: space-between; align-items: center; gap: 6pt 12pt; border-radius: 6pt; }
+              .item { flex: 1; order: -1; box-sizing: border-box; max-width: 50%; }
+              .grid { display: grid; grid-template-columns: 100pt repeat(2, minmax(40pt, 1fr)); grid-auto-flow: row dense; }
+              .span { grid-column: 1 / span 2; grid-row: 2; }
+              img { object-fit: cover; aspect-ratio: 16 / 9; }
+            </style>
+            <div class="flex"><div class="item">A</div></div>
+            <div class="grid"><div class="span">B</div><img src="x.png" /></div>
+        "#;
+
+        let doc = Document::parse_html(html).unwrap();
+        let mut sheet = Stylesheet::default();
+        for css in doc.style_sheets() {
+            crate::parser::parse_stylesheet_into(&css, &mut sheet);
+        }
+        let tree = resolve_styles(&doc, &sheet, PageStyle::default());
+
+        let flex_id = doc
+            .descendants(doc.root())
+            .find(|&id| doc.element(id).is_some_and(|e| e.has_class("flex")))
+            .unwrap();
+        let fs = tree.get(flex_id);
+        assert_eq!(fs.display, Display::Flex);
+        assert_eq!(fs.flex_direction, crate::FlexDirection::Row);
+        assert_eq!(fs.flex_wrap, crate::FlexWrap::Wrap);
+        assert_eq!(fs.justify_content, crate::JustifyContent::SpaceBetween);
+        assert_eq!(fs.align_items, crate::AlignItems::Center);
+        assert_eq!(fs.row_gap, SizeValue::Length(Pt(6.0)));
+        assert_eq!(fs.column_gap, SizeValue::Length(Pt(12.0)));
+        assert_eq!(fs.border_radius, CornerRadii::uniform(Pt(6.0)));
+
+        let item_id = doc
+            .descendants(doc.root())
+            .find(|&id| doc.element(id).is_some_and(|e| e.has_class("item")))
+            .unwrap();
+        let is = tree.get(item_id);
+        assert!((is.flex_grow - 1.0).abs() < 1e-4);
+        assert!((is.flex_shrink - 1.0).abs() < 1e-4);
+        assert_eq!(is.flex_basis, SizeValue::Length(Pt::ZERO));
+        assert_eq!(is.order, -1);
+        assert_eq!(is.box_sizing, crate::BoxSizing::BorderBox);
+        assert_eq!(is.max_width, SizeValue::Percent(50.0));
+
+        let grid_id = doc
+            .descendants(doc.root())
+            .find(|&id| doc.element(id).is_some_and(|e| e.has_class("grid")))
+            .unwrap();
+        let gs = tree.get(grid_id);
+        assert_eq!(gs.display, Display::Grid);
+        assert_eq!(gs.grid_template_columns.len(), 2);
+        assert_eq!(gs.grid_auto_flow, crate::GridAutoFlow::RowDense);
+
+        let span_id = doc
+            .descendants(doc.root())
+            .find(|&id| doc.element(id).is_some_and(|e| e.has_class("span")))
+            .unwrap();
+        let ss = tree.get(span_id);
+        assert_eq!(ss.grid_column_start, crate::GridLinePlacement::Line(1));
+        assert_eq!(ss.grid_column_end, crate::GridLinePlacement::Span(2));
+        assert_eq!(ss.grid_row_start, crate::GridLinePlacement::Line(2));
+
+        let img_id = doc
+            .descendants(doc.root())
+            .find(|&id| doc.element(id).is_some_and(|e| e.tag == "img"))
+            .unwrap();
+        let ims = tree.get(img_id);
+        assert_eq!(ims.object_fit, crate::ObjectFit::Cover);
+        assert!((ims.aspect_ratio.unwrap() - (16.0 / 9.0)).abs() < 1e-4);
     }
 }

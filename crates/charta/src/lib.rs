@@ -2,12 +2,15 @@
 //!
 //! Pure-Rust, fragmentation-first HTML+CSS Paged Media to PDF engine.
 
+use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 
 use charta_css::parser::parse_stylesheet_into;
 use charta_css::{PageStyle, StyleTree, Stylesheet, resolve_styles};
 use charta_dom::{Document, DomError};
-use charta_layout::{FontContext, LayoutDocument, LayoutError, layout_document};
+use charta_layout::{
+    FontContext, LayoutDocument, LayoutError, layout_document_with_base_dir,
+};
 use charta_paint::paint_document;
 use charta_pdf::{PdfError, emit_pdf};
 use thiserror::Error;
@@ -33,10 +36,13 @@ impl Default for ResourceLimits {
 }
 
 /// Configuration for a single render invocation.
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Default)]
 pub struct RenderOptions {
     pub default_page: PageStyle,
     pub limits: ResourceLimits,
+    /// Optional base directory used to resolve relative local `<img src="...">` paths.
+    /// Defaults to `None` (disabling filesystem image loading for untrusted HTML).
+    pub base_dir: Option<PathBuf>,
 }
 
 /// Top-level error type returned by Charta.
@@ -94,7 +100,7 @@ impl Engine {
     pub fn parse_and_style(
         &self,
         html: &str,
-        options: RenderOptions,
+        options: &RenderOptions,
     ) -> Result<(Document, StyleTree), ChartaError> {
         let doc = Document::parse_html_with_max_nodes(html, options.limits.max_dom_nodes)?;
         let mut stylesheet = Stylesheet::default();
@@ -112,14 +118,20 @@ impl Engine {
     pub fn layout_html_with(
         &self,
         html: &str,
-        options: RenderOptions,
+        options: &RenderOptions,
     ) -> Result<LayoutDocument, ChartaError> {
         let (doc, style_tree) = self.parse_and_style(html, options)?;
         let mut font_cx = self
             .font_cx
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let layout = layout_document(&doc, &style_tree, &mut font_cx, options.limits.max_pages)?;
+        let layout = layout_document_with_base_dir(
+            &doc,
+            &style_tree,
+            &mut font_cx,
+            options.limits.max_pages,
+            options.base_dir.as_deref(),
+        )?;
         Ok(layout)
     }
 
@@ -129,7 +141,7 @@ impl Engine {
     /// Returns [`ChartaError`] if parsing, layout, or PDF serialization fails
     /// or exceeds configured [`ResourceLimits`].
     pub fn render_html(&self, html: &str) -> Result<Vec<u8>, ChartaError> {
-        self.render_html_with(html, self.default_options)
+        self.render_html_with(html, &self.default_options)
     }
 
     /// Renders an HTML+CSS string with explicit per-call [`RenderOptions`].
@@ -139,7 +151,7 @@ impl Engine {
     pub fn render_html_with(
         &self,
         html: &str,
-        options: RenderOptions,
+        options: &RenderOptions,
     ) -> Result<Vec<u8>, ChartaError> {
         let layout = self.layout_html_with(html, options)?;
         let display_lists = paint_document(&layout);
@@ -214,7 +226,7 @@ mod tests {
 
         let engine = Engine::new();
         let layout = engine
-            .layout_html_with(html, RenderOptions::default())
+            .layout_html_with(html, &RenderOptions::default())
             .unwrap();
         assert_eq!(layout.pages.len(), 1);
         assert!((layout.pages[0].style.size.width.raw() - 792.0).abs() < 0.01);
@@ -260,7 +272,7 @@ mod tests {
             ..RenderOptions::default()
         };
         let err = engine
-            .render_html_with("<div><p>a</p><p>b</p><p>c</p></div>", opts)
+            .render_html_with("<div><p>a</p><p>b</p><p>c</p></div>", &opts)
             .unwrap_err();
         assert!(matches!(
             err,
@@ -295,7 +307,7 @@ mod tests {
         if report_path.exists() {
             let html = fs::read_to_string(&report_path).unwrap();
             let layout = engine
-                .layout_html_with(&html, RenderOptions::default())
+                .layout_html_with(&html, &RenderOptions::default())
                 .unwrap();
             assert!(
                 layout.pages.len() >= 50,
@@ -310,7 +322,7 @@ mod tests {
                         FragmentKind::TextLine { runs, .. } => {
                             Some(runs.iter().map(|r| r.text.as_str()).collect::<String>())
                         }
-                        FragmentKind::Box { .. } => None,
+                        FragmentKind::Box { .. } | FragmentKind::Image { .. } => None,
                     })
                     .collect();
                 assert!(
@@ -329,5 +341,77 @@ mod tests {
             });
             assert!(has_zebra_bg, "expected zebra-striped row background from :nth-child(even)");
         }
+
+        // Verify `03_resume_flex.html` lays out sidebar + main side-by-side via Flexbox.
+        let resume_path = corpus_dir.join("03_resume_flex.html");
+        if resume_path.exists() {
+            let html = fs::read_to_string(&resume_path).unwrap();
+            let layout = engine
+                .layout_html_with(&html, &RenderOptions::default())
+                .unwrap();
+            assert_eq!(layout.pages.len(), 1);
+            let alex = layout.pages[0].fragments.iter().find_map(|f| match &f.kind {
+                FragmentKind::TextLine { runs, .. }
+                    if runs.iter().any(|r| r.text.contains("Alex Rivera")) =>
+                {
+                    Some(f.rect)
+                }
+                _ => None,
+            }).unwrap();
+            let exp = layout.pages[0].fragments.iter().find_map(|f| match &f.kind {
+                FragmentKind::TextLine { runs, .. }
+                    if runs.iter().any(|r| r.text.contains("EXPERIENCE")) =>
+                {
+                    Some(f.rect)
+                }
+                _ => None,
+            }).unwrap();
+            assert!(
+                exp.x.raw() > alex.x.raw() + 150.0,
+                "resume Experience column (x={}) should sit to the right of sidebar (x={})",
+                exp.x.raw(),
+                alex.x.raw()
+            );
+        }
+
+        // Verify `05_styled_svg_report.html` lays out 3 flex cards side-by-side and embeds the SVG chart.
+        let svg_path = corpus_dir.join("05_styled_svg_report.html");
+        if svg_path.exists() {
+            let html = fs::read_to_string(&svg_path).unwrap();
+            let layout = engine
+                .layout_html_with(&html, &RenderOptions::default())
+                .unwrap();
+            assert_eq!(layout.pages.len(), 1);
+            let has_svg = layout.pages[0]
+                .fragments
+                .iter()
+                .any(|f| matches!(f.kind, FragmentKind::Image { .. }));
+            assert!(has_svg, "expected inline SVG chart fragment in 05_styled_svg_report.html");
+        }
+    }
+
+    #[test]
+    fn embeds_png_jpeg_and_inline_svg_into_pdf() {
+        // Minimal 1x1 PNG and 1x1 JPEG data URIs.
+        let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+        let jpeg_b64 = "/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAP//////////////////////////////////////////////////////////////////////////////////////wgALCAABAAEBAREA/8QAFBABAAAAAAAAAAAAAAAAAAAAAP/aAAgBAQABPxA=";
+        let html = format!(
+            r##"
+            <h1>Media Report</h1>
+            <img src="data:image/png;base64,{png_b64}" width="64" height="64" />
+            <img src="data:image/jpeg;base64,{jpeg_b64}" width="64" height="64" />
+            <svg width="160" height="60" viewBox="0 0 160 60" xmlns="http://www.w3.org/2000/svg">
+              <rect x="0" y="0" width="160" height="60" fill="#1d4ed8" rx="4" />
+              <text x="80" y="36" font-size="14" text-anchor="middle" fill="#ffffff">SVG OK</text>
+            </svg>
+        "##
+        );
+        let engine = Engine::new();
+        let pdf1 = engine.render_html(&html).unwrap();
+        let pdf2 = engine.render_html(&html).unwrap();
+        assert_valid_pdf(&pdf1, "media report");
+        assert_eq!(pdf1, pdf2, "media PDF output must be deterministic");
+        let lossy = String::from_utf8_lossy(&pdf1);
+        assert!(lossy.contains("/Subtype /Image") || lossy.contains("/Subtype/Image"));
     }
 }

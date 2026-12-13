@@ -6,9 +6,12 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+base64.workspace = true
 charta-css.workspace = true
 charta-dom.workspace = true
+imagesize.workspace = true
 parley.workspace = true
+taffy.workspace = true
 thiserror.workspace = true
 
 [lints]

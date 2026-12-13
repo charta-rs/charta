@@ -16,8 +16,9 @@ pub use parser::{
 };
 pub use selector::{Combinator, CompoundSelector, Selector, Specificity, parse_selector_list};
 pub use values::{
-    BoxLengths, ColorValue, FontSizeValue, Length, LineHeightValue, MarginBoxLengths, MarginLength,
-    SizeLength,
+    BorderRadiusLengths, BoxLengths, ColorValue, FlexShorthand, FontSizeValue, GapLengths, Length,
+    LineHeightValue, MarginBoxLengths, MarginLength, RawGridTrackBreadth, RawGridTrackEntry,
+    RawGridTrackSize, SizeLength,
 };
 
 /// Error returned when a CSS selector or value token stream cannot be parsed.
@@ -121,6 +122,9 @@ pub enum Display {
     Inline,
     InlineBlock,
     Flex,
+    InlineFlex,
+    Grid,
+    InlineGrid,
     Table,
     TableHeaderGroup,
     TableFooterGroup,
@@ -132,6 +136,195 @@ pub enum Display {
     TableCaption,
     ListItem,
     None,
+}
+
+/// CSS `box-sizing` model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BoxSizing {
+    #[default]
+    ContentBox,
+    BorderBox,
+}
+
+/// Four-corner border radius values (top-left, top-right, bottom-right, bottom-left).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct CornerRadii {
+    pub top_left: Pt,
+    pub top_right: Pt,
+    pub bottom_right: Pt,
+    pub bottom_left: Pt,
+}
+
+impl CornerRadii {
+    #[must_use]
+    pub const fn uniform(radius: Pt) -> Self {
+        Self {
+            top_left: radius,
+            top_right: radius,
+            bottom_right: radius,
+            bottom_left: radius,
+        }
+    }
+
+    #[must_use]
+    pub fn is_zero(self) -> bool {
+        self.top_left.raw() <= 0.0
+            && self.top_right.raw() <= 0.0
+            && self.bottom_right.raw() <= 0.0
+            && self.bottom_left.raw() <= 0.0
+    }
+}
+
+/// CSS `flex-direction` property.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FlexDirection {
+    #[default]
+    Row,
+    RowReverse,
+    Column,
+    ColumnReverse,
+}
+
+/// CSS `flex-wrap` property.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FlexWrap {
+    #[default]
+    NoWrap,
+    Wrap,
+    WrapReverse,
+}
+
+/// CSS `justify-content` property.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum JustifyContent {
+    #[default]
+    FlexStart,
+    FlexEnd,
+    Center,
+    SpaceBetween,
+    SpaceAround,
+    SpaceEvenly,
+    Stretch,
+}
+
+/// CSS `align-items` property.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AlignItems {
+    #[default]
+    Stretch,
+    FlexStart,
+    FlexEnd,
+    Center,
+    Baseline,
+}
+
+/// CSS `align-self` property.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AlignSelf {
+    #[default]
+    Auto,
+    Stretch,
+    FlexStart,
+    FlexEnd,
+    Center,
+    Baseline,
+}
+
+/// CSS `align-content` property.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AlignContent {
+    #[default]
+    Stretch,
+    FlexStart,
+    FlexEnd,
+    Center,
+    SpaceBetween,
+    SpaceAround,
+    SpaceEvenly,
+}
+
+/// CSS `justify-items` property (Grid).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum JustifyItems {
+    #[default]
+    Stretch,
+    Start,
+    End,
+    Center,
+}
+
+/// CSS `justify-self` property (Grid).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum JustifySelf {
+    #[default]
+    Auto,
+    Start,
+    End,
+    Center,
+    Stretch,
+}
+
+/// CSS `grid-auto-flow` property.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GridAutoFlow {
+    #[default]
+    Row,
+    Column,
+    RowDense,
+    ColumnDense,
+}
+
+/// Resolved breadth of a single CSS Grid track (`auto`, `min-content`, `max-content`, length, `%`, `fr`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum GridTrackBreadth {
+    Auto,
+    MinContent,
+    MaxContent,
+    Length(Pt),
+    Percent(f32),
+    Fr(f32),
+}
+
+/// Resolved CSS Grid track sizing function (single breadth or `minmax(min, max)`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum GridTrackSize {
+    Single(GridTrackBreadth),
+    MinMax(GridTrackBreadth, GridTrackBreadth),
+}
+
+/// CSS Grid `repeat(...)` repetition count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GridRepeatCount {
+    Count(u16),
+    AutoFill,
+    AutoFit,
+}
+
+/// One entry in a resolved `grid-template-columns` / `grid-template-rows` list.
+#[derive(Debug, Clone, PartialEq)]
+pub enum GridTrackEntry {
+    Single(GridTrackSize),
+    Repeat(GridRepeatCount, Vec<GridTrackSize>),
+}
+
+/// CSS `grid-column-start` / `grid-column-end` / `grid-row-start` / `grid-row-end` placement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GridLinePlacement {
+    #[default]
+    Auto,
+    Line(i16),
+    Span(u16),
+}
+
+/// CSS `object-fit` property for replaced elements (`<img>`, `<svg>`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ObjectFit {
+    #[default]
+    Fill,
+    Contain,
+    Cover,
+    None,
+    ScaleDown,
 }
 
 /// CSS `border-collapse` model for tables.
@@ -388,9 +581,17 @@ impl PageStyle {
 
 /// Resolved CSS properties for a single DOM node.
 #[derive(Debug, Clone, PartialEq)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct ComputedStyle {
     pub display: Display,
+    pub box_sizing: BoxSizing,
     pub width: SizeValue,
+    pub height: SizeValue,
+    pub min_width: SizeValue,
+    pub max_width: SizeValue,
+    pub min_height: SizeValue,
+    pub max_height: SizeValue,
+    pub aspect_ratio: Option<f32>,
     pub color: Color,
     pub background_color: Color,
     pub font_family: Vec<String>,
@@ -398,18 +599,46 @@ pub struct ComputedStyle {
     pub font_weight: u16,
     pub font_style: FontStyle,
     pub line_height: f32,
+    pub letter_spacing: Pt,
     pub text_align: TextAlign,
     pub text_transform: TextTransform,
     pub vertical_align: VerticalAlign,
     pub margin: Edges,
-    pub margin_left_auto: bool,
+    pub margin_top_auto: bool,
     pub margin_right_auto: bool,
+    pub margin_bottom_auto: bool,
+    pub margin_left_auto: bool,
     pub padding: Edges,
     pub borders: Borders,
+    pub border_radius: CornerRadii,
     pub border_collapse: BorderCollapse,
     pub border_spacing: (Pt, Pt),
     pub table_layout: TableLayout,
     pub caption_side: CaptionSide,
+    pub flex_direction: FlexDirection,
+    pub flex_wrap: FlexWrap,
+    pub flex_grow: f32,
+    pub flex_shrink: f32,
+    pub flex_basis: SizeValue,
+    pub justify_content: JustifyContent,
+    pub align_items: AlignItems,
+    pub align_self: AlignSelf,
+    pub align_content: AlignContent,
+    pub justify_items: JustifyItems,
+    pub justify_self: JustifySelf,
+    pub row_gap: SizeValue,
+    pub column_gap: SizeValue,
+    pub order: i32,
+    pub grid_template_columns: Vec<GridTrackEntry>,
+    pub grid_template_rows: Vec<GridTrackEntry>,
+    pub grid_auto_columns: Vec<GridTrackSize>,
+    pub grid_auto_rows: Vec<GridTrackSize>,
+    pub grid_auto_flow: GridAutoFlow,
+    pub grid_column_start: GridLinePlacement,
+    pub grid_column_end: GridLinePlacement,
+    pub grid_row_start: GridLinePlacement,
+    pub grid_row_end: GridLinePlacement,
+    pub object_fit: ObjectFit,
     pub break_before: BreakRule,
     pub break_after: BreakRule,
     pub break_inside: BreakRule,
@@ -421,7 +650,14 @@ impl Default for ComputedStyle {
     fn default() -> Self {
         Self {
             display: Display::Block,
+            box_sizing: BoxSizing::ContentBox,
             width: SizeValue::Auto,
+            height: SizeValue::Auto,
+            min_width: SizeValue::Auto,
+            max_width: SizeValue::Auto,
+            min_height: SizeValue::Auto,
+            max_height: SizeValue::Auto,
+            aspect_ratio: None,
             color: Color::BLACK,
             background_color: Color::TRANSPARENT,
             font_family: vec![String::from("sans-serif")],
@@ -429,18 +665,46 @@ impl Default for ComputedStyle {
             font_weight: 400,
             font_style: FontStyle::Normal,
             line_height: 1.4,
+            letter_spacing: Pt::ZERO,
             text_align: TextAlign::Left,
             text_transform: TextTransform::None,
             vertical_align: VerticalAlign::Baseline,
             margin: Edges::default(),
-            margin_left_auto: false,
+            margin_top_auto: false,
             margin_right_auto: false,
+            margin_bottom_auto: false,
+            margin_left_auto: false,
             padding: Edges::default(),
             borders: Borders::default(),
+            border_radius: CornerRadii::default(),
             border_collapse: BorderCollapse::Separate,
             border_spacing: (Pt::ZERO, Pt::ZERO),
             table_layout: TableLayout::Auto,
             caption_side: CaptionSide::Top,
+            flex_direction: FlexDirection::Row,
+            flex_wrap: FlexWrap::NoWrap,
+            flex_grow: 0.0,
+            flex_shrink: 1.0,
+            flex_basis: SizeValue::Auto,
+            justify_content: JustifyContent::FlexStart,
+            align_items: AlignItems::Stretch,
+            align_self: AlignSelf::Auto,
+            align_content: AlignContent::Stretch,
+            justify_items: JustifyItems::Stretch,
+            justify_self: JustifySelf::Auto,
+            row_gap: SizeValue::Length(Pt::ZERO),
+            column_gap: SizeValue::Length(Pt::ZERO),
+            order: 0,
+            grid_template_columns: Vec::new(),
+            grid_template_rows: Vec::new(),
+            grid_auto_columns: Vec::new(),
+            grid_auto_rows: Vec::new(),
+            grid_auto_flow: GridAutoFlow::Row,
+            grid_column_start: GridLinePlacement::Auto,
+            grid_column_end: GridLinePlacement::Auto,
+            grid_row_start: GridLinePlacement::Auto,
+            grid_row_end: GridLinePlacement::Auto,
+            object_fit: ObjectFit::Fill,
             break_before: BreakRule::Auto,
             break_after: BreakRule::Auto,
             break_inside: BreakRule::Auto,

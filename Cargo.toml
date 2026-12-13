@@ -26,11 +26,16 @@ charta-pdf = { path = "crates/charta-pdf" }
 charta = { path = "crates/charta" }
 
 # Shared external dependencies
+base64 = "0.22"
 cssparser = "0.36"
 html5ever = "0.39"
+imagesize = "0.14"
 krilla = "0.8"
+krilla-svg = "0.8"
 parley = "0.14"
+taffy = "0.9"
 thiserror = "2"
+usvg = "0.47"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

@@ -3,14 +3,28 @@
 //! Each page produces an independent [`PageDisplayList`] of low-level draw
 //! commands, making page rendering trivially parallelizable in later phases.
 
-use charta_css::{BorderSide, BorderStyle, Borders, Color, PageSize, Pt};
-use charta_layout::{FragmentKind, LayoutDocument, PageFragment, Rect, ShapedGlyphRun};
+use charta_css::{BorderSide, BorderStyle, Borders, Color, CornerRadii, PageSize, Pt};
+use charta_layout::{FragmentKind, ImageSource, LayoutDocument, PageFragment, Rect, ShapedGlyphRun};
 
 /// A backend-agnostic drawing primitive on a single page (top-left origin, PDF points).
 #[derive(Debug, Clone, PartialEq)]
 pub enum DrawCommand {
     /// Solid axis-aligned rectangle fill.
     FillRect { rect: Rect, color: Color },
+    /// Solid rounded rectangle fill.
+    FillRoundedRect {
+        rect: Rect,
+        radii: CornerRadii,
+        color: Color,
+    },
+    /// Stroked rounded rectangle border (for uniform borders with `border-radius`).
+    StrokeRoundedRect {
+        rect: Rect,
+        radii: CornerRadii,
+        width: Pt,
+        style: BorderStyle,
+        color: Color,
+    },
     /// Stroked straight line segment (used for dashed/dotted borders and rules).
     StrokeLine {
         x1: Pt,
@@ -26,6 +40,12 @@ pub enum DrawCommand {
         x: Pt,
         y: Pt,
         run: ShapedGlyphRun,
+    },
+    /// Raster PNG/JPEG image or inline vector SVG drawn into `rect` (optionally clipped).
+    DrawImage {
+        rect: Rect,
+        clip_rect: Option<Rect>,
+        source: ImageSource,
     },
 }
 
@@ -47,17 +67,26 @@ pub fn paint_page(page: &PageFragment) -> PageDisplayList {
             FragmentKind::Box {
                 background,
                 borders,
+                border_radius,
             } => {
                 if background.a > 0
                     && fragment.rect.width.raw() > 0.0
                     && fragment.rect.height.raw() > 0.0
                 {
-                    commands.push(DrawCommand::FillRect {
-                        rect: fragment.rect,
-                        color: *background,
-                    });
+                    if border_radius.is_zero() {
+                        commands.push(DrawCommand::FillRect {
+                            rect: fragment.rect,
+                            color: *background,
+                        });
+                    } else {
+                        commands.push(DrawCommand::FillRoundedRect {
+                            rect: fragment.rect,
+                            radii: *border_radius,
+                            color: *background,
+                        });
+                    }
                 }
-                emit_borders(fragment.rect, *borders, &mut commands);
+                emit_box_borders(fragment.rect, *borders, *border_radius, &mut commands);
             }
             FragmentKind::TextLine { runs, .. } => {
                 for run in runs {
@@ -68,6 +97,15 @@ pub fn paint_page(page: &PageFragment) -> PageDisplayList {
                             run: run.clone(),
                         });
                     }
+                }
+            }
+            FragmentKind::Image { source, clip_rect } => {
+                if fragment.rect.width.raw() > 0.0 && fragment.rect.height.raw() > 0.0 {
+                    commands.push(DrawCommand::DrawImage {
+                        rect: fragment.rect,
+                        clip_rect: *clip_rect,
+                        source: source.clone(),
+                    });
                 }
             }
         }
@@ -84,6 +122,50 @@ pub fn paint_page(page: &PageFragment) -> PageDisplayList {
 #[must_use]
 pub fn paint_document(layout: &LayoutDocument) -> Vec<PageDisplayList> {
     layout.pages.iter().map(paint_page).collect()
+}
+
+fn emit_box_borders(
+    rect: Rect,
+    borders: Borders,
+    radii: CornerRadii,
+    out: &mut Vec<DrawCommand>,
+) {
+    if !radii.is_zero()
+        && borders.top == borders.right
+        && borders.right == borders.bottom
+        && borders.bottom == borders.left
+    {
+        let side = borders.top;
+        let bw = side.effective_width().raw();
+        if bw > 0.0
+            && side.color.a > 0
+            && rect.width.raw() > bw
+            && rect.height.raw() > bw
+        {
+            let half = bw * 0.5;
+            let inset_rect = Rect {
+                x: Pt(rect.x.raw() + half),
+                y: Pt(rect.y.raw() + half),
+                width: Pt((rect.width.raw() - bw).max(0.0)),
+                height: Pt((rect.height.raw() - bw).max(0.0)),
+            };
+            let inset_radii = CornerRadii {
+                top_left: Pt((radii.top_left.raw() - half).max(0.0)),
+                top_right: Pt((radii.top_right.raw() - half).max(0.0)),
+                bottom_right: Pt((radii.bottom_right.raw() - half).max(0.0)),
+                bottom_left: Pt((radii.bottom_left.raw() - half).max(0.0)),
+            };
+            out.push(DrawCommand::StrokeRoundedRect {
+                rect: inset_rect,
+                radii: inset_radii,
+                width: Pt(bw),
+                style: side.style,
+                color: side.color,
+            });
+            return;
+        }
+    }
+    emit_borders(rect, borders, out);
 }
 
 fn emit_borders(rect: Rect, borders: Borders, out: &mut Vec<DrawCommand>) {
@@ -292,6 +374,7 @@ mod tests {
                         },
                         right: BorderSide::default(),
                     },
+                    border_radius: CornerRadii::default(),
                 },
             }],
         };

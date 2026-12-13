@@ -27,8 +27,14 @@ fn main() -> ExitCode {
         }
     };
 
+    let options = charta::RenderOptions {
+        base_dir: input.parent().map(std::path::Path::to_path_buf),
+        ..charta::RenderOptions::default()
+    };
+
     let start = Instant::now();
-    let pdf = match charta::render(&html) {
+    let engine = charta::Engine::new();
+    let pdf = match engine.render_html_with(&html, &options) {
         Ok(bytes) => bytes,
         Err(err) => {
             eprintln!("error: render failed: {err}");

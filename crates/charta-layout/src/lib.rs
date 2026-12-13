@@ -8,16 +8,21 @@
 
 mod block;
 mod inline;
+mod media;
 mod table;
+mod taffy_layout;
 
 use std::fmt;
 use std::ops::Range;
+use std::path::Path;
 use std::sync::Arc;
 
-use charta_css::{Borders, Color, PageStyle, Pt, StyleTree};
+use charta_css::{Borders, Color, CornerRadii, PageStyle, Pt, StyleTree};
 use charta_dom::Document;
 use parley::fontique::{Blob, FontInfoOverride};
 use thiserror::Error;
+
+pub use media::ImageSource;
 
 /// Errors raised during layout or pagination.
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -150,11 +155,20 @@ pub struct ShapedLine {
 #[derive(Debug, Clone, PartialEq)]
 pub enum FragmentKind {
     /// A box background fill and/or CSS borders (already sliced across page breaks).
-    Box { background: Color, borders: Borders },
+    Box {
+        background: Color,
+        borders: Borders,
+        border_radius: CornerRadii,
+    },
     /// A shaped line of text composed of zero or more [`ShapedGlyphRun`]s.
     TextLine {
         runs: Vec<ShapedGlyphRun>,
         baseline: Pt,
+    },
+    /// A positioned raster image (PNG/JPEG) or vector SVG fragment.
+    Image {
+        source: ImageSource,
+        clip_rect: Option<Rect>,
     },
 }
 
@@ -190,7 +204,22 @@ pub fn layout_document(
     font_cx: &mut FontContext,
     max_pages: usize,
 ) -> Result<LayoutDocument, LayoutError> {
-    block::layout_tree(doc, style_tree, font_cx.as_parley_mut(), max_pages)
+    layout_document_with_base_dir(doc, style_tree, font_cx, max_pages, None)
+}
+
+/// Performs fragmentation-first layout and line-level pagination, optionally resolving
+/// relative `<img>` file paths against `base_dir`.
+///
+/// # Errors
+/// Returns [`LayoutError::PageBudgetExceeded`] if pagination exceeds `max_pages`.
+pub fn layout_document_with_base_dir(
+    doc: &Document,
+    style_tree: &StyleTree,
+    font_cx: &mut FontContext,
+    max_pages: usize,
+    base_dir: Option<&Path>,
+) -> Result<LayoutDocument, LayoutError> {
+    block::layout_tree(doc, style_tree, font_cx.as_parley_mut(), max_pages, base_dir)
 }
 
 #[cfg(test)]
@@ -660,5 +689,193 @@ mod tests {
         let inner_a = find_text_rect(page, "InnerA").unwrap();
         let inner_b = find_text_rect(page, "InnerB").unwrap();
         assert!(inner_b.x.raw() > inner_a.x.raw());
+    }
+
+    #[test]
+    fn flex_row_space_between_grow_and_wrap_tags() {
+        let html = r"
+            <style>
+              @page { size: 440pt 400pt; margin: 20pt; }
+              body { margin: 0; font-size: 10pt; }
+              .hdr { display: flex; justify-content: space-between; margin-bottom: 10pt; }
+              .cards { display: flex; gap: 10pt; margin-bottom: 10pt; }
+              .card { flex: 1; padding: 6pt; border: 1pt solid #ccc; }
+              .tags { display: flex; flex-wrap: wrap; gap: 4pt; width: 120pt; }
+              .tag { padding: 2pt 6pt; background: #dbeafe; }
+            </style>
+            <div class='hdr'><span>LEFT-TITLE</span><span>RIGHT-DATE</span></div>
+            <div class='cards'>
+              <div class='card'>CardA</div>
+              <div class='card'>CardB</div>
+              <div class='card'>CardC</div>
+            </div>
+            <div class='tags'>
+              <span class='tag'>Rust</span>
+              <span class='tag'>Typography</span>
+              <span class='tag'>WebAssembly</span>
+              <span class='tag'>Pagination</span>
+            </div>
+        ";
+        let layout = layout_html(html, 5).unwrap();
+        assert_eq!(layout.pages.len(), 1);
+        let page = &layout.pages[0];
+
+        let left = find_text_rect(page, "LEFT-TITLE").unwrap();
+        let right = find_text_rect(page, "RIGHT-DATE").unwrap();
+        assert!(
+            (left.y.raw() - right.y.raw()).abs() < 1.0,
+            "space-between items should align on same row"
+        );
+        assert!(
+            right.x.raw() > left.x.raw() + 200.0,
+            "RIGHT-DATE (x={}) should sit far right of LEFT-TITLE (x={})",
+            right.x.raw(),
+            left.x.raw()
+        );
+
+        let ca = find_text_rect(page, "CardA").unwrap();
+        let cb = find_text_rect(page, "CardB").unwrap();
+        let cc = find_text_rect(page, "CardC").unwrap();
+        assert!((ca.y.raw() - cb.y.raw()).abs() < 1.0 && (cb.y.raw() - cc.y.raw()).abs() < 1.0);
+        assert!(cb.x.raw() > ca.x.raw() + 100.0 && cc.x.raw() > cb.x.raw() + 100.0);
+
+        // Wrapped tags inside 120pt width must break onto at least 2 visual rows.
+        let t_first = find_text_rect(page, "Rust").unwrap();
+        let t_last = find_text_rect(page, "Pagination").unwrap();
+        assert!(
+            t_last.y.raw() > t_first.y.raw() + 10.0,
+            "flex-wrap tags should wrap across multiple rows (first y={}, last y={})",
+            t_first.y.raw(),
+            t_last.y.raw()
+        );
+    }
+
+    #[test]
+    fn grid_layout_with_repeat_fr_span_and_pagination() {
+        use std::fmt::Write;
+        let mut cells = String::new();
+        for i in 1..=16 {
+            let _ = write!(cells, "<div class='cell'>GCell-{i}</div>");
+        }
+        let html = format!(
+            r"
+            <style>
+              @page {{ size: 340pt 180pt; margin: 20pt; }}
+              body {{ margin: 0; font-size: 10pt; line-height: 1.4; }}
+              .grid {{ display: grid; grid-template-columns: repeat(2, 1fr); gap: 8pt; }}
+              .banner {{ grid-column: 1 / span 2; padding: 6pt; background: #e2e8f0; }}
+              .cell {{ padding: 6pt; border: 1pt solid #94a3b8; }}
+            </style>
+            <div class='grid'>
+              <div class='banner'>GRID-BANNER</div>
+              {cells}
+            </div>
+        "
+        );
+        let layout = layout_html(&html, 15).unwrap();
+        assert!(
+            layout.pages.len() >= 2,
+            "expected multi-page fragmented grid, got {} pages",
+            layout.pages.len()
+        );
+
+        // On page 1, banner spans full width while GCell-1 and GCell-2 sit side-by-side below it.
+        let p1 = &layout.pages[0];
+        let banner = find_text_rect(p1, "GRID-BANNER").unwrap();
+        let c1 = find_text_rect(p1, "GCell-1").unwrap();
+        let c2 = find_text_rect(p1, "GCell-2").unwrap();
+        assert!(c1.y.raw() > banner.y.raw());
+        assert!((c1.y.raw() - c2.y.raw()).abs() < 1.0);
+        assert!(c2.x.raw() > c1.x.raw() + 100.0);
+
+        // Every grid cell 1..=16 appears exactly once across all pages.
+        let all_text: String = layout.pages.iter().map(page_text).collect();
+        for i in 1..=16 {
+            let marker = format!("GCell-{i}\n");
+            assert_eq!(
+                all_text.matches(&marker).count(),
+                1,
+                "expected GCell-{i} exactly once across paginated grid"
+            );
+        }
+    }
+
+    #[test]
+    fn flex_two_column_layout_fragments_tall_column_across_pages() {
+        use std::fmt::Write;
+        let mut paras = String::new();
+        for i in 1..=12 {
+            let _ = write!(paras, "<p>MainPara-{i}</p>");
+        }
+        let html = format!(
+            r"
+            <style>
+              @page {{ size: 340pt 180pt; margin: 20pt; }}
+              body {{ margin: 0; font-size: 10pt; line-height: 1.5; }}
+              .cols {{ display: flex; gap: 12pt; }}
+              .side {{ width: 35%; background: #f3f4f6; padding: 6pt; }}
+              .main {{ width: 65%; }}
+              p {{ margin: 0 0 6pt 0; }}
+            </style>
+            <div class='cols'>
+              <div class='side'>SIDEBAR-INFO</div>
+              <div class='main'>{paras}</div>
+            </div>
+        "
+        );
+        let layout = layout_html(&html, 10).unwrap();
+        assert!(
+            layout.pages.len() >= 2,
+            "expected tall two-column flex layout to paginate, got {} pages",
+            layout.pages.len()
+        );
+
+        let p1 = &layout.pages[0];
+        let side = find_text_rect(p1, "SIDEBAR-INFO").unwrap();
+        let m1 = find_text_rect(p1, "MainPara-1").unwrap();
+        assert!(m1.x.raw() > side.x.raw() + 80.0);
+
+        let all_text: String = layout.pages.iter().map(page_text).collect();
+        for i in 1..=12 {
+            let marker = format!("MainPara-{i}\n");
+            assert_eq!(all_text.matches(&marker).count(), 1);
+        }
+    }
+
+    #[test]
+    fn lays_out_inline_svg_and_png_data_uri_with_aspect_ratio() {
+        // 1x1 red PNG encoded in base64.
+        let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+        let html = format!(
+            r##"
+            <style>
+              @page {{ size: 400pt 400pt; margin: 20pt; }}
+              img {{ width: 80pt; height: 40pt; object-fit: contain; }}
+            </style>
+            <img src="data:image/png;base64,{png_b64}" />
+            <svg width="200" height="100" viewBox="0 0 200 100" xmlns="http://www.w3.org/2000/svg">
+              <rect x="0" y="0" width="200" height="100" fill="#3b82f6" />
+            </svg>
+        "##
+        );
+        let layout = layout_html(&html, 5).unwrap();
+        assert_eq!(layout.pages.len(), 1);
+
+        let images: Vec<_> = layout.pages[0]
+            .fragments
+            .iter()
+            .filter(|f| matches!(f.kind, FragmentKind::Image { .. }))
+            .collect();
+        assert_eq!(images.len(), 2, "expected 1 PNG img + 1 inline SVG fragment");
+
+        // 1x1 PNG inside 80x40 box with `object-fit: contain` centers as a 40x40 square!
+        assert!(matches!(images[0].kind, FragmentKind::Image { source: ImageSource::Png(_), .. }));
+        assert!((images[0].rect.width.raw() - 40.0).abs() < 0.5);
+        assert!((images[0].rect.height.raw() - 40.0).abs() < 0.5);
+
+        // 200x100 px SVG -> 150pt x 75pt!
+        assert!(matches!(images[1].kind, FragmentKind::Image { source: ImageSource::Svg(_), .. }));
+        assert!((images[1].rect.width.raw() - 150.0).abs() < 0.5);
+        assert!((images[1].rect.height.raw() - 75.0).abs() < 0.5);
     }
 }

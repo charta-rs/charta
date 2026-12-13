@@ -10,7 +10,9 @@ charta-css.workspace = true
 charta-layout.workspace = true
 charta-paint.workspace = true
 krilla.workspace = true
+krilla-svg.workspace = true
 thiserror.workspace = true
+usvg.workspace = true
 
 [lints]
 workspace = true

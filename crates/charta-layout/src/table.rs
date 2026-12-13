@@ -7,17 +7,21 @@
 //! - Fragmentation-first pagination with repeating `<thead>` and `<tfoot>`, rowspan-safe
 //!   atomic row clusters, `<caption>`, and nested blocks/tables inside cells.
 
+use std::path::Path;
+
 use charta_css::{
     BorderCollapse, BorderSide, BorderStyle, Borders, BreakRule, CaptionSide, Color, ComputedStyle,
-    Display, Pt, SizeValue, StyleTree, TableLayout, VerticalAlign,
+    CornerRadii, Display, Pt, SizeValue, StyleTree, TableLayout, VerticalAlign,
 };
 use charta_dom::{Document, NodeId};
 use parley::{FontContext as ParleyFontContext, LayoutContext};
 
 use crate::block::{
     BlockChild, BlockNode, Paginator, build_block_element, collapse_margins, has_visible_box,
+    layout_replaced_unpaginated, measure_replaced_intrinsic_widths,
 };
 use crate::inline::{PreparedInline, TextBrush, shape_inline_items};
+use crate::taffy_layout::{layout_unpaginated_flex_grid, measure_flex_grid_intrinsic_widths};
 use crate::{Fragment, FragmentKind, LayoutError, Rect};
 
 /// Maximum HTML5 `colspan` value per WHATWG table processing model.
@@ -91,6 +95,7 @@ pub(crate) fn build_table_node(
     style_tree: &StyleTree,
     table_id: NodeId,
     preserve_ws: bool,
+    base_dir: Option<&Path>,
 ) -> TableNode {
     let mut table_style = style_tree.get(table_id).clone();
     apply_html_width_attr(doc, table_id, &mut table_style);
@@ -111,7 +116,7 @@ pub(crate) fn build_table_node(
         match child_style.display {
             Display::None => {}
             Display::TableCaption => {
-                let caption = build_block_element(doc, style_tree, child_id, preserve_ws);
+                let caption = build_block_element(doc, style_tree, child_id, preserve_ws, base_dir);
                 match caption.style.caption_side {
                     CaptionSide::Top => top_captions.push(caption),
                     CaptionSide::Bottom => bottom_captions.push(caption),
@@ -125,30 +130,30 @@ pub(crate) fn build_table_node(
             }
             Display::TableHeaderGroup => {
                 flush_loose_rows(&mut loose_rows, &mut body_sections);
-                let sec = build_section(doc, style_tree, child_id, preserve_ws);
+                let sec = build_section(doc, style_tree, child_id, preserve_ws, base_dir);
                 if !sec.rows.is_empty() {
                     header_sections.push(sec);
                 }
             }
             Display::TableFooterGroup => {
                 flush_loose_rows(&mut loose_rows, &mut body_sections);
-                let sec = build_section(doc, style_tree, child_id, preserve_ws);
+                let sec = build_section(doc, style_tree, child_id, preserve_ws, base_dir);
                 if !sec.rows.is_empty() {
                     footer_sections.push(sec);
                 }
             }
             Display::TableRowGroup => {
                 flush_loose_rows(&mut loose_rows, &mut body_sections);
-                let sec = build_section(doc, style_tree, child_id, preserve_ws);
+                let sec = build_section(doc, style_tree, child_id, preserve_ws, base_dir);
                 if !sec.rows.is_empty() {
                     body_sections.push(sec);
                 }
             }
             Display::TableRow => {
-                loose_rows.push(build_raw_row(doc, style_tree, child_id, preserve_ws));
+                loose_rows.push(build_raw_row(doc, style_tree, child_id, preserve_ws, base_dir));
             }
             Display::TableCell => {
-                let cell = build_raw_cell(doc, style_tree, child_id, preserve_ws);
+                let cell = build_raw_cell(doc, style_tree, child_id, preserve_ws, base_dir);
                 loose_rows.push(RawRow {
                     style: ComputedStyle::default(),
                     cells: vec![cell],
@@ -158,7 +163,7 @@ pub(crate) fn build_table_node(
                 // Fallback: treat direct `tr`-like elements if author overrode display weirdly,
                 // otherwise ignore stray non-table children inside <table>.
                 if el.tag.eq_ignore_ascii_case("tr") {
-                    loose_rows.push(build_raw_row(doc, style_tree, child_id, preserve_ws));
+                    loose_rows.push(build_raw_row(doc, style_tree, child_id, preserve_ws, base_dir));
                 }
             }
         }
@@ -262,6 +267,7 @@ fn build_section(
     style_tree: &StyleTree,
     section_id: NodeId,
     preserve_ws: bool,
+    base_dir: Option<&Path>,
 ) -> TableSection {
     let section_style = style_tree.get(section_id).clone();
     let mut raw_rows = Vec::new();
@@ -280,10 +286,10 @@ fn build_section(
                         cells: std::mem::take(&mut loose_cells),
                     });
                 }
-                raw_rows.push(build_raw_row(doc, style_tree, child_id, preserve_ws));
+                raw_rows.push(build_raw_row(doc, style_tree, child_id, preserve_ws, base_dir));
             }
             Display::TableCell => {
-                loose_cells.push(build_raw_cell(doc, style_tree, child_id, preserve_ws));
+                loose_cells.push(build_raw_cell(doc, style_tree, child_id, preserve_ws, base_dir));
             }
             _ => {}
         }
@@ -311,6 +317,7 @@ fn build_raw_row(
     style_tree: &StyleTree,
     row_id: NodeId,
     preserve_ws: bool,
+    base_dir: Option<&Path>,
 ) -> RawRow {
     let style = style_tree.get(row_id).clone();
     let mut cells = Vec::new();
@@ -322,7 +329,7 @@ fn build_raw_row(
         if child_style.display == Display::None {
             continue;
         }
-        cells.push(build_raw_cell(doc, style_tree, child_id, preserve_ws));
+        cells.push(build_raw_cell(doc, style_tree, child_id, preserve_ws, base_dir));
     }
     RawRow { style, cells }
 }
@@ -332,6 +339,7 @@ fn build_raw_cell(
     style_tree: &StyleTree,
     cell_id: NodeId,
     preserve_ws: bool,
+    base_dir: Option<&Path>,
 ) -> RawCell {
     let mut style = style_tree.get(cell_id).clone();
     apply_html_width_attr(doc, cell_id, &mut style);
@@ -350,7 +358,7 @@ fn build_raw_cell(
         (cs, rs)
     });
 
-    let content = build_block_element(doc, style_tree, cell_id, preserve_ws);
+    let content = build_block_element(doc, style_tree, cell_id, preserve_ws, base_dir);
     RawCell {
         colspan,
         rowspan,
@@ -587,8 +595,8 @@ pub(crate) fn measure_table_intrinsic_widths(
     (sum_min + gaps + chrome + margin_h, sum_max + gaps + chrome + margin_h)
 }
 
-/// Computes intrinsic `(min_width, max_width)` of a [`BlockNode`] (for cell sizing).
-fn measure_block_intrinsic_widths(
+/// Computes intrinsic `(min_width, max_width)` of a [`BlockNode`] (for cell/flex/grid sizing).
+pub(crate) fn measure_block_intrinsic_widths(
     block: &BlockNode,
     font_cx: &mut ParleyFontContext,
     layout_cx: &mut LayoutContext<TextBrush>,
@@ -612,7 +620,9 @@ fn measure_block_intrinsic_widths(
                 prepared.content_widths()
             }
             BlockChild::Block(b) => measure_block_intrinsic_widths(b, font_cx, layout_cx),
+            BlockChild::FlexGrid(fg) => measure_flex_grid_intrinsic_widths(fg, font_cx, layout_cx),
             BlockChild::Table(t) => measure_table_intrinsic_widths(t, font_cx, layout_cx),
+            BlockChild::Replaced(r) => measure_replaced_intrinsic_widths(r),
         };
         min_w = min_w.max(c_min);
         max_w = max_w.max(c_max);
@@ -657,7 +667,9 @@ fn measure_cell_intrinsic_widths(
                 prepared.content_widths()
             }
             BlockChild::Block(b) => measure_block_intrinsic_widths(b, font_cx, layout_cx),
+            BlockChild::FlexGrid(fg) => measure_flex_grid_intrinsic_widths(fg, font_cx, layout_cx),
             BlockChild::Table(t) => measure_table_intrinsic_widths(t, font_cx, layout_cx),
+            BlockChild::Replaced(r) => measure_replaced_intrinsic_widths(r),
         };
         min_w = min_w.max(c_min);
         max_w = max_w.max(c_max);
@@ -1346,7 +1358,7 @@ fn layout_single_cell(
 
 /// Unpaginated block/inline/nested-table flow relative to `(origin_x, 0.0)`.
 #[allow(clippy::too_many_lines)]
-fn layout_unpaginated_children(
+pub(crate) fn layout_unpaginated_children(
     children: &[BlockChild],
     origin_x: Pt,
     width: Pt,
@@ -1430,6 +1442,7 @@ fn layout_unpaginated_children(
                         kind: FragmentKind::Box {
                             background: block.style.background_color,
                             borders: block.style.borders,
+                            border_radius: block.style.border_radius,
                         },
                     });
                 }
@@ -1439,6 +1452,22 @@ fn layout_unpaginated_children(
 
                 cursor_y += box_h;
                 pending_margin = block.style.margin.bottom;
+                has_prev = true;
+            }
+            BlockChild::FlexGrid(fg) => {
+                if has_prev {
+                    cursor_y += collapse_margins(pending_margin, fg.style.margin.top).raw();
+                } else {
+                    cursor_y += fg.style.margin.top.raw();
+                }
+
+                let (fg_h, mut fg_frags) =
+                    layout_unpaginated_flex_grid(fg, origin_x, width, font_cx, layout_cx);
+                translate_fragments(&mut fg_frags, 0.0, cursor_y);
+                out.extend(fg_frags);
+
+                cursor_y += fg_h;
+                pending_margin = fg.style.margin.bottom;
                 has_prev = true;
             }
             BlockChild::Table(nested_table) => {
@@ -1463,21 +1492,44 @@ fn layout_unpaginated_children(
                 pending_margin = nested_table.style.margin.bottom;
                 has_prev = true;
             }
+            BlockChild::Replaced(replaced) => {
+                if has_prev {
+                    cursor_y += collapse_margins(pending_margin, replaced.style.margin.top).raw();
+                } else {
+                    cursor_y += replaced.style.margin.top.raw();
+                }
+
+                let (r_h, mut r_frags) = layout_replaced_unpaginated(replaced, origin_x, width);
+                translate_fragments(&mut r_frags, 0.0, cursor_y);
+                out.extend(r_frags);
+
+                cursor_y += r_h;
+                pending_margin = replaced.style.margin.bottom;
+                has_prev = true;
+            }
         }
     }
 
     (cursor_y, out)
 }
 
-fn translate_fragments(fragments: &mut [Fragment], dx: f32, dy: f32) {
+pub(crate) fn translate_fragments(fragments: &mut [Fragment], dx: f32, dy: f32) {
     for frag in fragments {
         frag.rect.x = Pt(frag.rect.x.raw() + dx);
         frag.rect.y = Pt(frag.rect.y.raw() + dy);
+        if let FragmentKind::Image {
+            clip_rect: Some(clip),
+            ..
+        } = &mut frag.kind
+        {
+            clip.x = Pt(clip.x.raw() + dx);
+            clip.y = Pt(clip.y.raw() + dy);
+        }
     }
 }
 
 /// Lays out a nested table completely inside a cell (unpaginated, relative to `y = 0`).
-fn layout_unpaginated_table(
+pub(crate) fn layout_unpaginated_table(
     table: &TableNode,
     container_x: Pt,
     container_width: Pt,
@@ -2099,6 +2151,7 @@ fn emit_table_slice(
                 kind: FragmentKind::Box {
                     background: table.style.background_color,
                     borders: Borders::default(),
+                    border_radius: CornerRadii::default(),
                 },
             });
         }
@@ -2127,6 +2180,7 @@ fn emit_table_slice(
             kind: FragmentKind::Box {
                 background: table.style.background_color,
                 borders,
+                border_radius: table.style.border_radius,
             },
         });
     }
@@ -2154,6 +2208,7 @@ fn emit_table_slice(
                 kind: FragmentKind::Box {
                     background: col_def.background_color,
                     borders: Borders::default(),
+                    border_radius: CornerRadii::default(),
                 },
             });
         }
@@ -2175,6 +2230,7 @@ fn emit_table_slice(
                 kind: FragmentKind::Box {
                     background: sec.style.background_color,
                     borders: Borders::default(),
+                    border_radius: CornerRadii::default(),
                 },
             });
         }
@@ -2190,6 +2246,7 @@ fn emit_table_slice(
                 kind: FragmentKind::Box {
                     background: row_bg,
                     borders: Borders::default(),
+                    border_radius: CornerRadii::default(),
                 },
             });
         }
@@ -2249,6 +2306,7 @@ fn emit_table_slice(
                         kind: FragmentKind::Box {
                             background: cell.style.background_color,
                             borders: Borders::default(),
+                            border_radius: CornerRadii::default(),
                         },
                     });
                 }
@@ -2263,6 +2321,7 @@ fn emit_table_slice(
                     kind: FragmentKind::Box {
                         background: cell.style.background_color,
                         borders: cell.style.borders,
+                        border_radius: cell.style.border_radius,
                     },
                 });
             }
@@ -2372,6 +2431,7 @@ fn emit_collapsed_borders(
                         top: side,
                         ..Borders::default()
                     },
+                    border_radius: CornerRadii::default(),
                 },
             });
             c = end_c;
@@ -2410,6 +2470,7 @@ fn emit_collapsed_borders(
                         left: side,
                         ..Borders::default()
                     },
+                    border_radius: CornerRadii::default(),
                 },
             });
             r = end_r;

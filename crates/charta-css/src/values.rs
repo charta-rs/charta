@@ -3,7 +3,9 @@
 use cssparser::{Parser, Token, color};
 
 use crate::{
-    BorderCollapse, BorderStyle, BreakRule, CaptionSide, Color, CssParseError, Display, FontStyle,
+    AlignContent, AlignItems, AlignSelf, BorderCollapse, BorderStyle, BoxSizing, BreakRule,
+    CaptionSide, Color, CssParseError, Display, FlexDirection, FlexWrap, FontStyle, GridAutoFlow,
+    GridLinePlacement, GridRepeatCount, JustifyContent, JustifyItems, JustifySelf, ObjectFit,
     PageSize, Pt, TableLayout, TextAlign, TextTransform, VerticalAlign,
 };
 
@@ -514,6 +516,12 @@ pub fn parse_display(input: &mut Parser<'_, '_>) -> Result<Display, CssParseErro
         Ok(Display::InlineBlock)
     } else if ident.eq_ignore_ascii_case("flex") {
         Ok(Display::Flex)
+    } else if ident.eq_ignore_ascii_case("inline-flex") {
+        Ok(Display::InlineFlex)
+    } else if ident.eq_ignore_ascii_case("grid") {
+        Ok(Display::Grid)
+    } else if ident.eq_ignore_ascii_case("inline-grid") {
+        Ok(Display::InlineGrid)
     } else if ident.eq_ignore_ascii_case("table") {
         Ok(Display::Table)
     } else if ident.eq_ignore_ascii_case("table-header-group") {
@@ -830,4 +838,779 @@ pub fn parse_page_size(input: &mut Parser<'_, '_>) -> Result<PageSize, CssParseE
         Some(false) => base.portrait(),
         None => base,
     })
+}
+
+/// Un-resolved four-corner `border-radius` lengths.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BorderRadiusLengths {
+    pub top_left: Length,
+    pub top_right: Length,
+    pub bottom_right: Length,
+    pub bottom_left: Length,
+}
+
+/// Un-resolved `flex` shorthand (`flex-grow`, `flex-shrink`, `flex-basis`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FlexShorthand {
+    pub grow: f32,
+    pub shrink: f32,
+    pub basis: SizeLength,
+}
+
+/// Un-resolved `gap` shorthand (`row-gap`, `column-gap`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GapLengths {
+    pub row: Length,
+    pub column: Length,
+}
+
+/// Un-resolved breadth of a CSS Grid track.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum RawGridTrackBreadth {
+    Auto,
+    MinContent,
+    MaxContent,
+    Length(Length),
+    Fr(f32),
+}
+
+/// Un-resolved CSS Grid track sizing function.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum RawGridTrackSize {
+    Single(RawGridTrackBreadth),
+    MinMax(RawGridTrackBreadth, RawGridTrackBreadth),
+}
+
+/// Un-resolved entry in `grid-template-columns` / `grid-template-rows`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RawGridTrackEntry {
+    Single(RawGridTrackSize),
+    Repeat(GridRepeatCount, Vec<RawGridTrackSize>),
+}
+
+/// Parses `max-width` / `max-height` (`none`, `auto`, length, or percentage).
+///
+/// # Errors
+/// Returns [`CssParseError`] if the token is invalid.
+pub fn parse_size_length_or_none(input: &mut Parser<'_, '_>) -> Result<SizeLength, CssParseError> {
+    if input
+        .try_parse(|p| p.expect_ident_matching("none"))
+        .is_ok()
+    {
+        return Ok(SizeLength::Auto);
+    }
+    parse_size_length(input)
+}
+
+/// Parses CSS `box-sizing` (`content-box` or `border-box`).
+///
+/// # Errors
+/// Returns [`CssParseError`] on unrecognized keywords.
+pub fn parse_box_sizing(input: &mut Parser<'_, '_>) -> Result<BoxSizing, CssParseError> {
+    let ident = input.expect_ident().map_err(|_| CssParseError)?;
+    if ident.eq_ignore_ascii_case("content-box") {
+        Ok(BoxSizing::ContentBox)
+    } else if ident.eq_ignore_ascii_case("border-box") {
+        Ok(BoxSizing::BorderBox)
+    } else {
+        Err(CssParseError)
+    }
+}
+
+/// Parses CSS `aspect-ratio` (`auto`, `<number>`, or `<number> / <number>`).
+///
+/// # Errors
+/// Returns [`CssParseError`] on invalid ratios.
+pub fn parse_aspect_ratio(input: &mut Parser<'_, '_>) -> Result<Option<f32>, CssParseError> {
+    if input
+        .try_parse(|p| p.expect_ident_matching("auto"))
+        .is_ok()
+    {
+        return Ok(None);
+    }
+    let num = input.expect_number().map_err(|_| CssParseError)?;
+    if num <= 0.0 || !num.is_finite() {
+        return Err(CssParseError);
+    }
+    if input.try_parse(|p| p.expect_delim('/')).is_ok() {
+        let den = input.expect_number().map_err(|_| CssParseError)?;
+        if den <= 0.0 || !den.is_finite() {
+            return Err(CssParseError);
+        }
+        Ok(Some(num / den))
+    } else {
+        Ok(Some(num))
+    }
+}
+
+/// Parses CSS `letter-spacing` (`normal` or a length).
+///
+/// # Errors
+/// Returns [`CssParseError`] on invalid values.
+pub fn parse_letter_spacing(input: &mut Parser<'_, '_>) -> Result<Length, CssParseError> {
+    if input
+        .try_parse(|p| p.expect_ident_matching("normal"))
+        .is_ok()
+    {
+        return Ok(Length::Zero);
+    }
+    parse_length(input)
+}
+
+/// Parses CSS `border-radius` (1 to 4 lengths; optional `/` vertical radii ignored gracefully).
+///
+/// # Errors
+/// Returns [`CssParseError`] if no valid length is found.
+pub fn parse_border_radius(
+    input: &mut Parser<'_, '_>,
+) -> Result<BorderRadiusLengths, CssParseError> {
+    let mut vals = Vec::with_capacity(4);
+    while vals.len() < 4 {
+        match input.try_parse(parse_length) {
+            Ok(len) => vals.push(len),
+            Err(CssParseError) => break,
+        }
+    }
+    // Consume optional `/ <vertical-radii>` syntax if present.
+    if input.try_parse(|p| p.expect_delim('/')).is_ok() {
+        let mut count = 0;
+        while count < 4 && input.try_parse(parse_length).is_ok() {
+            count += 1;
+        }
+        if count == 0 {
+            return Err(CssParseError);
+        }
+    }
+
+    match vals.as_slice() {
+        [a] => Ok(BorderRadiusLengths {
+            top_left: *a,
+            top_right: *a,
+            bottom_right: *a,
+            bottom_left: *a,
+        }),
+        [tl_br, tr_bl] => Ok(BorderRadiusLengths {
+            top_left: *tl_br,
+            top_right: *tr_bl,
+            bottom_right: *tl_br,
+            bottom_left: *tr_bl,
+        }),
+        [tl, tr_bl, br] => Ok(BorderRadiusLengths {
+            top_left: *tl,
+            top_right: *tr_bl,
+            bottom_right: *br,
+            bottom_left: *tr_bl,
+        }),
+        [tl, tr, br, bl] => Ok(BorderRadiusLengths {
+            top_left: *tl,
+            top_right: *tr,
+            bottom_right: *br,
+            bottom_left: *bl,
+        }),
+        _ => Err(CssParseError),
+    }
+}
+
+/// Parses CSS `flex-direction`.
+///
+/// # Errors
+/// Returns [`CssParseError`] on unrecognized keywords.
+pub fn parse_flex_direction(input: &mut Parser<'_, '_>) -> Result<FlexDirection, CssParseError> {
+    let ident = input.expect_ident().map_err(|_| CssParseError)?;
+    if ident.eq_ignore_ascii_case("row") {
+        Ok(FlexDirection::Row)
+    } else if ident.eq_ignore_ascii_case("row-reverse") {
+        Ok(FlexDirection::RowReverse)
+    } else if ident.eq_ignore_ascii_case("column") {
+        Ok(FlexDirection::Column)
+    } else if ident.eq_ignore_ascii_case("column-reverse") {
+        Ok(FlexDirection::ColumnReverse)
+    } else {
+        Err(CssParseError)
+    }
+}
+
+/// Parses CSS `flex-wrap`.
+///
+/// # Errors
+/// Returns [`CssParseError`] on unrecognized keywords.
+pub fn parse_flex_wrap(input: &mut Parser<'_, '_>) -> Result<FlexWrap, CssParseError> {
+    let ident = input.expect_ident().map_err(|_| CssParseError)?;
+    if ident.eq_ignore_ascii_case("nowrap") {
+        Ok(FlexWrap::NoWrap)
+    } else if ident.eq_ignore_ascii_case("wrap") {
+        Ok(FlexWrap::Wrap)
+    } else if ident.eq_ignore_ascii_case("wrap-reverse") {
+        Ok(FlexWrap::WrapReverse)
+    } else {
+        Err(CssParseError)
+    }
+}
+
+/// Parses CSS `flex-flow` shorthand (`<flex-direction> || <flex-wrap>`).
+///
+/// # Errors
+/// Returns [`CssParseError`] if neither direction nor wrap is found.
+pub fn parse_flex_flow(
+    input: &mut Parser<'_, '_>,
+) -> Result<(Option<FlexDirection>, Option<FlexWrap>), CssParseError> {
+    let mut dir = None;
+    let mut wrap = None;
+    for _ in 0..2 {
+        if dir.is_none()
+            && let Ok(d) = input.try_parse(parse_flex_direction)
+        {
+            dir = Some(d);
+            continue;
+        }
+        if wrap.is_none()
+            && let Ok(w) = input.try_parse(parse_flex_wrap)
+        {
+            wrap = Some(w);
+            continue;
+        }
+        break;
+    }
+    if dir.is_none() && wrap.is_none() {
+        return Err(CssParseError);
+    }
+    Ok((dir, wrap))
+}
+
+/// Parses a non-negative floating-point number (for `flex-grow`, `flex-shrink`).
+///
+/// # Errors
+/// Returns [`CssParseError`] if not a finite non-negative number.
+pub fn parse_non_negative_f32(input: &mut Parser<'_, '_>) -> Result<f32, CssParseError> {
+    let n = input.expect_number().map_err(|_| CssParseError)?;
+    if n < 0.0 || !n.is_finite() {
+        return Err(CssParseError);
+    }
+    Ok(n)
+}
+
+/// Parses a signed integer (for `order`).
+///
+/// # Errors
+/// Returns [`CssParseError`] if not an integer.
+pub fn parse_i32(input: &mut Parser<'_, '_>) -> Result<i32, CssParseError> {
+    input.expect_integer().map_err(|_| CssParseError)
+}
+
+/// Parses CSS `flex` shorthand (`none`, `auto`, `initial`, or grow/shrink/basis combinations).
+///
+/// # Errors
+/// Returns [`CssParseError`] on unrecognized syntax.
+pub fn parse_flex_shorthand(input: &mut Parser<'_, '_>) -> Result<FlexShorthand, CssParseError> {
+    if input
+        .try_parse(|p| p.expect_ident_matching("none"))
+        .is_ok()
+    {
+        return Ok(FlexShorthand {
+            grow: 0.0,
+            shrink: 0.0,
+            basis: SizeLength::Auto,
+        });
+    }
+    if input
+        .try_parse(|p| p.expect_ident_matching("auto"))
+        .is_ok()
+    {
+        return Ok(FlexShorthand {
+            grow: 1.0,
+            shrink: 1.0,
+            basis: SizeLength::Auto,
+        });
+    }
+    if input
+        .try_parse(|p| p.expect_ident_matching("initial"))
+        .is_ok()
+    {
+        return Ok(FlexShorthand {
+            grow: 0.0,
+            shrink: 1.0,
+            basis: SizeLength::Auto,
+        });
+    }
+
+    let mut grow: Option<f32> = None;
+    let mut shrink: Option<f32> = None;
+    let mut basis: Option<SizeLength> = None;
+
+    // CSS `flex` grammar: `[ <flex-grow> <flex-shrink>? || <flex-basis> ]`.
+    for _ in 0..2 {
+        if grow.is_none()
+            && let Ok(g) = input.try_parse(parse_non_negative_f32)
+        {
+            grow = Some(g);
+            if let Ok(s) = input.try_parse(parse_non_negative_f32) {
+                shrink = Some(s);
+            }
+            continue;
+        }
+        if basis.is_none()
+            && let Ok(b) = input.try_parse(parse_size_length)
+        {
+            basis = Some(b);
+            continue;
+        }
+        break;
+    }
+
+    match (grow, shrink, basis) {
+        (Some(g), s, b) => Ok(FlexShorthand {
+            grow: g,
+            shrink: s.unwrap_or(1.0),
+            basis: b.unwrap_or(SizeLength::Length(Length::Zero)),
+        }),
+        (None, None, Some(b)) => Ok(FlexShorthand {
+            grow: 1.0,
+            shrink: 1.0,
+            basis: b,
+        }),
+        _ => Err(CssParseError),
+    }
+}
+
+/// Parses CSS `justify-content`.
+///
+/// # Errors
+/// Returns [`CssParseError`] on unrecognized keywords.
+pub fn parse_justify_content(input: &mut Parser<'_, '_>) -> Result<JustifyContent, CssParseError> {
+    let ident = input.expect_ident().map_err(|_| CssParseError)?;
+    if ident.eq_ignore_ascii_case("flex-start")
+        || ident.eq_ignore_ascii_case("start")
+        || ident.eq_ignore_ascii_case("left")
+        || ident.eq_ignore_ascii_case("normal")
+    {
+        Ok(JustifyContent::FlexStart)
+    } else if ident.eq_ignore_ascii_case("flex-end")
+        || ident.eq_ignore_ascii_case("end")
+        || ident.eq_ignore_ascii_case("right")
+    {
+        Ok(JustifyContent::FlexEnd)
+    } else if ident.eq_ignore_ascii_case("center") {
+        Ok(JustifyContent::Center)
+    } else if ident.eq_ignore_ascii_case("space-between") {
+        Ok(JustifyContent::SpaceBetween)
+    } else if ident.eq_ignore_ascii_case("space-around") {
+        Ok(JustifyContent::SpaceAround)
+    } else if ident.eq_ignore_ascii_case("space-evenly") {
+        Ok(JustifyContent::SpaceEvenly)
+    } else if ident.eq_ignore_ascii_case("stretch") {
+        Ok(JustifyContent::Stretch)
+    } else {
+        Err(CssParseError)
+    }
+}
+
+/// Parses CSS `align-items`.
+///
+/// # Errors
+/// Returns [`CssParseError`] on unrecognized keywords.
+pub fn parse_align_items(input: &mut Parser<'_, '_>) -> Result<AlignItems, CssParseError> {
+    let ident = input.expect_ident().map_err(|_| CssParseError)?;
+    if ident.eq_ignore_ascii_case("stretch") || ident.eq_ignore_ascii_case("normal") {
+        Ok(AlignItems::Stretch)
+    } else if ident.eq_ignore_ascii_case("flex-start")
+        || ident.eq_ignore_ascii_case("start")
+        || ident.eq_ignore_ascii_case("self-start")
+    {
+        Ok(AlignItems::FlexStart)
+    } else if ident.eq_ignore_ascii_case("flex-end")
+        || ident.eq_ignore_ascii_case("end")
+        || ident.eq_ignore_ascii_case("self-end")
+    {
+        Ok(AlignItems::FlexEnd)
+    } else if ident.eq_ignore_ascii_case("center") {
+        Ok(AlignItems::Center)
+    } else if ident.eq_ignore_ascii_case("baseline") {
+        Ok(AlignItems::Baseline)
+    } else {
+        Err(CssParseError)
+    }
+}
+
+/// Parses CSS `align-self`.
+///
+/// # Errors
+/// Returns [`CssParseError`] on unrecognized keywords.
+pub fn parse_align_self(input: &mut Parser<'_, '_>) -> Result<AlignSelf, CssParseError> {
+    let ident = input.expect_ident().map_err(|_| CssParseError)?;
+    if ident.eq_ignore_ascii_case("auto") {
+        Ok(AlignSelf::Auto)
+    } else if ident.eq_ignore_ascii_case("stretch") || ident.eq_ignore_ascii_case("normal") {
+        Ok(AlignSelf::Stretch)
+    } else if ident.eq_ignore_ascii_case("flex-start")
+        || ident.eq_ignore_ascii_case("start")
+        || ident.eq_ignore_ascii_case("self-start")
+    {
+        Ok(AlignSelf::FlexStart)
+    } else if ident.eq_ignore_ascii_case("flex-end")
+        || ident.eq_ignore_ascii_case("end")
+        || ident.eq_ignore_ascii_case("self-end")
+    {
+        Ok(AlignSelf::FlexEnd)
+    } else if ident.eq_ignore_ascii_case("center") {
+        Ok(AlignSelf::Center)
+    } else if ident.eq_ignore_ascii_case("baseline") {
+        Ok(AlignSelf::Baseline)
+    } else {
+        Err(CssParseError)
+    }
+}
+
+/// Parses CSS `align-content`.
+///
+/// # Errors
+/// Returns [`CssParseError`] on unrecognized keywords.
+pub fn parse_align_content(input: &mut Parser<'_, '_>) -> Result<AlignContent, CssParseError> {
+    let ident = input.expect_ident().map_err(|_| CssParseError)?;
+    if ident.eq_ignore_ascii_case("stretch") || ident.eq_ignore_ascii_case("normal") {
+        Ok(AlignContent::Stretch)
+    } else if ident.eq_ignore_ascii_case("flex-start") || ident.eq_ignore_ascii_case("start") {
+        Ok(AlignContent::FlexStart)
+    } else if ident.eq_ignore_ascii_case("flex-end") || ident.eq_ignore_ascii_case("end") {
+        Ok(AlignContent::FlexEnd)
+    } else if ident.eq_ignore_ascii_case("center") {
+        Ok(AlignContent::Center)
+    } else if ident.eq_ignore_ascii_case("space-between") {
+        Ok(AlignContent::SpaceBetween)
+    } else if ident.eq_ignore_ascii_case("space-around") {
+        Ok(AlignContent::SpaceAround)
+    } else if ident.eq_ignore_ascii_case("space-evenly") {
+        Ok(AlignContent::SpaceEvenly)
+    } else {
+        Err(CssParseError)
+    }
+}
+
+/// Parses CSS `justify-items`.
+///
+/// # Errors
+/// Returns [`CssParseError`] on unrecognized keywords.
+pub fn parse_justify_items(input: &mut Parser<'_, '_>) -> Result<JustifyItems, CssParseError> {
+    let ident = input.expect_ident().map_err(|_| CssParseError)?;
+    if ident.eq_ignore_ascii_case("stretch") || ident.eq_ignore_ascii_case("normal") {
+        Ok(JustifyItems::Stretch)
+    } else if ident.eq_ignore_ascii_case("start")
+        || ident.eq_ignore_ascii_case("flex-start")
+        || ident.eq_ignore_ascii_case("left")
+    {
+        Ok(JustifyItems::Start)
+    } else if ident.eq_ignore_ascii_case("end")
+        || ident.eq_ignore_ascii_case("flex-end")
+        || ident.eq_ignore_ascii_case("right")
+    {
+        Ok(JustifyItems::End)
+    } else if ident.eq_ignore_ascii_case("center") {
+        Ok(JustifyItems::Center)
+    } else {
+        Err(CssParseError)
+    }
+}
+
+/// Parses CSS `justify-self`.
+///
+/// # Errors
+/// Returns [`CssParseError`] on unrecognized keywords.
+pub fn parse_justify_self(input: &mut Parser<'_, '_>) -> Result<JustifySelf, CssParseError> {
+    let ident = input.expect_ident().map_err(|_| CssParseError)?;
+    if ident.eq_ignore_ascii_case("auto") {
+        Ok(JustifySelf::Auto)
+    } else if ident.eq_ignore_ascii_case("stretch") || ident.eq_ignore_ascii_case("normal") {
+        Ok(JustifySelf::Stretch)
+    } else if ident.eq_ignore_ascii_case("start")
+        || ident.eq_ignore_ascii_case("flex-start")
+        || ident.eq_ignore_ascii_case("left")
+    {
+        Ok(JustifySelf::Start)
+    } else if ident.eq_ignore_ascii_case("end")
+        || ident.eq_ignore_ascii_case("flex-end")
+        || ident.eq_ignore_ascii_case("right")
+    {
+        Ok(JustifySelf::End)
+    } else if ident.eq_ignore_ascii_case("center") {
+        Ok(JustifySelf::Center)
+    } else {
+        Err(CssParseError)
+    }
+}
+
+/// Parses CSS `gap` shorthand (`<row-gap> <column-gap>?`).
+///
+/// # Errors
+/// Returns [`CssParseError`] if no valid gap length is found.
+pub fn parse_gap(input: &mut Parser<'_, '_>) -> Result<GapLengths, CssParseError> {
+    let row = parse_gap_single(input)?;
+    let column = input.try_parse(parse_gap_single).unwrap_or(row);
+    Ok(GapLengths { row, column })
+}
+
+/// Parses a single `row-gap` / `column-gap` value (`normal` or length/percentage).
+///
+/// # Errors
+/// Returns [`CssParseError`] on invalid values.
+pub fn parse_gap_single(input: &mut Parser<'_, '_>) -> Result<Length, CssParseError> {
+    if input
+        .try_parse(|p| p.expect_ident_matching("normal"))
+        .is_ok()
+    {
+        return Ok(Length::Zero);
+    }
+    parse_length(input)
+}
+
+/// Parses CSS `grid-auto-flow` (`row`, `column`, `dense`, `row dense`, `column dense`).
+///
+/// # Errors
+/// Returns [`CssParseError`] on unrecognized tokens.
+pub fn parse_grid_auto_flow(input: &mut Parser<'_, '_>) -> Result<GridAutoFlow, CssParseError> {
+    let mut is_col = false;
+    let mut saw_dir = false;
+    let mut dense = false;
+    let mut parsed_any = false;
+
+    while let Ok(ident) = input.try_parse(|p| p.expect_ident().map(ToString::to_string)) {
+        if ident.eq_ignore_ascii_case("row") && !saw_dir {
+            is_col = false;
+            saw_dir = true;
+            parsed_any = true;
+        } else if ident.eq_ignore_ascii_case("column") && !saw_dir {
+            is_col = true;
+            saw_dir = true;
+            parsed_any = true;
+        } else if ident.eq_ignore_ascii_case("dense") && !dense {
+            dense = true;
+            parsed_any = true;
+        } else {
+            return Err(CssParseError);
+        }
+    }
+
+    if !parsed_any {
+        return Err(CssParseError);
+    }
+
+    Ok(match (is_col, dense) {
+        (false, false) => GridAutoFlow::Row,
+        (false, true) => GridAutoFlow::RowDense,
+        (true, false) => GridAutoFlow::Column,
+        (true, true) => GridAutoFlow::ColumnDense,
+    })
+}
+
+fn parse_grid_track_breadth(
+    input: &mut Parser<'_, '_>,
+) -> Result<RawGridTrackBreadth, CssParseError> {
+    let state = input.state();
+    match input.next().map_err(|_| CssParseError)? {
+        Token::Ident(ident) => {
+            if ident.eq_ignore_ascii_case("auto") {
+                Ok(RawGridTrackBreadth::Auto)
+            } else if ident.eq_ignore_ascii_case("min-content") {
+                Ok(RawGridTrackBreadth::MinContent)
+            } else if ident.eq_ignore_ascii_case("max-content") {
+                Ok(RawGridTrackBreadth::MaxContent)
+            } else {
+                input.reset(&state);
+                Err(CssParseError)
+            }
+        }
+        Token::Dimension { value, unit, .. } if unit.eq_ignore_ascii_case("fr") => {
+            if *value < 0.0 || !value.is_finite() {
+                return Err(CssParseError);
+            }
+            Ok(RawGridTrackBreadth::Fr(*value))
+        }
+        _ => {
+            input.reset(&state);
+            parse_length(input).map(RawGridTrackBreadth::Length)
+        }
+    }
+}
+
+fn parse_grid_track_size(input: &mut Parser<'_, '_>) -> Result<RawGridTrackSize, CssParseError> {
+    if let Ok((min_b, max_b)) = input.try_parse(|p| {
+        p.expect_function_matching("minmax")
+            .map_err(|_| CssParseError)?;
+        p.parse_nested_block(|args| {
+            let min_b = parse_grid_track_breadth(args).map_err(|_| args.new_custom_error(()))?;
+            args.expect_comma().map_err(|_| args.new_custom_error(()))?;
+            let max_b = parse_grid_track_breadth(args).map_err(|_| args.new_custom_error(()))?;
+            Ok((min_b, max_b))
+        })
+        .map_err(|_: cssparser::ParseError<'_, ()>| CssParseError)
+    }) {
+        return Ok(RawGridTrackSize::MinMax(min_b, max_b));
+    }
+
+    parse_grid_track_breadth(input).map(RawGridTrackSize::Single)
+}
+
+/// Parses CSS `grid-template-columns` / `grid-template-rows`.
+///
+/// # Errors
+/// Returns [`CssParseError`] if no valid track list is parsed.
+pub fn parse_grid_template_tracks(
+    input: &mut Parser<'_, '_>,
+) -> Result<Vec<RawGridTrackEntry>, CssParseError> {
+    if input
+        .try_parse(|p| p.expect_ident_matching("none"))
+        .is_ok()
+    {
+        return Ok(Vec::new());
+    }
+
+    let mut entries = Vec::new();
+    loop {
+        input.skip_whitespace();
+        if input.is_exhausted() {
+            break;
+        }
+        // Optional line names `[name1 name2]` are skipped gracefully.
+        let _ = input.try_parse(|p| {
+            p.expect_square_bracket_block()
+                .map_err(|_| CssParseError)?;
+            Ok::<_, CssParseError>(())
+        });
+        input.skip_whitespace();
+        if input.is_exhausted() {
+            break;
+        }
+
+        if let Ok((count, tracks)) = input.try_parse(|p| {
+            p.expect_function_matching("repeat")
+                .map_err(|_| CssParseError)?;
+            p.parse_nested_block(|args| {
+                let count = if args
+                    .try_parse(|a| a.expect_ident_matching("auto-fill"))
+                    .is_ok()
+                {
+                    GridRepeatCount::AutoFill
+                } else if args
+                    .try_parse(|a| a.expect_ident_matching("auto-fit"))
+                    .is_ok()
+                {
+                    GridRepeatCount::AutoFit
+                } else {
+                    let n = args.expect_integer().map_err(|_| args.new_custom_error(()))?;
+                    if n < 1 {
+                        return Err(args.new_custom_error(()));
+                    }
+                    GridRepeatCount::Count(u16::try_from(n).unwrap_or(u16::MAX))
+                };
+                args.expect_comma().map_err(|_| args.new_custom_error(()))?;
+                let mut repeated = Vec::new();
+                while let Ok(sz) = args.try_parse(parse_grid_track_size) {
+                    repeated.push(sz);
+                }
+                if repeated.is_empty() {
+                    return Err(args.new_custom_error(()));
+                }
+                Ok((count, repeated))
+            })
+            .map_err(|_: cssparser::ParseError<'_, ()>| CssParseError)
+        }) {
+            entries.push(RawGridTrackEntry::Repeat(count, tracks));
+            continue;
+        }
+
+        if let Ok(sz) = input.try_parse(parse_grid_track_size) {
+            entries.push(RawGridTrackEntry::Single(sz));
+            continue;
+        }
+
+        break;
+    }
+
+    if entries.is_empty() {
+        return Err(CssParseError);
+    }
+    Ok(entries)
+}
+
+/// Parses CSS `grid-auto-columns` / `grid-auto-rows`.
+///
+/// # Errors
+/// Returns [`CssParseError`] if no valid track sizing function is parsed.
+pub fn parse_grid_auto_tracks(
+    input: &mut Parser<'_, '_>,
+) -> Result<Vec<RawGridTrackSize>, CssParseError> {
+    let mut tracks = Vec::new();
+    while let Ok(sz) = input.try_parse(parse_grid_track_size) {
+        tracks.push(sz);
+    }
+    if tracks.is_empty() {
+        return Err(CssParseError);
+    }
+    Ok(tracks)
+}
+
+/// Parses a single grid line placement (`auto`, `<integer>`, or `span <integer>`).
+///
+/// # Errors
+/// Returns [`CssParseError`] on unrecognized syntax.
+pub fn parse_grid_line_placement(
+    input: &mut Parser<'_, '_>,
+) -> Result<GridLinePlacement, CssParseError> {
+    if input
+        .try_parse(|p| p.expect_ident_matching("auto"))
+        .is_ok()
+    {
+        return Ok(GridLinePlacement::Auto);
+    }
+    if input
+        .try_parse(|p| p.expect_ident_matching("span"))
+        .is_ok()
+    {
+        let n = input.try_parse(Parser::expect_integer).unwrap_or(1);
+        if n < 1 {
+            return Err(CssParseError);
+        }
+        return Ok(GridLinePlacement::Span(u16::try_from(n).unwrap_or(u16::MAX)));
+    }
+    let line = input.expect_integer().map_err(|_| CssParseError)?;
+    if line == 0 {
+        return Err(CssParseError);
+    }
+    let clamped = i16::try_from(line).unwrap_or(if line > 0 { i16::MAX } else { i16::MIN });
+    Ok(GridLinePlacement::Line(clamped))
+}
+
+/// Parses CSS `grid-column` / `grid-row` shorthand (`<start>` or `<start> / <end>`).
+///
+/// # Errors
+/// Returns [`CssParseError`] on invalid placements.
+pub fn parse_grid_line_shorthand(
+    input: &mut Parser<'_, '_>,
+) -> Result<(GridLinePlacement, GridLinePlacement), CssParseError> {
+    let start = parse_grid_line_placement(input)?;
+    let end = if input.try_parse(|p| p.expect_delim('/')).is_ok() {
+        parse_grid_line_placement(input)?
+    } else {
+        GridLinePlacement::Auto
+    };
+    Ok((start, end))
+}
+
+/// Parses CSS `object-fit` (`fill`, `contain`, `cover`, `none`, `scale-down`).
+///
+/// # Errors
+/// Returns [`CssParseError`] on unrecognized keywords.
+pub fn parse_object_fit(input: &mut Parser<'_, '_>) -> Result<ObjectFit, CssParseError> {
+    let ident = input.expect_ident().map_err(|_| CssParseError)?;
+    if ident.eq_ignore_ascii_case("fill") {
+        Ok(ObjectFit::Fill)
+    } else if ident.eq_ignore_ascii_case("contain") {
+        Ok(ObjectFit::Contain)
+    } else if ident.eq_ignore_ascii_case("cover") {
+        Ok(ObjectFit::Cover)
+    } else if ident.eq_ignore_ascii_case("none") {
+        Ok(ObjectFit::None)
+    } else if ident.eq_ignore_ascii_case("scale-down") {
+        Ok(ObjectFit::ScaleDown)
+    } else {
+        Err(CssParseError)
+    }
 }

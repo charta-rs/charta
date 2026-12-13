@@ -407,6 +407,101 @@ impl Document {
         }
         sheets
     }
+
+    /// Serializes an inline `<svg>` element subtree into standalone XML bytes suitable for
+    /// SVG parsers such as `usvg`.
+    ///
+    /// Automatically injects `xmlns="http://www.w3.org/2000/svg"` on the root `<svg>` element
+    /// if missing, and optionally sets a fallback `font-family` attribute on the root when none
+    /// is declared on the element.
+    #[must_use]
+    pub fn serialize_svg(&self, svg_id: NodeId, default_font_family: Option<&str>) -> String {
+        let mut out = String::new();
+        self.write_xml_node(svg_id, true, default_font_family, &mut out);
+        out
+    }
+
+    fn write_xml_node(
+        &self,
+        node_id: NodeId,
+        is_svg_root: bool,
+        default_font_family: Option<&str>,
+        out: &mut String,
+    ) {
+        match &self.get(node_id).data {
+            NodeData::Element(el) => {
+                out.push('<');
+                out.push_str(&el.tag);
+
+                let mut has_xmlns = false;
+                let mut has_font_family = false;
+                for attr in &el.attrs {
+                    if attr.name.eq_ignore_ascii_case("xmlns") {
+                        has_xmlns = true;
+                    }
+                    if attr.name.eq_ignore_ascii_case("font-family") {
+                        has_font_family = true;
+                    }
+                    out.push(' ');
+                    out.push_str(&attr.name);
+                    out.push_str("=\"");
+                    push_xml_attr_escaped(&attr.value, out);
+                    out.push('"');
+                }
+                if is_svg_root && !has_xmlns {
+                    out.push_str(" xmlns=\"http://www.w3.org/2000/svg\"");
+                }
+                if is_svg_root
+                    && !has_font_family
+                    && let Some(family) = default_font_family
+                    && !family.is_empty()
+                {
+                    out.push_str(" font-family=\"");
+                    push_xml_attr_escaped(family, out);
+                    out.push('"');
+                }
+
+                if self.get(node_id).first_child.is_none() {
+                    out.push_str("/>");
+                } else {
+                    out.push('>');
+                    for child_id in self.children(node_id) {
+                        self.write_xml_node(child_id, false, None, out);
+                    }
+                    out.push_str("</");
+                    out.push_str(&el.tag);
+                    out.push('>');
+                }
+            }
+            NodeData::Text(text) => {
+                push_xml_text_escaped(text, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn push_xml_text_escaped(s: &str, out: &mut String) {
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(ch),
+        }
+    }
+}
+
+fn push_xml_attr_escaped(s: &str, out: &mut String) {
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            _ => out.push(ch),
+        }
+    }
 }
 
 impl Default for Document {
