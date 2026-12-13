@@ -165,11 +165,13 @@ impl PyEngine {
         }
     }
 
-    /// Registers an in-memory OpenType/TrueType font file (`.ttf`, `.otf`, `.ttc`).
-    fn register_font(&self, py: Python<'_>, data: &[u8]) {
+    /// Registers an in-memory OpenType/TrueType/WOFF/WOFF2 font file (`.ttf`, `.otf`, `.ttc`,
+    /// `.woff`, `.woff2`), optionally overriding its CSS `font-family` alias name.
+    #[pyo3(signature = (data, *, family_name = None))]
+    fn register_font(&self, py: Python<'_>, data: &[u8], family_name: Option<String>) {
         let owned = data.to_vec();
         let engine = Arc::clone(&self.inner);
-        py.detach(move || engine.register_font(owned));
+        py.detach(move || engine.register_font_with_family(owned, family_name.as_deref()));
     }
 
     /// Renders an HTML string into deterministic PDF bytes with the GIL released.

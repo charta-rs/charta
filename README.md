@@ -65,3 +65,4 @@ HTML("invoice.html").write_pdf("invoice.pdf", stylesheets=[CSS(string="@page { s
 - [x] **Phase 2:** Real business documents (full HTML tables with repeating `<thead>`/`<tfoot>`, Flexbox/Grid via `taffy`, PNG/JPEG/SVG)
 - [x] **Phase 3:** CSS Paged Media mastery (16 `@page` margin boxes, named pages, `running()`, `string-set`, `counter(pages)`, `orphans`/`widows`, links & `/Outlines` bookmarks)
 - [x] **Phase 4:** Profiling & SVG flamegraphs, lock-free Rayon parallelism, fuzzing & depth hardening, and PyO3 drop-in Python wheel (`from charta import HTML`)
+- [x] **Phase 5a:** Modern CSS & Web Fonts (`@font-face` TTF/OTF/WOFF/WOFF2 + data URIs, CSS custom properties `--*`/`var()`, and `calc()`/`min()`/`max()`/`clamp()`)

@@ -9,6 +9,7 @@ use cssparser::{
 };
 
 use crate::selector::{Selector, parse_selector_list};
+use crate::vars::{consume_raw_value_with_important, parser_contains_var};
 use crate::values::{
     BorderRadiusLengths, BorderShorthand, BoxLengths, ColorValue, FlexShorthand, FontSizeValue,
     GapLengths, Length, LineHeightValue, MarginBoxLengths, MarginLength, RawGridTrackEntry,
@@ -35,11 +36,34 @@ use crate::{
     TextTransform, VerticalAlign,
 };
 
-/// A parsed CSS stylesheet containing style rules and `@page` rules in source order.
+/// One `src` entry inside an `@font-face` rule.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FontFaceSrc {
+    /// `url("...") [format("...")]`
+    Url {
+        url: String,
+        format: Option<String>,
+    },
+    /// `local("Font Name")`
+    Local(String),
+}
+
+/// A parsed CSS `@font-face` rule.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FontFaceRule {
+    pub family: String,
+    pub sources: Vec<FontFaceSrc>,
+    /// Optional `(min_weight, max_weight)` weight descriptor (`100..=900`).
+    pub weight: Option<(u16, u16)>,
+    pub style: Option<FontStyle>,
+}
+
+/// A parsed CSS stylesheet containing style rules, `@page` rules, and `@font-face` rules in source order.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Stylesheet {
     pub rules: Vec<StyleRule>,
     pub page_rules: Vec<PageRule>,
+    pub font_faces: Vec<FontFaceRule>,
 }
 
 /// A qualified CSS style rule (`selector, ... { declarations }`).
@@ -240,6 +264,10 @@ pub enum Property {
     BreakInside(BreakRule),
     Orphans(u16),
     Widows(u16),
+    /// A CSS custom property declaration (`--name: <raw value>`).
+    Custom { name: String, value: String },
+    /// A standard property declaration containing `var(...)`, deferred until cascade substitution.
+    DeferredVar { name: String, raw_value: String },
 }
 
 /// Parses a CSS stylesheet string into a [`Stylesheet`], tolerating unknown rules/properties
@@ -273,9 +301,15 @@ fn parse_top_level_rules(parser: &mut Parser<'_, '_>, sheet: &mut Stylesheet) {
         match parsed {
             TopLevelRule::Style(rule) => sheet.rules.push(rule),
             TopLevelRule::Page(page) => sheet.page_rules.push(page),
+            TopLevelRule::FontFace(ff) => {
+                if !ff.family.is_empty() && !ff.sources.is_empty() {
+                    sheet.font_faces.push(ff);
+                }
+            }
             TopLevelRule::Media(nested) => {
                 sheet.rules.extend(nested.rules);
                 sheet.page_rules.extend(nested.page_rules);
+                sheet.font_faces.extend(nested.font_faces);
             }
         }
     }
@@ -284,11 +318,13 @@ fn parse_top_level_rules(parser: &mut Parser<'_, '_>, sheet: &mut Stylesheet) {
 enum TopLevelRule {
     Style(StyleRule),
     Page(PageRule),
+    FontFace(FontFaceRule),
     Media(Stylesheet),
 }
 
 enum AtRulePrelude {
     Page(Vec<PageSelector>),
+    FontFace,
     Media { matches_print: bool },
 }
 
@@ -333,6 +369,12 @@ impl<'i> AtRuleParser<'i> for TopLevelRuleParser {
         if name.eq_ignore_ascii_case("page") {
             let selectors = parse_page_prelude(input).map_err(|()| input.new_custom_error(()))?;
             Ok(AtRulePrelude::Page(selectors))
+        } else if name.eq_ignore_ascii_case("font-face") {
+            input.skip_whitespace();
+            if !input.is_exhausted() {
+                return Err(input.new_custom_error(()));
+            }
+            Ok(AtRulePrelude::FontFace)
         } else if name.eq_ignore_ascii_case("media") {
             let matches_print = parse_media_matches_print(input);
             Ok(AtRulePrelude::Media { matches_print })
@@ -374,6 +416,20 @@ impl<'i> AtRuleParser<'i> for TopLevelRuleParser {
                     }
                 }
                 Ok(TopLevelRule::Page(page_rule))
+            }
+            AtRulePrelude::FontFace => {
+                let mut rule = FontFaceRule::default();
+                let mut decl_parser = FontFaceBodyParser;
+                let iter = RuleBodyParser::new(input, &mut decl_parser);
+                for item in iter.flatten() {
+                    match item {
+                        FontFaceDescriptor::Family(f) => rule.family = f,
+                        FontFaceDescriptor::Src(srcs) => rule.sources = srcs,
+                        FontFaceDescriptor::Weight(w) => rule.weight = Some(w),
+                        FontFaceDescriptor::Style(s) => rule.style = Some(s),
+                    }
+                }
+                Ok(TopLevelRule::FontFace(rule))
             }
             AtRulePrelude::Media { matches_print } => {
                 let mut nested = Stylesheet::default();
@@ -479,6 +535,27 @@ impl<'i> DeclarationParser<'i> for PageBodyParser {
         input: &mut Parser<'i, 't>,
         _declaration_start: &ParserState,
     ) -> Result<Self::Declaration, ParseError<'i, Self::Error>> {
+        if name.starts_with("--") {
+            let (value, important) = consume_raw_value_with_important(input);
+            return Ok(PageDescriptor::StyleDecl(Declaration {
+                property: Property::Custom {
+                    name: name.to_string(),
+                    value,
+                },
+                important,
+            }));
+        }
+        if parser_contains_var(input) {
+            let (raw_value, important) = consume_raw_value_with_important(input);
+            return Ok(PageDescriptor::StyleDecl(Declaration {
+                property: Property::DeferredVar {
+                    name: name.to_ascii_lowercase(),
+                    raw_value,
+                },
+                important,
+            }));
+        }
+
         let desc = if name.eq_ignore_ascii_case("size") {
             PageDescriptor::Size(parse_page_size(input).map_err(|_| input.new_custom_error(()))?)
         } else if name.eq_ignore_ascii_case("margin") {
@@ -587,6 +664,26 @@ impl<'i> DeclarationParser<'i> for StyleDeclarationParser {
         input: &mut Parser<'i, 't>,
         _declaration_start: &ParserState,
     ) -> Result<Self::Declaration, ParseError<'i, Self::Error>> {
+        if name.starts_with("--") {
+            let (value, important) = consume_raw_value_with_important(input);
+            return Ok(Declaration {
+                property: Property::Custom {
+                    name: name.to_string(),
+                    value,
+                },
+                important,
+            });
+        }
+        if parser_contains_var(input) {
+            let (raw_value, important) = consume_raw_value_with_important(input);
+            return Ok(Declaration {
+                property: Property::DeferredVar {
+                    name: name.to_ascii_lowercase(),
+                    raw_value,
+                },
+                important,
+            });
+        }
         let property =
             parse_property(&name, input).map_err(|_| input.new_custom_error(()))?;
         let important = input.try_parse(parse_important).is_ok();
@@ -623,8 +720,215 @@ impl RuleBodyItemParser<'_, Declaration, ()> for StyleDeclarationParser {
     }
 }
 
+enum FontFaceDescriptor {
+    Family(String),
+    Src(Vec<FontFaceSrc>),
+    Weight((u16, u16)),
+    Style(FontStyle),
+}
+
+struct FontFaceBodyParser;
+
+impl<'i> DeclarationParser<'i> for FontFaceBodyParser {
+    type Declaration = FontFaceDescriptor;
+    type Error = ();
+
+    fn parse_value<'t>(
+        &mut self,
+        name: CowRcStr<'i>,
+        input: &mut Parser<'i, 't>,
+        _declaration_start: &ParserState,
+    ) -> Result<Self::Declaration, ParseError<'i, Self::Error>> {
+        if name.eq_ignore_ascii_case("font-family") {
+            let families = parse_font_family(input).map_err(|_| input.new_custom_error(()))?;
+            let first = families.into_iter().next().ok_or_else(|| input.new_custom_error(()))?;
+            input.skip_whitespace();
+            if !input.is_exhausted() {
+                return Err(input.new_custom_error(()));
+            }
+            Ok(FontFaceDescriptor::Family(first))
+        } else if name.eq_ignore_ascii_case("src") {
+            let sources = parse_font_face_src_list(input).map_err(|_| input.new_custom_error(()))?;
+            Ok(FontFaceDescriptor::Src(sources))
+        } else if name.eq_ignore_ascii_case("font-weight") {
+            if input
+                .try_parse(|p| p.expect_ident_matching("auto"))
+                .is_ok()
+            {
+                return Ok(FontFaceDescriptor::Weight((400, 400)));
+            }
+            let first = parse_font_weight(input).map_err(|_| input.new_custom_error(()))?;
+            let second = input.try_parse(parse_font_weight).unwrap_or(first);
+            let lo = first.min(second);
+            let hi = first.max(second);
+            Ok(FontFaceDescriptor::Weight((lo, hi)))
+        } else if name.eq_ignore_ascii_case("font-style") {
+            if input
+                .try_parse(|p| p.expect_ident_matching("auto"))
+                .is_ok()
+            {
+                return Ok(FontFaceDescriptor::Style(FontStyle::Normal));
+            }
+            let style = parse_font_style(input).map_err(|_| input.new_custom_error(()))?;
+            // Consume optional oblique angle tokens (e.g. `oblique 14deg` or `oblique -10deg 20deg`).
+            while input.next().is_ok() {}
+            Ok(FontFaceDescriptor::Style(style))
+        } else {
+            Err(input.new_custom_error(()))
+        }
+    }
+}
+
+impl AtRuleParser<'_> for FontFaceBodyParser {
+    type Prelude = ();
+    type AtRule = FontFaceDescriptor;
+    type Error = ();
+}
+
+impl QualifiedRuleParser<'_> for FontFaceBodyParser {
+    type Prelude = ();
+    type QualifiedRule = FontFaceDescriptor;
+    type Error = ();
+}
+
+impl RuleBodyItemParser<'_, FontFaceDescriptor, ()> for FontFaceBodyParser {
+    fn parse_declarations(&self) -> bool {
+        true
+    }
+
+    fn parse_qualified(&self) -> bool {
+        false
+    }
+}
+
+fn parse_font_face_src_list(
+    input: &mut Parser<'_, '_>,
+) -> Result<Vec<FontFaceSrc>, crate::CssParseError> {
+    let mut sources = Vec::new();
+    loop {
+        input.skip_whitespace();
+        let token = input.next().map_err(|_| crate::CssParseError)?.clone();
+        match token {
+            Token::UnquotedUrl(url) => {
+                let format = parse_optional_font_format_and_tech(input);
+                sources.push(FontFaceSrc::Url {
+                    url: url.to_string(),
+                    format,
+                });
+            }
+            Token::Function(ref fn_name) if fn_name.eq_ignore_ascii_case("url") => {
+                let url = input
+                    .parse_nested_block(|args| {
+                        args.skip_whitespace();
+                        let s = args.expect_string_cloned()?;
+                        args.skip_whitespace();
+                        if !args.is_exhausted() {
+                            return Err(args.new_custom_error(()));
+                        }
+                        Ok(s.to_string())
+                    })
+                    .map_err(|_: ParseError<'_, ()>| crate::CssParseError)?;
+                let format = parse_optional_font_format_and_tech(input);
+                sources.push(FontFaceSrc::Url { url, format });
+            }
+            Token::Function(ref fn_name) if fn_name.eq_ignore_ascii_case("local") => {
+                let local_name = input
+                    .parse_nested_block(|args| {
+                        args.skip_whitespace();
+                        let state = args.state();
+                        if let Ok(s) = args.expect_string_cloned() {
+                            args.skip_whitespace();
+                            if !args.is_exhausted() {
+                                return Err(args.new_custom_error(()));
+                            }
+                            return Ok(s.to_string());
+                        }
+                        args.reset(&state);
+                        let first = args.expect_ident_cloned()?.to_string();
+                        let mut full = first;
+                        while let Ok(part) =
+                            args.try_parse(|p| p.expect_ident().map(ToString::to_string))
+                        {
+                            full.push(' ');
+                            full.push_str(&part);
+                        }
+                        args.skip_whitespace();
+                        if !args.is_exhausted() {
+                            return Err(args.new_custom_error(()));
+                        }
+                        Ok(full)
+                    })
+                    .map_err(|_: ParseError<'_, ()>| crate::CssParseError)?;
+                sources.push(FontFaceSrc::Local(local_name));
+            }
+            _ => return Err(crate::CssParseError),
+        }
+
+        if input.try_parse(Parser::expect_comma).is_err() {
+            break;
+        }
+    }
+
+    if sources.is_empty() {
+        return Err(crate::CssParseError);
+    }
+    Ok(sources)
+}
+
+fn parse_optional_font_format_and_tech(input: &mut Parser<'_, '_>) -> Option<String> {
+    let mut format = None;
+    loop {
+        if format.is_none()
+            && let Ok(fmt) = input.try_parse(|p| -> Result<String, ParseError<'_, ()>> {
+                p.expect_function_matching("format")?;
+                p.parse_nested_block(|args| {
+                    args.skip_whitespace();
+                    let state = args.state();
+                    if let Ok(s) = args.expect_string_cloned() {
+                        Ok(s.to_string())
+                    } else {
+                        args.reset(&state);
+                        Ok(args.expect_ident_cloned()?.to_string())
+                    }
+                })
+            })
+        {
+            format = Some(fmt);
+            continue;
+        }
+        // Gracefully skip CSS Fonts 4 `tech(...)` hints if present.
+        if input
+            .try_parse(|p| {
+                p.expect_function_matching("tech")?;
+                p.parse_nested_block(|args| {
+                    while args.next().is_ok() {}
+                    Ok::<_, ParseError<'_, ()>>(())
+                })
+            })
+            .is_ok()
+        {
+            continue;
+        }
+        break;
+    }
+    format
+}
+
+/// Parses a single property declaration value from a raw CSS value string (used after `var()` expansion).
+#[must_use]
+pub(crate) fn parse_property_from_str(name: &str, raw_value: &str) -> Option<Property> {
+    let mut input = ParserInput::new(raw_value);
+    let mut parser = Parser::new(&mut input);
+    let prop = parse_property(name, &mut parser).ok()?;
+    parser.skip_whitespace();
+    if !parser.is_exhausted() {
+        return None;
+    }
+    Some(prop)
+}
+
 #[allow(clippy::too_many_lines)]
-fn parse_property(name: &str, input: &mut Parser<'_, '_>) -> Result<Property, crate::CssParseError> {
+pub(crate) fn parse_property(name: &str, input: &mut Parser<'_, '_>) -> Result<Property, crate::CssParseError> {
     let lower = name.to_ascii_lowercase();
     match lower.as_str() {
         "display" => parse_display(input).map(Property::Display),
@@ -815,5 +1119,53 @@ mod tests {
             Property::Color(ColorValue::Color(Color::rgb(10, 20, 30)))
         );
         assert!(!decls[1].important);
+    }
+
+    #[test]
+    fn parses_font_face_rules_and_sources() {
+        let css = r#"
+            @font-face {
+                font-family: "Brand Display";
+                src: local("Brand Display"),
+                     url("fonts/brand.woff2") format("woff2"),
+                     url(data:font/ttf;base64,AAAA) format("truetype");
+                font-weight: 400 700;
+                font-style: italic;
+                font-display: swap;
+            }
+            @media print {
+                @font-face {
+                    font-family: PrintMono;
+                    src: url('mono.otf') format(opentype);
+                    font-weight: bold;
+                }
+            }
+        "#;
+        let sheet = parse_stylesheet(css);
+        assert_eq!(sheet.font_faces.len(), 2);
+
+        let f0 = &sheet.font_faces[0];
+        assert_eq!(f0.family, "Brand Display");
+        assert_eq!(f0.weight, Some((400, 700)));
+        assert_eq!(f0.style, Some(FontStyle::Italic));
+        assert_eq!(
+            f0.sources,
+            vec![
+                FontFaceSrc::Local(String::from("Brand Display")),
+                FontFaceSrc::Url {
+                    url: String::from("fonts/brand.woff2"),
+                    format: Some(String::from("woff2")),
+                },
+                FontFaceSrc::Url {
+                    url: String::from("data:font/ttf;base64,AAAA"),
+                    format: Some(String::from("truetype")),
+                },
+            ]
+        );
+
+        let f1 = &sheet.font_faces[1];
+        assert_eq!(f1.family, "PrintMono");
+        assert_eq!(f1.weight, Some((700, 700)));
+        assert_eq!(f1.sources.len(), 1);
     }
 }

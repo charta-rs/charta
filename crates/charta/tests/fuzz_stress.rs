@@ -314,3 +314,43 @@ fn fuzz_grammar_generated_html_documents_end_to_end() {
         assert_eq!(pdf1, pdf2, "fuzz doc #{idx} must be byte-for-byte deterministic across Rayon batch");
     }
 }
+
+#[test]
+fn adversarial_calc_vars_and_font_face_never_panic_or_hang() {
+    let engine = Engine::new();
+    let opts = fuzz_limits();
+
+    // 1. Deeply nested `calc(...)` beyond MAX_CALC_DEPTH, divide-by-zero, invalid units.
+    let deep_calc = format!(
+        "{}10pt{}",
+        "calc(".repeat(80),
+        ")".repeat(80)
+    );
+    // 2. Billion-laughs CSS variable expansion + cyclic variables.
+    let mut bomb_vars = String::from(":root { --v0: 1pt 1pt 1pt 1pt;");
+    for i in 1..=25 {
+        let _ = write!(bomb_vars, "--v{i}: var(--v{}) var(--v{});", i - 1, i - 1);
+    }
+    bomb_vars.push_str("--cyc1: var(--cyc2); --cyc2: var(--cyc1); }");
+
+    // 3. Corrupted `@font-face` WOFF1/WOFF2/base64 payloads + blocked remote URLs.
+    let cases = [
+        format!("<style>div {{ width: {deep_calc}; height: calc(10pt / 0); padding: min(10pt, max(2em, clamp(1pt, 50%, 9999999pt))); }}</style><div>Calc stress</div>"),
+        format!("<style>{bomb_vars} p {{ margin: var(--v25); color: var(--cyc1); padding: var(--cyc1, var(--missing, 4pt)); }}</style><p>Var bomb</p>"),
+        String::from(r#"<style>
+            @font-face { font-family: "Bad1"; src: url("data:font/woff2;base64,d09GMgABAAAAAA==") format("woff2"); }
+            @font-face { font-family: "Bad2"; src: url("data:font/woff;base64,d09GRgABAAAAAA==") format("woff"); }
+            @font-face { font-family: "Bad3"; src: url("data:font/ttf;base64,!!!not-base64!!!"); }
+            @font-face { font-family: "Remote"; src: url("https://evil.example/font.woff2") format("woff2"); }
+            @font-face { font-family: "Traversal"; src: url("../../../../Windows/Fonts/arial.ttf"); }
+            p { font-family: "Bad1", "Bad2", "Bad3", "Remote", "Traversal", sans-serif; }
+        </style><p>Fallback works safely.</p>"#),
+    ];
+
+    for (idx, html) in cases.iter().enumerate() {
+        let pdf = engine
+            .render_html_with(html, &opts)
+            .unwrap_or_else(|e| panic!("adversarial modern CSS case #{idx} failed: {e}"));
+        assert_valid_pdf_bytes(&pdf, &format!("modern css adversarial #{idx}"));
+    }
+}

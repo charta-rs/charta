@@ -4,19 +4,24 @@ use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
 use charta_dom::{Document, NodeData, NodeId};
+use cssparser::{Parser, ParserInput};
 use rayon::prelude::*;
 
 use crate::parser::{
-    Declaration, PageRule, Property, Stylesheet, parse_inline_declarations, parse_stylesheet,
+    Declaration, FontFaceRule, PageRule, Property, Stylesheet, parse_inline_declarations,
+    parse_property_from_str, parse_stylesheet,
 };
 use crate::selector::{DomIndex, Specificity};
 use crate::values::{
     BorderShorthand, ColorValue, FontSizeValue, Length, LineHeightValue, MarginLength,
-    RawGridTrackBreadth, RawGridTrackEntry, RawGridTrackSize, SizeLength,
+    RawGridTrackBreadth, RawGridTrackEntry, RawGridTrackSize, SizeLength, parse_box_shorthand,
+    parse_length, parse_page_size,
 };
+use crate::vars::substitute_vars;
 use crate::{
-    BorderSide, BorderStyle, Borders, Color, ComputedStyle, ContentValue, CornerRadii, Edges,
-    GridTrackBreadth, GridTrackEntry, GridTrackSize, MarginBoxKind, PageStyle, Pt, SizeValue,
+    BorderSide, BorderStyle, Borders, CalcSize, Color, ComputedStyle, ContentValue, CornerRadii,
+    Edges, GridTrackBreadth, GridTrackEntry, GridTrackSize, MarginBoxKind, PageStyle, Pt,
+    SizeValue,
 };
 
 /// Minimal built-in User-Agent stylesheet providing print-sane HTML defaults.
@@ -126,8 +131,10 @@ pub struct StyleTree {
     pub first_page: Option<PageStyle>,
     default_page: PageStyle,
     page_rules: Vec<PageRule>,
+    font_faces: Vec<FontFaceRule>,
     root_font_size: Pt,
     page_base_style: ComputedStyle,
+    page_custom_vars: Option<Arc<HashMap<String, String>>>,
     styles: Vec<ComputedStyle>,
 }
 
@@ -136,6 +143,12 @@ impl StyleTree {
     #[must_use]
     pub fn get(&self, node_id: NodeId) -> &ComputedStyle {
         &self.styles[node_id.index()]
+    }
+
+    /// Returns the parsed `@font-face` rules collected from the document's stylesheets.
+    #[must_use]
+    pub fn font_faces(&self) -> &[FontFaceRule] {
+        &self.font_faces
     }
 
     /// Returns the total number of styled nodes (matches `Document::len()`).
@@ -163,6 +176,7 @@ impl StyleTree {
             &self.page_rules,
             self.default_page,
             &self.page_base_style,
+            self.page_custom_vars.as_ref(),
             self.root_font_size,
             page_number,
             page_name,
@@ -213,50 +227,76 @@ pub fn resolve_styles(
 
     let default_root = ComputedStyle::default();
     let mut styles = vec![ComputedStyle::default(); doc.len()];
+    let mut custom_vars: Vec<Option<Arc<HashMap<String, String>>>> = vec![None; doc.len()];
     let mut root_font_size = Pt(12.0);
+    let mut root_vars: Option<Arc<HashMap<String, String>>> = None;
 
     // Pre-order traversal guarantees parents are always resolved before children.
     for node_id in doc.descendants(doc.root()) {
         let parent_idx = doc.get(node_id).parent.map(NodeId::index);
         let parent_font_size = parent_idx.map_or(default_root.font_size, |p| styles[p].font_size);
+        let parent_vars = parent_idx.and_then(|p| custom_vars[p].clone());
 
         match &doc.get(node_id).data {
             NodeData::Element(el) => {
                 let mut computed = inherit_from(parent_idx.map_or(&default_root, |p| &styles[p]));
-                if let Some(matched) = &matched_all[node_id.index()] {
-                    apply_declarations(&mut computed, matched, parent_font_size, root_font_size);
-                }
+                let node_vars = if let Some(matched) = &matched_all[node_id.index()] {
+                    apply_declarations(
+                        &mut computed,
+                        matched,
+                        parent_font_size,
+                        root_font_size,
+                        parent_vars,
+                    )
+                } else {
+                    parent_vars
+                };
 
                 if el.tag.eq_ignore_ascii_case("html") {
                     root_font_size = computed.font_size;
+                    root_vars.clone_from(&node_vars);
                 }
                 styles[node_id.index()] = computed;
+                custom_vars[node_id.index()] = node_vars;
             }
             NodeData::Text(_) => {
                 styles[node_id.index()] =
                     inherit_from(parent_idx.map_or(&default_root, |p| &styles[p]));
+                custom_vars[node_id.index()] = parent_vars;
             }
             _ => {
                 styles[node_id.index()] = parent_idx
                     .map_or_else(ComputedStyle::default, |p| styles[p].clone());
+                custom_vars[node_id.index()] = parent_vars;
             }
         }
     }
 
-    let page_base_style = doc
-        .body()
-        .map(|id| styles[id.index()].clone())
-        .unwrap_or_default();
+    let (page_base_style, page_custom_vars) = if let Some(body_id) = doc.body() {
+        (
+            styles[body_id.index()].clone(),
+            custom_vars[body_id.index()].clone().or(root_vars),
+        )
+    } else {
+        (ComputedStyle::default(), root_vars)
+    };
 
-    let (page, first_page) = resolve_page_styles(&author_sheet.page_rules, default_page);
+    let (page, first_page) = resolve_page_styles(
+        &author_sheet.page_rules,
+        default_page,
+        page_custom_vars.as_ref(),
+        root_font_size,
+    );
 
     StyleTree {
         page,
         first_page,
         default_page,
         page_rules: author_sheet.page_rules.clone(),
+        font_faces: author_sheet.font_faces.clone(),
         root_font_size,
         page_base_style,
+        page_custom_vars,
         styles,
     }
 }
@@ -264,6 +304,8 @@ pub fn resolve_styles(
 fn resolve_page_styles(
     page_rules: &[PageRule],
     default_page: PageStyle,
+    base_vars: Option<&Arc<HashMap<String, String>>>,
+    root_font_size: Pt,
 ) -> (PageStyle, Option<PageStyle>) {
     let mut base = default_page;
     for rule in page_rules {
@@ -273,6 +315,9 @@ fn resolve_page_styles(
             .any(|s| s.name.is_none() && s.pseudos.is_empty())
         {
             apply_page_rule(&mut base, rule);
+            if let Some(vars) = base_vars {
+                apply_page_deferred_vars(&mut base, &rule.declarations, vars);
+            }
         }
     }
 
@@ -280,7 +325,8 @@ fn resolve_page_styles(
         page_rules,
         default_page,
         &ComputedStyle::default(),
-        Pt(12.0),
+        base_vars,
+        root_font_size,
         1,
         None,
         false,
@@ -294,11 +340,12 @@ fn resolve_page_styles(
     (base, first_page)
 }
 
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 fn resolve_page_for(
     page_rules: &[PageRule],
     default_page: PageStyle,
     base_doc_style: &ComputedStyle,
+    base_vars: Option<&Arc<HashMap<String, String>>>,
     root_font_size: Pt,
     page_number: usize,
     page_name: Option<&str>,
@@ -348,12 +395,18 @@ fn resolve_page_for(
     page_ordered_decls.sort_by_key(|d| d.key);
 
     let mut page_ctx_style = inherit_from(base_doc_style);
-    apply_declarations(
+    let page_vars = apply_declarations(
         &mut page_ctx_style,
         &page_ordered_decls,
         base_doc_style.font_size,
         root_font_size,
+        base_vars.cloned(),
     );
+    if let Some(vars) = page_vars.as_deref() {
+        for &(_, _, rule) in &matching {
+            apply_page_deferred_vars(&mut page, &rule.declarations, vars);
+        }
+    }
 
     let page_counter_reset = page_ctx_style
         .counter_reset
@@ -399,11 +452,12 @@ fn resolve_page_for(
         mb_style.text_align = kind.default_text_align();
         mb_style.vertical_align = kind.default_vertical_align();
         mb_style.content = ContentValue::Normal;
-        apply_declarations(
+        let _ = apply_declarations(
             &mut mb_style,
             &box_decls,
             page_ctx_style.font_size,
             root_font_size,
+            page_vars.clone(),
         );
 
         // Per CSS Paged Media §4.2, a margin box is generated iff `content` is neither `normal` nor `none`.
@@ -427,17 +481,77 @@ fn apply_page_rule(page: &mut PageStyle, rule: &PageRule) {
     if let Some(size) = rule.size {
         page.size = size;
     }
-    if let Some(len) = rule.margin_top.and_then(Length::resolve_absolute) {
+    if let Some(len) = rule.margin_top.as_ref().and_then(Length::resolve_absolute) {
         page.margin.top = len;
     }
-    if let Some(len) = rule.margin_right.and_then(Length::resolve_absolute) {
+    if let Some(len) = rule.margin_right.as_ref().and_then(Length::resolve_absolute) {
         page.margin.right = len;
     }
-    if let Some(len) = rule.margin_bottom.and_then(Length::resolve_absolute) {
+    if let Some(len) = rule.margin_bottom.as_ref().and_then(Length::resolve_absolute) {
         page.margin.bottom = len;
     }
-    if let Some(len) = rule.margin_left.and_then(Length::resolve_absolute) {
+    if let Some(len) = rule.margin_left.as_ref().and_then(Length::resolve_absolute) {
         page.margin.left = len;
+    }
+}
+
+fn apply_page_deferred_vars(
+    page: &mut PageStyle,
+    declarations: &[Declaration],
+    vars: &HashMap<String, String>,
+) {
+    for decl in declarations {
+        let Property::DeferredVar { name, raw_value } = &decl.property else {
+            continue;
+        };
+        let Some(expanded) = substitute_vars(raw_value, vars) else {
+            continue;
+        };
+        let mut input = ParserInput::new(&expanded);
+        let mut parser = Parser::new(&mut input);
+        if name == "size" {
+            if let Ok(sz) = parse_page_size(&mut parser) {
+                parser.skip_whitespace();
+                if parser.is_exhausted() {
+                    page.size = sz;
+                }
+            }
+        } else if name == "margin" {
+            if let Ok(b) = parse_box_shorthand(&mut parser, false) {
+                parser.skip_whitespace();
+                if parser.is_exhausted() {
+                    if let Some(v) = b.top.resolve_absolute() {
+                        page.margin.top = v;
+                    }
+                    if let Some(v) = b.right.resolve_absolute() {
+                        page.margin.right = v;
+                    }
+                    if let Some(v) = b.bottom.resolve_absolute() {
+                        page.margin.bottom = v;
+                    }
+                    if let Some(v) = b.left.resolve_absolute() {
+                        page.margin.left = v;
+                    }
+                }
+            }
+        } else if matches!(
+            name.as_str(),
+            "margin-top" | "margin-right" | "margin-bottom" | "margin-left"
+        ) && let Ok(len) = parse_length(&mut parser)
+        {
+            parser.skip_whitespace();
+            if parser.is_exhausted()
+                && let Some(pt) = len.resolve_absolute()
+            {
+                match name.as_str() {
+                    "margin-top" => page.margin.top = pt,
+                    "margin-right" => page.margin.right = pt,
+                    "margin-bottom" => page.margin.bottom = pt,
+                    "margin-left" => page.margin.left = pt,
+                    _ => {}
+                }
+            }
+        }
     }
 }
 
@@ -638,25 +752,25 @@ struct PendingBorders {
 }
 
 impl PendingBorders {
-    fn set_side(&mut self, side: BorderSideSlot, sh: BorderShorthand) {
+    fn set_side(&mut self, side: BorderSideSlot, sh: &BorderShorthand) {
         match side {
             BorderSideSlot::Top => {
-                self.top_width = Some(sh.width);
+                self.top_width = Some(sh.width.clone());
                 self.top_style = Some(sh.style);
                 self.top_color = Some(sh.color);
             }
             BorderSideSlot::Right => {
-                self.right_width = Some(sh.width);
+                self.right_width = Some(sh.width.clone());
                 self.right_style = Some(sh.style);
                 self.right_color = Some(sh.color);
             }
             BorderSideSlot::Bottom => {
-                self.bottom_width = Some(sh.width);
+                self.bottom_width = Some(sh.width.clone());
                 self.bottom_style = Some(sh.style);
                 self.bottom_color = Some(sh.color);
             }
             BorderSideSlot::Left => {
-                self.left_width = Some(sh.width);
+                self.left_width = Some(sh.width.clone());
                 self.left_style = Some(sh.style);
                 self.left_color = Some(sh.color);
             }
@@ -704,25 +818,82 @@ fn apply_declarations(
     decls: &[OrderedDecl<'_>],
     parent_font_size: Pt,
     root_font_size: Pt,
-) {
-    // Pass 1: resolve `font-size` and `color` first so `em` and `currentColor` resolve accurately.
+    parent_vars: Option<Arc<HashMap<String, String>>>,
+) -> Option<Arc<HashMap<String, String>>> {
+    // Pass 0 (fast-path skipped when no custom properties or `var()` exist):
+    // apply custom property definitions (`--*`) and expand `DeferredVar` declarations.
+    let mut has_custom = false;
+    let mut has_deferred = false;
     for entry in decls {
         match entry.property.as_ref() {
-            Property::FontSize(val) => {
-                computed.font_size = match *val {
-                    FontSizeValue::Length(len) => {
-                        len.resolve(parent_font_size, root_font_size, parent_font_size)
-                    }
-                    FontSizeValue::Smaller => Pt(parent_font_size.raw() / 1.2),
-                    FontSizeValue::Larger => Pt(parent_font_size.raw() * 1.2),
-                };
-            }
-            Property::Color(ColorValue::Color(c)) => {
-                computed.color = *c;
-            }
+            Property::Custom { .. } => has_custom = true,
+            Property::DeferredVar { .. } => has_deferred = true,
             _ => {}
         }
     }
+
+    let node_vars: Option<Arc<HashMap<String, String>>> = if has_custom {
+        let mut map = parent_vars.map_or_else(HashMap::new, |p| (*p).clone());
+        for entry in decls {
+            if let Property::Custom { name, value } = entry.property.as_ref() {
+                map.insert(name.clone(), value.clone());
+            }
+        }
+        Some(Arc::new(map))
+    } else {
+        parent_vars
+    };
+
+    let empty_vars = HashMap::new();
+    let expanded_buf: Vec<OwnedOrRef<'_>> = if has_deferred {
+        let vars_ref = node_vars.as_deref().unwrap_or(&empty_vars);
+        let mut resolved = Vec::with_capacity(decls.len());
+        for entry in decls {
+            match entry.property.as_ref() {
+                Property::Custom { .. } => {}
+                Property::DeferredVar { name, raw_value } => {
+                    if let Some(substituted) = substitute_vars(raw_value, vars_ref)
+                        && let Some(parsed) = parse_property_from_str(name, &substituted)
+                    {
+                        resolved.push(OwnedOrRef::Owned(parsed));
+                    }
+                }
+                other => resolved.push(OwnedOrRef::Ref(other)),
+            }
+        }
+        resolved
+    } else {
+        Vec::new()
+    };
+
+    let iter_props = |f: &mut dyn FnMut(&Property)| {
+        if has_deferred {
+            for prop in &expanded_buf {
+                f(prop.as_ref());
+            }
+        } else {
+            for entry in decls {
+                f(entry.property.as_ref());
+            }
+        }
+    };
+
+    // Pass 1: resolve `font-size` and `color` first so `em` and `currentColor` resolve accurately.
+    iter_props(&mut |prop| match prop {
+        Property::FontSize(val) => {
+            computed.font_size = match val {
+                FontSizeValue::Length(len) => {
+                    len.resolve(parent_font_size, root_font_size, parent_font_size)
+                }
+                FontSizeValue::Smaller => Pt(parent_font_size.raw() / 1.2),
+                FontSizeValue::Larger => Pt(parent_font_size.raw() * 1.2),
+            };
+        }
+        Property::Color(ColorValue::Color(c)) => {
+            computed.color = *c;
+        }
+        _ => {}
+    });
 
     let em = computed.font_size;
     let rem = root_font_size;
@@ -730,323 +901,348 @@ fn apply_declarations(
     let mut pending_borders = PendingBorders::default();
 
     // Pass 2: apply all remaining properties in cascade order.
-    for entry in decls {
-        match entry.property.as_ref() {
-            Property::Display(d) => computed.display = *d,
-            Property::BoxSizing(bs) => computed.box_sizing = *bs,
-            Property::Width(sz) => computed.width = resolve_size_len(*sz, em, rem),
-            Property::Height(sz) => computed.height = resolve_size_len(*sz, em, rem),
-            Property::MinWidth(sz) => computed.min_width = resolve_size_len(*sz, em, rem),
-            Property::MaxWidth(sz) => computed.max_width = resolve_size_len(*sz, em, rem),
-            Property::MinHeight(sz) => computed.min_height = resolve_size_len(*sz, em, rem),
-            Property::MaxHeight(sz) => computed.max_height = resolve_size_len(*sz, em, rem),
-            Property::AspectRatio(ar) => computed.aspect_ratio = *ar,
-            Property::Color(_) | Property::FontSize(_) => {}
-            Property::BackgroundColor(c) => {
-                computed.background_color = match *c {
-                    ColorValue::Color(col) => col,
-                    ColorValue::CurrentColor => current_color,
-                };
-            }
-            Property::FontFamily(f) => computed.font_family = Arc::clone(f),
-            Property::FontWeight(w) => computed.font_weight = *w,
-            Property::FontStyle(s) => computed.font_style = *s,
-            Property::LineHeight(lh) => {
-                computed.line_height = match *lh {
-                    LineHeightValue::Normal => 1.2,
-                    LineHeightValue::Number(n) => n,
-                    LineHeightValue::Length(len) => {
-                        let resolved = len.resolve(em, rem, em);
-                        if em.raw() > 0.0 {
-                            resolved.raw() / em.raw()
-                        } else {
-                            1.2
-                        }
-                    }
-                };
-            }
-            Property::LetterSpacing(len) => computed.letter_spacing = len.resolve(em, rem, em),
-            Property::TextAlign(a) => computed.text_align = *a,
-            Property::TextTransform(t) => computed.text_transform = *t,
-            Property::VerticalAlign(v) => computed.vertical_align = *v,
-            Property::Margin(b) => {
-                match b.top {
-                    MarginLength::Auto => {
-                        computed.margin.top = Pt::ZERO;
-                        computed.margin_top_auto = true;
-                    }
-                    MarginLength::Length(l) => {
-                        computed.margin.top = l.resolve(em, rem, em);
-                        computed.margin_top_auto = false;
+    iter_props(&mut |prop| match prop {
+        Property::Display(d) => computed.display = *d,
+        Property::BoxSizing(bs) => computed.box_sizing = *bs,
+        Property::Width(sz) => computed.width = resolve_size_len(sz, em, rem),
+        Property::Height(sz) => computed.height = resolve_size_len(sz, em, rem),
+        Property::MinWidth(sz) => computed.min_width = resolve_size_len(sz, em, rem),
+        Property::MaxWidth(sz) => computed.max_width = resolve_size_len(sz, em, rem),
+        Property::MinHeight(sz) => computed.min_height = resolve_size_len(sz, em, rem),
+        Property::MaxHeight(sz) => computed.max_height = resolve_size_len(sz, em, rem),
+        Property::AspectRatio(ar) => computed.aspect_ratio = *ar,
+        Property::Color(_)
+        | Property::FontSize(_)
+        | Property::Custom { .. }
+        | Property::DeferredVar { .. } => {}
+        Property::BackgroundColor(c) => {
+            computed.background_color = match *c {
+                ColorValue::Color(col) => col,
+                ColorValue::CurrentColor => current_color,
+            };
+        }
+        Property::FontFamily(f) => computed.font_family = Arc::clone(f),
+        Property::FontWeight(w) => computed.font_weight = *w,
+        Property::FontStyle(s) => computed.font_style = *s,
+        Property::LineHeight(lh) => {
+            computed.line_height = match lh {
+                LineHeightValue::Normal => 1.2,
+                LineHeightValue::Number(n) => *n,
+                LineHeightValue::Length(len) => {
+                    let resolved = len.resolve(em, rem, em);
+                    if em.raw() > 0.0 {
+                        resolved.raw() / em.raw()
+                    } else {
+                        1.2
                     }
                 }
-                match b.bottom {
-                    MarginLength::Auto => {
-                        computed.margin.bottom = Pt::ZERO;
-                        computed.margin_bottom_auto = true;
-                    }
-                    MarginLength::Length(l) => {
-                        computed.margin.bottom = l.resolve(em, rem, em);
-                        computed.margin_bottom_auto = false;
-                    }
-                }
-                match b.right {
-                    MarginLength::Auto => {
-                        computed.margin.right = Pt::ZERO;
-                        computed.margin_right_auto = true;
-                    }
-                    MarginLength::Length(l) => {
-                        computed.margin.right = l.resolve(em, rem, em);
-                        computed.margin_right_auto = false;
-                    }
-                }
-                match b.left {
-                    MarginLength::Auto => {
-                        computed.margin.left = Pt::ZERO;
-                        computed.margin_left_auto = true;
-                    }
-                    MarginLength::Length(l) => {
-                        computed.margin.left = l.resolve(em, rem, em);
-                        computed.margin_left_auto = false;
-                    }
-                }
-            }
-            Property::MarginTop(l) => match *l {
+            };
+        }
+        Property::LetterSpacing(len) => computed.letter_spacing = len.resolve(em, rem, em),
+        Property::TextAlign(a) => computed.text_align = *a,
+        Property::TextTransform(t) => computed.text_transform = *t,
+        Property::VerticalAlign(v) => computed.vertical_align = *v,
+        Property::Margin(b) => {
+            match &b.top {
                 MarginLength::Auto => {
                     computed.margin.top = Pt::ZERO;
                     computed.margin_top_auto = true;
                 }
-                MarginLength::Length(len) => {
-                    computed.margin.top = len.resolve(em, rem, em);
+                MarginLength::Length(l) => {
+                    computed.margin.top = l.resolve(em, rem, em);
                     computed.margin_top_auto = false;
                 }
-            },
-            Property::MarginRight(l) => match *l {
-                MarginLength::Auto => {
-                    computed.margin.right = Pt::ZERO;
-                    computed.margin_right_auto = true;
-                }
-                MarginLength::Length(len) => {
-                    computed.margin.right = len.resolve(em, rem, em);
-                    computed.margin_right_auto = false;
-                }
-            },
-            Property::MarginBottom(l) => match *l {
+            }
+            match &b.bottom {
                 MarginLength::Auto => {
                     computed.margin.bottom = Pt::ZERO;
                     computed.margin_bottom_auto = true;
                 }
-                MarginLength::Length(len) => {
-                    computed.margin.bottom = len.resolve(em, rem, em);
+                MarginLength::Length(l) => {
+                    computed.margin.bottom = l.resolve(em, rem, em);
                     computed.margin_bottom_auto = false;
                 }
-            },
-            Property::MarginLeft(l) => match *l {
+            }
+            match &b.right {
+                MarginLength::Auto => {
+                    computed.margin.right = Pt::ZERO;
+                    computed.margin_right_auto = true;
+                }
+                MarginLength::Length(l) => {
+                    computed.margin.right = l.resolve(em, rem, em);
+                    computed.margin_right_auto = false;
+                }
+            }
+            match &b.left {
                 MarginLength::Auto => {
                     computed.margin.left = Pt::ZERO;
                     computed.margin_left_auto = true;
                 }
-                MarginLength::Length(len) => {
-                    computed.margin.left = len.resolve(em, rem, em);
+                MarginLength::Length(l) => {
+                    computed.margin.left = l.resolve(em, rem, em);
                     computed.margin_left_auto = false;
                 }
-            },
-            Property::Padding(b) => {
-                computed.padding = Edges {
-                    top: b.top.resolve(em, rem, em),
-                    right: b.right.resolve(em, rem, em),
-                    bottom: b.bottom.resolve(em, rem, em),
-                    left: b.left.resolve(em, rem, em),
-                };
             }
-            Property::PaddingTop(l) => computed.padding.top = l.resolve(em, rem, em),
-            Property::PaddingRight(l) => computed.padding.right = l.resolve(em, rem, em),
-            Property::PaddingBottom(l) => computed.padding.bottom = l.resolve(em, rem, em),
-            Property::PaddingLeft(l) => computed.padding.left = l.resolve(em, rem, em),
-            Property::Border(sh) => {
-                pending_borders.set_side(BorderSideSlot::Top, *sh);
-                pending_borders.set_side(BorderSideSlot::Right, *sh);
-                pending_borders.set_side(BorderSideSlot::Bottom, *sh);
-                pending_borders.set_side(BorderSideSlot::Left, *sh);
-            }
-            Property::BorderTop(sh) => pending_borders.set_side(BorderSideSlot::Top, *sh),
-            Property::BorderRight(sh) => pending_borders.set_side(BorderSideSlot::Right, *sh),
-            Property::BorderBottom(sh) => pending_borders.set_side(BorderSideSlot::Bottom, *sh),
-            Property::BorderLeft(sh) => pending_borders.set_side(BorderSideSlot::Left, *sh),
-            Property::BorderWidth(b) => {
-                pending_borders.top_width = Some(b.top);
-                pending_borders.right_width = Some(b.right);
-                pending_borders.bottom_width = Some(b.bottom);
-                pending_borders.left_width = Some(b.left);
-            }
-            Property::BorderTopWidth(l) => pending_borders.top_width = Some(*l),
-            Property::BorderRightWidth(l) => pending_borders.right_width = Some(*l),
-            Property::BorderBottomWidth(l) => pending_borders.bottom_width = Some(*l),
-            Property::BorderLeftWidth(l) => pending_borders.left_width = Some(*l),
-            Property::BorderStyle(s) => {
-                pending_borders.top_style = Some(*s);
-                pending_borders.right_style = Some(*s);
-                pending_borders.bottom_style = Some(*s);
-                pending_borders.left_style = Some(*s);
-            }
-            Property::BorderTopStyle(s) => pending_borders.top_style = Some(*s),
-            Property::BorderRightStyle(s) => pending_borders.right_style = Some(*s),
-            Property::BorderBottomStyle(s) => pending_borders.bottom_style = Some(*s),
-            Property::BorderLeftStyle(s) => pending_borders.left_style = Some(*s),
-            Property::BorderColor(c) => {
-                pending_borders.top_color = Some(*c);
-                pending_borders.right_color = Some(*c);
-                pending_borders.bottom_color = Some(*c);
-                pending_borders.left_color = Some(*c);
-            }
-            Property::BorderTopColor(c) => pending_borders.top_color = Some(*c),
-            Property::BorderRightColor(c) => pending_borders.right_color = Some(*c),
-            Property::BorderBottomColor(c) => pending_borders.bottom_color = Some(*c),
-            Property::BorderLeftColor(c) => pending_borders.left_color = Some(*c),
-            Property::BorderRadius(r) => {
-                computed.border_radius = CornerRadii {
-                    top_left: Pt(r.top_left.resolve(em, rem, em).raw().max(0.0)),
-                    top_right: Pt(r.top_right.resolve(em, rem, em).raw().max(0.0)),
-                    bottom_right: Pt(r.bottom_right.resolve(em, rem, em).raw().max(0.0)),
-                    bottom_left: Pt(r.bottom_left.resolve(em, rem, em).raw().max(0.0)),
-                };
-            }
-            Property::BorderTopLeftRadius(l) => {
-                computed.border_radius.top_left = Pt(l.resolve(em, rem, em).raw().max(0.0));
-            }
-            Property::BorderTopRightRadius(l) => {
-                computed.border_radius.top_right = Pt(l.resolve(em, rem, em).raw().max(0.0));
-            }
-            Property::BorderBottomRightRadius(l) => {
-                computed.border_radius.bottom_right = Pt(l.resolve(em, rem, em).raw().max(0.0));
-            }
-            Property::BorderBottomLeftRadius(l) => {
-                computed.border_radius.bottom_left = Pt(l.resolve(em, rem, em).raw().max(0.0));
-            }
-            Property::BorderCollapse(bc) => computed.border_collapse = *bc,
-            Property::BorderSpacing(h, v) => {
-                computed.border_spacing = (h.resolve(em, rem, em), v.resolve(em, rem, em));
-            }
-            Property::TableLayout(tl) => computed.table_layout = *tl,
-            Property::CaptionSide(cs) => computed.caption_side = *cs,
-            Property::FlexDirection(d) => computed.flex_direction = *d,
-            Property::FlexWrap(w) => computed.flex_wrap = *w,
-            Property::FlexFlow(d, w) => {
-                if let Some(dir) = d {
-                    computed.flex_direction = *dir;
-                }
-                if let Some(wrap) = w {
-                    computed.flex_wrap = *wrap;
-                }
-            }
-            Property::FlexGrow(g) => computed.flex_grow = *g,
-            Property::FlexShrink(s) => computed.flex_shrink = *s,
-            Property::FlexBasis(b) => computed.flex_basis = resolve_size_len(*b, em, rem),
-            Property::Flex(sh) => {
-                computed.flex_grow = sh.grow;
-                computed.flex_shrink = sh.shrink;
-                computed.flex_basis = resolve_size_len(sh.basis, em, rem);
-            }
-            Property::JustifyContent(jc) => computed.justify_content = *jc,
-            Property::AlignItems(ai) => computed.align_items = *ai,
-            Property::AlignSelf(aself) => computed.align_self = *aself,
-            Property::AlignContent(ac) => computed.align_content = *ac,
-            Property::JustifyItems(ji) => computed.justify_items = *ji,
-            Property::JustifySelf(js) => computed.justify_self = *js,
-            Property::Gap(g) => {
-                computed.row_gap = resolve_gap_len(g.row, em, rem);
-                computed.column_gap = resolve_gap_len(g.column, em, rem);
-            }
-            Property::RowGap(l) => computed.row_gap = resolve_gap_len(*l, em, rem),
-            Property::ColumnGap(l) => computed.column_gap = resolve_gap_len(*l, em, rem),
-            Property::Order(o) => computed.order = *o,
-            Property::GridTemplateColumns(entries) => {
-                computed.grid_template_columns = entries
-                    .iter()
-                    .map(|e| resolve_grid_track_entry(e, em, rem))
-                    .collect();
-            }
-            Property::GridTemplateRows(entries) => {
-                computed.grid_template_rows = entries
-                    .iter()
-                    .map(|e| resolve_grid_track_entry(e, em, rem))
-                    .collect();
-            }
-            Property::GridAutoColumns(tracks) => {
-                computed.grid_auto_columns = tracks
-                    .iter()
-                    .map(|t| resolve_grid_track_size(*t, em, rem))
-                    .collect();
-            }
-            Property::GridAutoRows(tracks) => {
-                computed.grid_auto_rows = tracks
-                    .iter()
-                    .map(|t| resolve_grid_track_size(*t, em, rem))
-                    .collect();
-            }
-            Property::GridAutoFlow(flow) => computed.grid_auto_flow = *flow,
-            Property::GridColumn(s, e) => {
-                computed.grid_column_start = *s;
-                computed.grid_column_end = *e;
-            }
-            Property::GridColumnStart(s) => computed.grid_column_start = *s,
-            Property::GridColumnEnd(e) => computed.grid_column_end = *e,
-            Property::GridRow(s, e) => {
-                computed.grid_row_start = *s;
-                computed.grid_row_end = *e;
-            }
-            Property::GridRowStart(s) => computed.grid_row_start = *s,
-            Property::GridRowEnd(e) => computed.grid_row_end = *e,
-            Property::ObjectFit(of) => computed.object_fit = *of,
-            Property::Page(name) => computed.page.clone_from(name),
-            Property::Position(pos) => computed.position = pos.clone(),
-            Property::StringSet(entries) => computed.string_set.clone_from(entries),
-            Property::Content(val) => computed.content = val.clone(),
-            Property::BookmarkLevel(lvl) => computed.bookmark_level = *lvl,
-            Property::BookmarkLabel(lbl) => computed.bookmark_label.clone_from(lbl),
-            Property::BookmarkState(st) => computed.bookmark_state = *st,
-            Property::CounterReset(ops) => computed.counter_reset.clone_from(ops),
-            Property::CounterIncrement(ops) => computed.counter_increment.clone_from(ops),
-            Property::BreakBefore(r) => computed.break_before = *r,
-            Property::BreakAfter(r) => computed.break_after = *r,
-            Property::BreakInside(r) => computed.break_inside = *r,
-            Property::Orphans(n) => computed.orphans = *n,
-            Property::Widows(n) => computed.widows = *n,
         }
-    }
+        Property::MarginTop(l) => match l {
+            MarginLength::Auto => {
+                computed.margin.top = Pt::ZERO;
+                computed.margin_top_auto = true;
+            }
+            MarginLength::Length(len) => {
+                computed.margin.top = len.resolve(em, rem, em);
+                computed.margin_top_auto = false;
+            }
+        },
+        Property::MarginRight(l) => match l {
+            MarginLength::Auto => {
+                computed.margin.right = Pt::ZERO;
+                computed.margin_right_auto = true;
+            }
+            MarginLength::Length(len) => {
+                computed.margin.right = len.resolve(em, rem, em);
+                computed.margin_right_auto = false;
+            }
+        },
+        Property::MarginBottom(l) => match l {
+            MarginLength::Auto => {
+                computed.margin.bottom = Pt::ZERO;
+                computed.margin_bottom_auto = true;
+            }
+            MarginLength::Length(len) => {
+                computed.margin.bottom = len.resolve(em, rem, em);
+                computed.margin_bottom_auto = false;
+            }
+        },
+        Property::MarginLeft(l) => match l {
+            MarginLength::Auto => {
+                computed.margin.left = Pt::ZERO;
+                computed.margin_left_auto = true;
+            }
+            MarginLength::Length(len) => {
+                computed.margin.left = len.resolve(em, rem, em);
+                computed.margin_left_auto = false;
+            }
+        },
+        Property::Padding(b) => {
+            computed.padding = Edges {
+                top: b.top.resolve(em, rem, em),
+                right: b.right.resolve(em, rem, em),
+                bottom: b.bottom.resolve(em, rem, em),
+                left: b.left.resolve(em, rem, em),
+            };
+        }
+        Property::PaddingTop(l) => computed.padding.top = l.resolve(em, rem, em),
+        Property::PaddingRight(l) => computed.padding.right = l.resolve(em, rem, em),
+        Property::PaddingBottom(l) => computed.padding.bottom = l.resolve(em, rem, em),
+        Property::PaddingLeft(l) => computed.padding.left = l.resolve(em, rem, em),
+        Property::Border(sh) => {
+            pending_borders.set_side(BorderSideSlot::Top, sh);
+            pending_borders.set_side(BorderSideSlot::Right, sh);
+            pending_borders.set_side(BorderSideSlot::Bottom, sh);
+            pending_borders.set_side(BorderSideSlot::Left, sh);
+        }
+        Property::BorderTop(sh) => pending_borders.set_side(BorderSideSlot::Top, sh),
+        Property::BorderRight(sh) => pending_borders.set_side(BorderSideSlot::Right, sh),
+        Property::BorderBottom(sh) => pending_borders.set_side(BorderSideSlot::Bottom, sh),
+        Property::BorderLeft(sh) => pending_borders.set_side(BorderSideSlot::Left, sh),
+        Property::BorderWidth(b) => {
+            pending_borders.top_width = Some(b.top.clone());
+            pending_borders.right_width = Some(b.right.clone());
+            pending_borders.bottom_width = Some(b.bottom.clone());
+            pending_borders.left_width = Some(b.left.clone());
+        }
+        Property::BorderTopWidth(l) => pending_borders.top_width = Some(l.clone()),
+        Property::BorderRightWidth(l) => pending_borders.right_width = Some(l.clone()),
+        Property::BorderBottomWidth(l) => pending_borders.bottom_width = Some(l.clone()),
+        Property::BorderLeftWidth(l) => pending_borders.left_width = Some(l.clone()),
+        Property::BorderStyle(s) => {
+            pending_borders.top_style = Some(*s);
+            pending_borders.right_style = Some(*s);
+            pending_borders.bottom_style = Some(*s);
+            pending_borders.left_style = Some(*s);
+        }
+        Property::BorderTopStyle(s) => pending_borders.top_style = Some(*s),
+        Property::BorderRightStyle(s) => pending_borders.right_style = Some(*s),
+        Property::BorderBottomStyle(s) => pending_borders.bottom_style = Some(*s),
+        Property::BorderLeftStyle(s) => pending_borders.left_style = Some(*s),
+        Property::BorderColor(c) => {
+            pending_borders.top_color = Some(*c);
+            pending_borders.right_color = Some(*c);
+            pending_borders.bottom_color = Some(*c);
+            pending_borders.left_color = Some(*c);
+        }
+        Property::BorderTopColor(c) => pending_borders.top_color = Some(*c),
+        Property::BorderRightColor(c) => pending_borders.right_color = Some(*c),
+        Property::BorderBottomColor(c) => pending_borders.bottom_color = Some(*c),
+        Property::BorderLeftColor(c) => pending_borders.left_color = Some(*c),
+        Property::BorderRadius(r) => {
+            computed.border_radius = CornerRadii {
+                top_left: Pt(r.top_left.resolve(em, rem, em).raw().max(0.0)),
+                top_right: Pt(r.top_right.resolve(em, rem, em).raw().max(0.0)),
+                bottom_right: Pt(r.bottom_right.resolve(em, rem, em).raw().max(0.0)),
+                bottom_left: Pt(r.bottom_left.resolve(em, rem, em).raw().max(0.0)),
+            };
+        }
+        Property::BorderTopLeftRadius(l) => {
+            computed.border_radius.top_left = Pt(l.resolve(em, rem, em).raw().max(0.0));
+        }
+        Property::BorderTopRightRadius(l) => {
+            computed.border_radius.top_right = Pt(l.resolve(em, rem, em).raw().max(0.0));
+        }
+        Property::BorderBottomRightRadius(l) => {
+            computed.border_radius.bottom_right = Pt(l.resolve(em, rem, em).raw().max(0.0));
+        }
+        Property::BorderBottomLeftRadius(l) => {
+            computed.border_radius.bottom_left = Pt(l.resolve(em, rem, em).raw().max(0.0));
+        }
+        Property::BorderCollapse(bc) => computed.border_collapse = *bc,
+        Property::BorderSpacing(h, v) => {
+            computed.border_spacing = (h.resolve(em, rem, em), v.resolve(em, rem, em));
+        }
+        Property::TableLayout(tl) => computed.table_layout = *tl,
+        Property::CaptionSide(cs) => computed.caption_side = *cs,
+        Property::FlexDirection(d) => computed.flex_direction = *d,
+        Property::FlexWrap(w) => computed.flex_wrap = *w,
+        Property::FlexFlow(d, w) => {
+            if let Some(dir) = d {
+                computed.flex_direction = *dir;
+            }
+            if let Some(wrap) = w {
+                computed.flex_wrap = *wrap;
+            }
+        }
+        Property::FlexGrow(g) => computed.flex_grow = *g,
+        Property::FlexShrink(s) => computed.flex_shrink = *s,
+        Property::FlexBasis(b) => computed.flex_basis = resolve_size_len(b, em, rem),
+        Property::Flex(sh) => {
+            computed.flex_grow = sh.grow;
+            computed.flex_shrink = sh.shrink;
+            computed.flex_basis = resolve_size_len(&sh.basis, em, rem);
+        }
+        Property::JustifyContent(jc) => computed.justify_content = *jc,
+        Property::AlignItems(ai) => computed.align_items = *ai,
+        Property::AlignSelf(aself) => computed.align_self = *aself,
+        Property::AlignContent(ac) => computed.align_content = *ac,
+        Property::JustifyItems(ji) => computed.justify_items = *ji,
+        Property::JustifySelf(js) => computed.justify_self = *js,
+        Property::Gap(g) => {
+            computed.row_gap = resolve_gap_len(&g.row, em, rem);
+            computed.column_gap = resolve_gap_len(&g.column, em, rem);
+        }
+        Property::RowGap(l) => computed.row_gap = resolve_gap_len(l, em, rem),
+        Property::ColumnGap(l) => computed.column_gap = resolve_gap_len(l, em, rem),
+        Property::Order(o) => computed.order = *o,
+        Property::GridTemplateColumns(entries) => {
+            computed.grid_template_columns = entries
+                .iter()
+                .map(|e| resolve_grid_track_entry(e, em, rem))
+                .collect();
+        }
+        Property::GridTemplateRows(entries) => {
+            computed.grid_template_rows = entries
+                .iter()
+                .map(|e| resolve_grid_track_entry(e, em, rem))
+                .collect();
+        }
+        Property::GridAutoColumns(tracks) => {
+            computed.grid_auto_columns = tracks
+                .iter()
+                .map(|t| resolve_grid_track_size(t, em, rem))
+                .collect();
+        }
+        Property::GridAutoRows(tracks) => {
+            computed.grid_auto_rows = tracks
+                .iter()
+                .map(|t| resolve_grid_track_size(t, em, rem))
+                .collect();
+        }
+        Property::GridAutoFlow(flow) => computed.grid_auto_flow = *flow,
+        Property::GridColumn(s, e) => {
+            computed.grid_column_start = *s;
+            computed.grid_column_end = *e;
+        }
+        Property::GridColumnStart(s) => computed.grid_column_start = *s,
+        Property::GridColumnEnd(e) => computed.grid_column_end = *e,
+        Property::GridRow(s, e) => {
+            computed.grid_row_start = *s;
+            computed.grid_row_end = *e;
+        }
+        Property::GridRowStart(s) => computed.grid_row_start = *s,
+        Property::GridRowEnd(e) => computed.grid_row_end = *e,
+        Property::ObjectFit(of) => computed.object_fit = *of,
+        Property::Page(name) => computed.page.clone_from(name),
+        Property::Position(pos) => computed.position = pos.clone(),
+        Property::StringSet(entries) => computed.string_set.clone_from(entries),
+        Property::Content(val) => computed.content = val.clone(),
+        Property::BookmarkLevel(lvl) => computed.bookmark_level = *lvl,
+        Property::BookmarkLabel(lbl) => computed.bookmark_label.clone_from(lbl),
+        Property::BookmarkState(st) => computed.bookmark_state = *st,
+        Property::CounterReset(ops) => computed.counter_reset.clone_from(ops),
+        Property::CounterIncrement(ops) => computed.counter_increment.clone_from(ops),
+        Property::BreakBefore(r) => computed.break_before = *r,
+        Property::BreakAfter(r) => computed.break_after = *r,
+        Property::BreakInside(r) => computed.break_inside = *r,
+        Property::Orphans(n) => computed.orphans = *n,
+        Property::Widows(n) => computed.widows = *n,
+    });
 
     computed.borders = pending_borders.resolve(current_color, em, rem);
+    node_vars
 }
 
-fn resolve_size_len(sz: SizeLength, em: Pt, rem: Pt) -> SizeValue {
+fn resolve_size_len(sz: &SizeLength, em: Pt, rem: Pt) -> SizeValue {
     match sz {
         SizeLength::Auto => SizeValue::Auto,
-        SizeLength::Length(Length::Percent(p)) => SizeValue::Percent(p),
+        SizeLength::Length(Length::Percent(p)) => SizeValue::Percent(*p),
+        SizeLength::Length(Length::Calc(expr)) => simplify_calc_size(expr.to_calc_size(em, rem)),
         SizeLength::Length(len) => SizeValue::Length(len.resolve(em, rem, em)),
     }
 }
 
-fn resolve_gap_len(len: Length, em: Pt, rem: Pt) -> SizeValue {
+fn simplify_calc_size(calc: CalcSize) -> SizeValue {
+    match calc {
+        CalcSize::Linear {
+            percent: 0.0,
+            length,
+        } => SizeValue::Length(length),
+        CalcSize::Linear { percent, length } if length.raw() == 0.0 => SizeValue::Percent(percent),
+        other => SizeValue::Calc(Arc::new(other)),
+    }
+}
+
+fn resolve_gap_len(len: &Length, em: Pt, rem: Pt) -> SizeValue {
     match len {
-        Length::Percent(p) => SizeValue::Percent(p),
+        Length::Percent(p) => SizeValue::Percent(*p),
+        Length::Calc(expr) => simplify_calc_size(expr.to_calc_size(em, rem)),
         other => SizeValue::Length(Pt(other.resolve(em, rem, em).raw().max(0.0))),
     }
 }
 
-fn resolve_grid_breadth(b: RawGridTrackBreadth, em: Pt, rem: Pt) -> GridTrackBreadth {
+fn resolve_grid_breadth(b: &RawGridTrackBreadth, em: Pt, rem: Pt) -> GridTrackBreadth {
     match b {
         RawGridTrackBreadth::Auto => GridTrackBreadth::Auto,
         RawGridTrackBreadth::MinContent => GridTrackBreadth::MinContent,
         RawGridTrackBreadth::MaxContent => GridTrackBreadth::MaxContent,
-        RawGridTrackBreadth::Fr(fr) => GridTrackBreadth::Fr(fr),
-        RawGridTrackBreadth::Length(Length::Percent(p)) => GridTrackBreadth::Percent(p),
+        RawGridTrackBreadth::Fr(fr) => GridTrackBreadth::Fr(*fr),
+        RawGridTrackBreadth::Length(Length::Percent(p)) => GridTrackBreadth::Percent(*p),
+        RawGridTrackBreadth::Length(Length::Calc(expr)) => match expr.to_calc_size(em, rem) {
+            CalcSize::Linear {
+                percent: 0.0,
+                length,
+            } => GridTrackBreadth::Length(Pt(length.raw().max(0.0))),
+            CalcSize::Linear { percent, length } if length.raw() == 0.0 => {
+                GridTrackBreadth::Percent(percent.max(0.0))
+            }
+            other => GridTrackBreadth::Length(Pt(other.evaluate(Pt::ZERO).raw().max(0.0))),
+        },
         RawGridTrackBreadth::Length(len) => {
             GridTrackBreadth::Length(Pt(len.resolve(em, rem, em).raw().max(0.0)))
         }
     }
 }
 
-fn resolve_grid_track_size(sz: RawGridTrackSize, em: Pt, rem: Pt) -> GridTrackSize {
+fn resolve_grid_track_size(sz: &RawGridTrackSize, em: Pt, rem: Pt) -> GridTrackSize {
     match sz {
         RawGridTrackSize::Single(b) => GridTrackSize::Single(resolve_grid_breadth(b, em, rem)),
         RawGridTrackSize::MinMax(min_b, max_b) => GridTrackSize::MinMax(
@@ -1059,13 +1255,13 @@ fn resolve_grid_track_size(sz: RawGridTrackSize, em: Pt, rem: Pt) -> GridTrackSi
 fn resolve_grid_track_entry(entry: &RawGridTrackEntry, em: Pt, rem: Pt) -> GridTrackEntry {
     match entry {
         RawGridTrackEntry::Single(sz) => {
-            GridTrackEntry::Single(resolve_grid_track_size(*sz, em, rem))
+            GridTrackEntry::Single(resolve_grid_track_size(sz, em, rem))
         }
         RawGridTrackEntry::Repeat(count, tracks) => GridTrackEntry::Repeat(
             *count,
             tracks
                 .iter()
-                .map(|t| resolve_grid_track_size(*t, em, rem))
+                .map(|t| resolve_grid_track_size(t, em, rem))
                 .collect(),
         ),
     }
@@ -1377,5 +1573,95 @@ mod tests {
             .find(|&id| doc.element(id).is_some_and(|e| e.tag == "p"))
             .unwrap();
         assert_eq!(tree.get(p_wide).page.as_deref(), Some("landscape"));
+    }
+
+    #[test]
+    fn cascades_custom_properties_var_and_calc_including_paged_media() {
+        let html = r#"
+            <!DOCTYPE html>
+            <html>
+              <head>
+                <style>
+                  :root {
+                    --brand: #1e40af;
+                    --space: 8pt;
+                    --page-margin: calc(10mm + 5mm);
+                    --cycle-a: var(--cycle-b);
+                    --cycle-b: var(--cycle-a);
+                  }
+                  @page {
+                    size: A4;
+                    margin: var(--page-margin);
+                    @top-left {
+                      content: "Report";
+                      color: var(--brand);
+                      font-size: calc(var(--space) + 1pt);
+                    }
+                  }
+                  .card {
+                    --space: 12pt;
+                    color: var(--brand);
+                    padding: var(--space) calc(var(--space) * 2);
+                    border-bottom: 2px solid var(--brand);
+                    width: calc(100% - var(--space) * 2);
+                    max-width: min(100%, 400pt);
+                    font-size: clamp(10pt, 1.5rem, 16pt);
+                  }
+                  .child {
+                    margin-top: var(--space);
+                    color: var(--cycle-a, #dc2626);
+                  }
+                </style>
+              </head>
+              <body>
+                <div class="card">
+                  <p class="child" style="padding-left: calc(var(--space) / 2);">Hello</p>
+                </div>
+              </body>
+            </html>
+        "#;
+
+        let doc = Document::parse_html(html).unwrap();
+        let mut sheet = Stylesheet::default();
+        for css in doc.style_sheets() {
+            crate::parser::parse_stylesheet_into(&css, &mut sheet);
+        }
+        let tree = resolve_styles(&doc, &sheet, PageStyle::default());
+
+        // @page resolved `var(--page-margin)` = `calc(10mm + 5mm)` = 15mm!
+        let p1 = tree.resolve_page(1, None, false);
+        assert!((p1.page.margin.top.raw() - Pt::from_mm(15.0).raw()).abs() < 0.05);
+        let tl = p1.margin_box(MarginBoxKind::TopLeft).unwrap();
+        assert_eq!(tl.style.color, Color::rgb(30, 64, 175));
+        assert!(
+            (tl.style.font_size.raw() - 9.0).abs() < 0.05,
+            "expected 9pt, got {:?}",
+            tl.style.font_size
+        );
+
+        let card = doc
+            .descendants(doc.root())
+            .find(|&id| doc.element(id).is_some_and(|e| e.has_class("card")))
+            .unwrap();
+        let cs = tree.get(card);
+        assert_eq!(cs.color, Color::rgb(30, 64, 175));
+        assert!((cs.padding.top.raw() - 12.0).abs() < 0.01);
+        assert!((cs.padding.right.raw() - 24.0).abs() < 0.01);
+        assert_eq!(cs.borders.bottom.color, Color::rgb(30, 64, 175));
+        assert!((cs.width.resolve(Pt(500.0)).unwrap().raw() - 476.0).abs() < 0.01);
+        assert!((cs.max_width.resolve(Pt(500.0)).unwrap().raw() - 400.0).abs() < 0.01);
+        assert!((cs.max_width.resolve(Pt(300.0)).unwrap().raw() - 300.0).abs() < 0.01);
+        // clamp(10pt, 1.5 * 12pt = 18pt, 16pt) == 16pt
+        assert!((cs.font_size.raw() - 16.0).abs() < 0.01);
+
+        // Child inherits scoped `--space: 12pt`, uses fallback on cyclic var, and evaluates inline `calc(var(--space) / 2)`.
+        let child = doc
+            .descendants(doc.root())
+            .find(|&id| doc.element(id).is_some_and(|e| e.has_class("child")))
+            .unwrap();
+        let chs = tree.get(child);
+        assert!((chs.margin.top.raw() - 12.0).abs() < 0.01);
+        assert_eq!(chs.color, Color::rgb(220, 38, 38));
+        assert!((chs.padding.left.raw() - 6.0).abs() < 0.01);
     }
 }

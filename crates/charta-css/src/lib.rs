@@ -4,10 +4,12 @@
 //! All internal layout coordinates use **PDF points** (`1 pt = 1/72 inch`).
 //! CSS pixels follow the W3C standard ratio (`96 px = 72 pt`, so `1 px = 0.75 pt`).
 
+pub mod calc;
 pub mod cascade;
 pub mod parser;
 pub mod selector;
 pub mod values;
+mod vars;
 
 use std::sync::{Arc, OnceLock};
 
@@ -16,10 +18,11 @@ fn default_font_family() -> Arc<[String]> {
     Arc::clone(DEFAULT.get_or_init(|| Arc::from([String::from("sans-serif")])))
 }
 
+pub use calc::CalcExpr;
 pub use cascade::{MarginBoxStyle, ResolvedPageStyle, StyleTree, resolve_styles};
 pub use parser::{
-    Declaration, MarginBoxRule, PagePseudo, PageRule, PageSelector, Property, StyleRule,
-    Stylesheet, parse_inline_declarations, parse_stylesheet,
+    Declaration, FontFaceRule, FontFaceSrc, MarginBoxRule, PagePseudo, PageRule, PageSelector,
+    Property, StyleRule, Stylesheet, parse_inline_declarations, parse_stylesheet,
 };
 pub use selector::{Combinator, CompoundSelector, Selector, Specificity, parse_selector_list};
 pub use values::{
@@ -377,23 +380,88 @@ pub enum TextTransform {
     Lowercase,
 }
 
-/// Resolved CSS dimension (`auto`, absolute/em length in points, or percentage).
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+/// Resolved CSS math size expression (with `em`/`rem` already folded to points;
+/// only percentage references remain for layout-time evaluation).
+#[derive(Debug, Clone, PartialEq)]
+pub enum CalcSize {
+    Linear {
+        percent: f32,
+        length: Pt,
+    },
+    Min(Vec<Self>),
+    Max(Vec<Self>),
+    Clamp {
+        min: Box<Self>,
+        val: Box<Self>,
+        max: Box<Self>,
+    },
+}
+
+impl CalcSize {
+    /// Evaluates this size expression against the containing `reference` dimension.
+    #[must_use]
+    pub fn evaluate(&self, reference: Pt) -> Pt {
+        match self {
+            Self::Linear { percent, length } => {
+                let v = (*percent / 100.0) * reference.raw() + length.raw();
+                Pt(if v.is_finite() { v } else { 0.0 })
+            }
+            Self::Min(items) => {
+                let v = items
+                    .iter()
+                    .map(|i| i.evaluate(reference).raw())
+                    .fold(f32::INFINITY, f32::min);
+                Pt(if v.is_finite() { v } else { 0.0 })
+            }
+            Self::Max(items) => {
+                let v = items
+                    .iter()
+                    .map(|i| i.evaluate(reference).raw())
+                    .fold(f32::NEG_INFINITY, f32::max);
+                Pt(if v.is_finite() { v } else { 0.0 })
+            }
+            Self::Clamp { min, val, max } => {
+                let lo = min.evaluate(reference).raw();
+                let v = val.evaluate(reference).raw();
+                let hi = max.evaluate(reference).raw();
+                let res = v.min(hi).max(lo);
+                Pt(if res.is_finite() { res } else { 0.0 })
+            }
+        }
+    }
+
+    /// Returns `true` if this expression does not depend on percentage `reference`.
+    #[must_use]
+    pub fn is_percent_free(&self) -> bool {
+        match self {
+            Self::Linear { percent, .. } => *percent == 0.0,
+            Self::Min(items) | Self::Max(items) => items.iter().all(Self::is_percent_free),
+            Self::Clamp { min, val, max } => {
+                min.is_percent_free() && val.is_percent_free() && max.is_percent_free()
+            }
+        }
+    }
+}
+
+/// Resolved CSS dimension (`auto`, absolute/em length in points, percentage, or `calc()`/`min()`/`max()`/`clamp()`).
+#[derive(Debug, Clone, PartialEq, Default)]
 pub enum SizeValue {
     #[default]
     Auto,
     Length(Pt),
     Percent(f32),
+    Calc(Arc<CalcSize>),
 }
 
 impl SizeValue {
     /// Resolves this dimension against `reference` width, returning `None` for `auto`.
     #[must_use]
-    pub fn resolve(self, reference: Pt) -> Option<Pt> {
+    pub fn resolve(&self, reference: Pt) -> Option<Pt> {
         match self {
             Self::Auto => None,
             Self::Length(pt) => Some(Pt(pt.raw().max(0.0))),
             Self::Percent(pct) => Some(Pt(((pct / 100.0) * reference.raw()).max(0.0))),
+            Self::Calc(expr) => Some(Pt(expr.evaluate(reference).raw().max(0.0))),
         }
     }
 }

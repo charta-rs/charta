@@ -1,6 +1,10 @@
 //! `cssparser`-based value parsers for lengths, colors, fonts, borders, and `@page` descriptors.
 
+use std::sync::Arc;
+
 use cssparser::{Parser, Token, color};
+
+use crate::calc::{CalcExpr, parse_math_length, parse_math_number};
 
 use crate::{
     AlignContent, AlignItems, AlignSelf, BookmarkLevel, BookmarkState, BorderCollapse, BorderStyle,
@@ -11,7 +15,7 @@ use crate::{
 };
 
 /// An un-resolved CSS length value (resolved during style cascade).
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Length {
     Pt(f32),
     Px(f32),
@@ -21,52 +25,55 @@ pub enum Length {
     Em(f32),
     Rem(f32),
     Percent(f32),
+    Calc(Arc<CalcExpr>),
     Zero,
 }
 
 impl Length {
-    /// Resolves an absolute or font-relative length to PDF points.
+    /// Resolves an absolute, font-relative, or `calc()` length to PDF points.
     ///
     /// Percentage lengths scale against `percent_base` (typically the parent's `font_size`).
     #[must_use]
-    pub fn resolve(self, em_font_size: Pt, rem_font_size: Pt, percent_base: Pt) -> Pt {
+    pub fn resolve(&self, em_font_size: Pt, rem_font_size: Pt, percent_base: Pt) -> Pt {
         match self {
             Self::Zero => Pt::ZERO,
-            Self::Pt(v) => Pt(v),
-            Self::Px(v) => Pt::from_px(v),
-            Self::Mm(v) => Pt::from_mm(v),
-            Self::Cm(v) => Pt::from_cm(v),
-            Self::In(v) => Pt::from_in(v),
-            Self::Em(v) => Pt(v * em_font_size.raw()),
-            Self::Rem(v) => Pt(v * rem_font_size.raw()),
-            Self::Percent(v) => Pt((v / 100.0) * percent_base.raw()),
+            Self::Pt(v) => Pt(*v),
+            Self::Px(v) => Pt::from_px(*v),
+            Self::Mm(v) => Pt::from_mm(*v),
+            Self::Cm(v) => Pt::from_cm(*v),
+            Self::In(v) => Pt::from_in(*v),
+            Self::Em(v) => Pt(*v * em_font_size.raw()),
+            Self::Rem(v) => Pt(*v * rem_font_size.raw()),
+            Self::Percent(v) => Pt((*v / 100.0) * percent_base.raw()),
+            Self::Calc(expr) => expr.resolve(em_font_size, rem_font_size, percent_base),
         }
     }
 
     /// Resolves an absolute length (useful for `@page` descriptors where font metrics don't apply).
     #[must_use]
-    pub fn resolve_absolute(self) -> Option<Pt> {
+    pub fn resolve_absolute(&self) -> Option<Pt> {
         match self {
             Self::Zero => Some(Pt::ZERO),
-            Self::Pt(v) => Some(Pt(v)),
-            Self::Px(v) => Some(Pt::from_px(v)),
-            Self::Mm(v) => Some(Pt::from_mm(v)),
-            Self::Cm(v) => Some(Pt::from_cm(v)),
-            Self::In(v) => Some(Pt::from_in(v)),
+            Self::Pt(v) => Some(Pt(*v)),
+            Self::Px(v) => Some(Pt::from_px(*v)),
+            Self::Mm(v) => Some(Pt::from_mm(*v)),
+            Self::Cm(v) => Some(Pt::from_cm(*v)),
+            Self::In(v) => Some(Pt::from_in(*v)),
+            Self::Calc(expr) => expr.resolve_absolute(),
             Self::Em(_) | Self::Rem(_) | Self::Percent(_) => None,
         }
     }
 }
 
 /// An un-resolved CSS margin value (`auto` or [`Length`]).
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum MarginLength {
     Auto,
     Length(Length),
 }
 
 /// Four-sided un-resolved margin lengths (`auto` or [`Length`]).
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct MarginBoxLengths {
     pub top: MarginLength,
     pub right: MarginLength,
@@ -76,25 +83,25 @@ pub struct MarginBoxLengths {
 
 impl MarginBoxLengths {
     #[must_use]
-    pub const fn uniform(value: MarginLength) -> Self {
+    pub fn uniform(value: MarginLength) -> Self {
         Self {
-            top: value,
-            right: value,
-            bottom: value,
+            top: value.clone(),
+            right: value.clone(),
+            bottom: value.clone(),
             left: value,
         }
     }
 }
 
 /// An un-resolved CSS `width` / dimension value (`auto` or [`Length`]).
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum SizeLength {
     Auto,
     Length(Length),
 }
 
 /// Four-sided un-resolved box lengths (top, right, bottom, left).
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct BoxLengths {
     pub top: Length,
     pub right: Length,
@@ -104,11 +111,11 @@ pub struct BoxLengths {
 
 impl BoxLengths {
     #[must_use]
-    pub const fn uniform(value: Length) -> Self {
+    pub fn uniform(value: Length) -> Self {
         Self {
-            top: value,
-            right: value,
-            bottom: value,
+            top: value.clone(),
+            right: value.clone(),
+            bottom: value.clone(),
             left: value,
         }
     }
@@ -122,7 +129,7 @@ pub enum ColorValue {
 }
 
 /// Un-resolved `font-size` declaration value.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum FontSizeValue {
     Length(Length),
     Smaller,
@@ -130,7 +137,7 @@ pub enum FontSizeValue {
 }
 
 /// Un-resolved `line-height` declaration value.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum LineHeightValue {
     Normal,
     Number(f32),
@@ -138,18 +145,21 @@ pub enum LineHeightValue {
 }
 
 /// Parsed partial border side from a shorthand like `border-bottom: 2px solid #111827`.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct BorderShorthand {
     pub width: Length,
     pub style: BorderStyle,
     pub color: ColorValue,
 }
 
-/// Parses a CSS length or percentage (plus unitless `0`).
+/// Parses a CSS length, percentage, unitless `0`, or math function (`calc()`/`min()`/`max()`/`clamp()`).
 ///
 /// # Errors
 /// Returns [`CssParseError`] if the next token is not a supported length or percentage.
 pub fn parse_length(input: &mut Parser<'_, '_>) -> Result<Length, CssParseError> {
+    if let Ok(expr) = input.try_parse(parse_math_length) {
+        return Ok(Length::Calc(expr));
+    }
     let token = input.next().map_err(|_| CssParseError)?;
     match token {
         Token::Dimension { value, unit, .. } => {
@@ -207,24 +217,24 @@ pub fn parse_margin_box_shorthand(
     }
 
     match vals.as_slice() {
-        [a] => Ok(MarginBoxLengths::uniform(*a)),
+        [a] => Ok(MarginBoxLengths::uniform(a.clone())),
         [v, h] => Ok(MarginBoxLengths {
-            top: *v,
-            right: *h,
-            bottom: *v,
-            left: *h,
+            top: v.clone(),
+            right: h.clone(),
+            bottom: v.clone(),
+            left: h.clone(),
         }),
         [t, h, b] => Ok(MarginBoxLengths {
-            top: *t,
-            right: *h,
-            bottom: *b,
-            left: *h,
+            top: t.clone(),
+            right: h.clone(),
+            bottom: b.clone(),
+            left: h.clone(),
         }),
         [t, r, b, l] => Ok(MarginBoxLengths {
-            top: *t,
-            right: *r,
-            bottom: *b,
-            left: *l,
+            top: t.clone(),
+            right: r.clone(),
+            bottom: b.clone(),
+            left: l.clone(),
         }),
         _ => Err(CssParseError),
     }
@@ -270,24 +280,24 @@ pub fn parse_box_shorthand(
     }
 
     match vals.as_slice() {
-        [a] => Ok(BoxLengths::uniform(*a)),
+        [a] => Ok(BoxLengths::uniform(a.clone())),
         [v, h] => Ok(BoxLengths {
-            top: *v,
-            right: *h,
-            bottom: *v,
-            left: *h,
+            top: v.clone(),
+            right: h.clone(),
+            bottom: v.clone(),
+            left: h.clone(),
         }),
         [t, h, b] => Ok(BoxLengths {
-            top: *t,
-            right: *h,
-            bottom: *b,
-            left: *h,
+            top: t.clone(),
+            right: h.clone(),
+            bottom: b.clone(),
+            left: h.clone(),
         }),
         [t, r, b, l] => Ok(BoxLengths {
-            top: *t,
-            right: *r,
-            bottom: *b,
-            left: *l,
+            top: t.clone(),
+            right: r.clone(),
+            bottom: b.clone(),
+            left: l.clone(),
         }),
         _ => Err(CssParseError),
     }
@@ -494,6 +504,11 @@ pub fn parse_line_height(input: &mut Parser<'_, '_>) -> Result<LineHeightValue, 
     {
         return Ok(LineHeightValue::Normal);
     }
+    if let Ok(n) = input.try_parse(parse_math_number)
+        && n >= 0.0
+    {
+        return Ok(LineHeightValue::Number(n));
+    }
     if let Ok(n) = input.try_parse(|p| match p.next().map_err(|_| CssParseError)? {
         Token::Number { value, .. } if *value >= 0.0 => Ok(*value),
         _ => Err(CssParseError),
@@ -654,7 +669,7 @@ pub fn parse_border_collapse(input: &mut Parser<'_, '_>) -> Result<BorderCollaps
 /// Returns [`CssParseError`] if no valid length is found.
 pub fn parse_border_spacing(input: &mut Parser<'_, '_>) -> Result<(Length, Length), CssParseError> {
     let first = parse_length(input)?;
-    let second = input.try_parse(parse_length).unwrap_or(first);
+    let second = input.try_parse(parse_length).unwrap_or_else(|_| first.clone());
     Ok((first, second))
 }
 
@@ -842,7 +857,7 @@ pub fn parse_page_size(input: &mut Parser<'_, '_>) -> Result<PageSize, CssParseE
 }
 
 /// Un-resolved four-corner `border-radius` lengths.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct BorderRadiusLengths {
     pub top_left: Length,
     pub top_right: Length,
@@ -851,7 +866,7 @@ pub struct BorderRadiusLengths {
 }
 
 /// Un-resolved `flex` shorthand (`flex-grow`, `flex-shrink`, `flex-basis`).
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct FlexShorthand {
     pub grow: f32,
     pub shrink: f32,
@@ -859,14 +874,14 @@ pub struct FlexShorthand {
 }
 
 /// Un-resolved `gap` shorthand (`row-gap`, `column-gap`).
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct GapLengths {
     pub row: Length,
     pub column: Length,
 }
 
 /// Un-resolved breadth of a CSS Grid track.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum RawGridTrackBreadth {
     Auto,
     MinContent,
@@ -876,7 +891,7 @@ pub enum RawGridTrackBreadth {
 }
 
 /// Un-resolved CSS Grid track sizing function.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum RawGridTrackSize {
     Single(RawGridTrackBreadth),
     MinMax(RawGridTrackBreadth, RawGridTrackBreadth),
@@ -985,28 +1000,28 @@ pub fn parse_border_radius(
 
     match vals.as_slice() {
         [a] => Ok(BorderRadiusLengths {
-            top_left: *a,
-            top_right: *a,
-            bottom_right: *a,
-            bottom_left: *a,
+            top_left: a.clone(),
+            top_right: a.clone(),
+            bottom_right: a.clone(),
+            bottom_left: a.clone(),
         }),
         [tl_br, tr_bl] => Ok(BorderRadiusLengths {
-            top_left: *tl_br,
-            top_right: *tr_bl,
-            bottom_right: *tl_br,
-            bottom_left: *tr_bl,
+            top_left: tl_br.clone(),
+            top_right: tr_bl.clone(),
+            bottom_right: tl_br.clone(),
+            bottom_left: tr_bl.clone(),
         }),
         [tl, tr_bl, br] => Ok(BorderRadiusLengths {
-            top_left: *tl,
-            top_right: *tr_bl,
-            bottom_right: *br,
-            bottom_left: *tr_bl,
+            top_left: tl.clone(),
+            top_right: tr_bl.clone(),
+            bottom_right: br.clone(),
+            bottom_left: tr_bl.clone(),
         }),
         [tl, tr, br, bl] => Ok(BorderRadiusLengths {
-            top_left: *tl,
-            top_right: *tr,
-            bottom_right: *br,
-            bottom_left: *bl,
+            top_left: tl.clone(),
+            top_right: tr.clone(),
+            bottom_right: br.clone(),
+            bottom_left: bl.clone(),
         }),
         _ => Err(CssParseError),
     }
@@ -1083,7 +1098,11 @@ pub fn parse_flex_flow(
 /// # Errors
 /// Returns [`CssParseError`] if not a finite non-negative number.
 pub fn parse_non_negative_f32(input: &mut Parser<'_, '_>) -> Result<f32, CssParseError> {
-    let n = input.expect_number().map_err(|_| CssParseError)?;
+    let n = if let Ok(v) = input.try_parse(parse_math_number) {
+        v
+    } else {
+        input.expect_number().map_err(|_| CssParseError)?
+    };
     if n < 0.0 || !n.is_finite() {
         return Err(CssParseError);
     }
@@ -1344,7 +1363,7 @@ pub fn parse_justify_self(input: &mut Parser<'_, '_>) -> Result<JustifySelf, Css
 /// Returns [`CssParseError`] if no valid gap length is found.
 pub fn parse_gap(input: &mut Parser<'_, '_>) -> Result<GapLengths, CssParseError> {
     let row = parse_gap_single(input)?;
-    let column = input.try_parse(parse_gap_single).unwrap_or(row);
+    let column = input.try_parse(parse_gap_single).unwrap_or_else(|_| row.clone());
     Ok(GapLengths { row, column })
 }
 

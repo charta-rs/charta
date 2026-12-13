@@ -41,6 +41,7 @@ rayon = "1.10"
 taffy = "0.9"
 thiserror = "2"
 usvg = "0.47"
+wuff = "0.2"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

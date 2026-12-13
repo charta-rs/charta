@@ -1740,12 +1740,19 @@ pub(crate) fn measure_replaced_intrinsic_widths(replaced: &ReplacedNode) -> (f32
     let chrome = style.margin.horizontal().raw()
         + bw.horizontal().raw()
         + style.padding.horizontal().raw();
-    let w = match style.width {
+    let w = match &style.width {
         SizeValue::Length(pt) => match style.box_sizing {
             BoxSizing::BorderBox => pt.raw().max(0.0) + style.margin.horizontal().raw(),
             BoxSizing::ContentBox => pt.raw().max(0.0) + chrome,
         },
-        SizeValue::Auto | SizeValue::Percent(_) => {
+        SizeValue::Calc(expr) if expr.is_percent_free() => {
+            let pt = expr.evaluate(Pt::ZERO);
+            match style.box_sizing {
+                BoxSizing::BorderBox => pt.raw().max(0.0) + style.margin.horizontal().raw(),
+                BoxSizing::ContentBox => pt.raw().max(0.0) + chrome,
+            }
+        }
+        SizeValue::Auto | SizeValue::Percent(_) | SizeValue::Calc(_) => {
             let nat = replaced
                 .attr_width
                 .unwrap_or(replaced.natural_width)

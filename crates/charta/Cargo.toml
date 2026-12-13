@@ -14,5 +14,8 @@ charta-pdf.workspace = true
 rayon.workspace = true
 thiserror.workspace = true
 
+[dev-dependencies]
+base64.workspace = true
+
 [lints]
 workspace = true

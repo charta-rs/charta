@@ -14,6 +14,7 @@ parley.workspace = true
 rayon.workspace = true
 taffy.workspace = true
 thiserror.workspace = true
+wuff.workspace = true
 
 [lints]
 workspace = true

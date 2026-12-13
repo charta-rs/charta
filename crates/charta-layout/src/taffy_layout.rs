@@ -283,26 +283,44 @@ fn build_taffy_subtree<'a>(
     is_root: bool,
     root_border_box_width: Pt,
 ) -> (TaffyNodeId, Vec<TaffyNodeId>) {
+    let bw = node.style.borders.widths();
+    let h_chrome = bw.horizontal().raw() + node.style.padding.horizontal().raw();
+    let content_ref_width = if is_root {
+        Some(Pt((root_border_box_width.raw() - h_chrome).max(0.0)))
+    } else if let Some(spec_w) = node.style.width.resolve(root_border_box_width) {
+        let content_w = match node.style.box_sizing {
+            CssBoxSizing::BorderBox => (spec_w.raw() - h_chrome).max(0.0),
+            CssBoxSizing::ContentBox => spec_w.raw().max(0.0),
+        };
+        Some(Pt(content_w))
+    } else {
+        Some(Pt((root_border_box_width.raw() - h_chrome).max(0.0)))
+    };
+
     let mut child_ids = Vec::with_capacity(node.children.len());
     for item in &node.children {
         let id = match item {
             FlexGridItem::FlexGrid(nested) => {
-                let (nested_id, _) =
-                    build_taffy_subtree(tree, nested, false, root_border_box_width);
+                let (nested_id, _) = build_taffy_subtree(
+                    tree,
+                    nested,
+                    false,
+                    content_ref_width.unwrap_or(root_border_box_width),
+                );
                 nested_id
             }
             FlexGridItem::Block(block) => {
-                let style = to_taffy_style(&block.style, false, false, false);
+                let style = to_taffy_style(&block.style, false, false, false, content_ref_width);
                 tree.new_leaf_with_context(style, TaffyItemCtx::Block(block))
                     .expect("taffy leaf allocation cannot fail")
             }
             FlexGridItem::Table(table) => {
-                let style = to_taffy_style(&table.style, false, true, false);
+                let style = to_taffy_style(&table.style, false, true, false, content_ref_width);
                 tree.new_leaf_with_context(style, TaffyItemCtx::Table(table))
                     .expect("taffy leaf allocation cannot fail")
             }
             FlexGridItem::Replaced(replaced) => {
-                let style = to_taffy_replaced_style(replaced);
+                let style = to_taffy_replaced_style(replaced, content_ref_width);
                 tree.new_leaf_with_context(style, TaffyItemCtx::Replaced(replaced))
                     .expect("taffy leaf allocation cannot fail")
             }
@@ -310,7 +328,8 @@ fn build_taffy_subtree<'a>(
         child_ids.push(id);
     }
 
-    let mut container_style = to_taffy_style(&node.style, true, false, false);
+    let mut container_style =
+        to_taffy_style(&node.style, true, false, false, Some(root_border_box_width));
     if is_root {
         // Outer margins & width are already resolved by Charta's BFC; lock root border-box width.
         container_style.margin = tf::Rect::zero();
@@ -502,9 +521,10 @@ pub(crate) fn measure_flex_grid_intrinsic_widths(
         CssFlexDirection::Row | CssFlexDirection::RowReverse
     );
 
-    let gap_x = match node.style.column_gap {
+    let gap_x = match &node.style.column_gap {
         SizeValue::Length(pt) => pt.raw().max(0.0),
-        SizeValue::Auto | SizeValue::Percent(_) => 0.0,
+        SizeValue::Calc(expr) if expr.is_percent_free() => expr.evaluate(Pt::ZERO).raw().max(0.0),
+        SizeValue::Auto | SizeValue::Percent(_) | SizeValue::Calc(_) => 0.0,
     };
 
     let mut min_w = 0.0_f32;
@@ -1100,8 +1120,11 @@ fn resolve_outer_flex_grid_box(
     (Pt(border_box_w), border_box_x)
 }
 
-fn to_taffy_replaced_style(replaced: &ReplacedNode) -> TaffyStyle {
-    let mut style = to_taffy_style(&replaced.style, false, false, true);
+fn to_taffy_replaced_style(
+    replaced: &ReplacedNode,
+    parent_content_width: Option<Pt>,
+) -> TaffyStyle {
+    let mut style = to_taffy_style(&replaced.style, false, false, true, parent_content_width);
     let (nat_w, nat_h) = resolve_replaced_content_size(replaced, Pt(10000.0), None);
     if style.aspect_ratio.is_none() && nat_h.raw() > 0.0 {
         style.aspect_ratio = Some(nat_w.raw() / nat_h.raw());
@@ -1125,6 +1148,7 @@ fn to_taffy_style(
     is_container: bool,
     is_table: bool,
     is_replaced: bool,
+    parent_content_width: Option<Pt>,
 ) -> TaffyStyle {
     let display = if is_container {
         match css.display {
@@ -1146,16 +1170,16 @@ fn to_taffy_style(
             CssBoxSizing::BorderBox => tf::BoxSizing::BorderBox,
         },
         size: Size {
-            width: size_to_dim(css.width),
-            height: size_to_dim(css.height),
+            width: size_to_dim(&css.width, parent_content_width),
+            height: size_to_dim(&css.height, None),
         },
         min_size: Size {
-            width: size_to_dim(css.min_width),
-            height: size_to_dim(css.min_height),
+            width: size_to_dim(&css.min_width, parent_content_width),
+            height: size_to_dim(&css.min_height, None),
         },
         max_size: Size {
-            width: size_to_dim(css.max_width),
-            height: size_to_dim(css.max_height),
+            width: size_to_dim(&css.max_width, parent_content_width),
+            height: size_to_dim(&css.max_height, None),
         },
         aspect_ratio: css.aspect_ratio,
         margin: tf::Rect {
@@ -1205,7 +1229,7 @@ fn to_taffy_style(
         },
         flex_grow: css.flex_grow,
         flex_shrink: css.flex_shrink,
-        flex_basis: size_to_dim(css.flex_basis),
+        flex_basis: size_to_dim(&css.flex_basis, parent_content_width),
         justify_content: Some(match css.justify_content {
             CssJustifyContent::FlexStart => tf::JustifyContent::FlexStart,
             CssJustifyContent::FlexEnd => tf::JustifyContent::FlexEnd,
@@ -1253,8 +1277,8 @@ fn to_taffy_style(
             CssJustifySelf::Stretch => Some(tf::AlignSelf::Stretch),
         },
         gap: Size {
-            width: size_to_lp(css.column_gap),
-            height: size_to_lp(css.row_gap),
+            width: size_to_lp(&css.column_gap, parent_content_width),
+            height: size_to_lp(&css.row_gap, None),
         },
         grid_template_columns: css
             .grid_template_columns
@@ -1296,19 +1320,32 @@ fn to_taffy_style(
     }
 }
 
-fn size_to_dim(sz: SizeValue) -> Dimension {
+fn size_to_dim(sz: &SizeValue, reference: Option<Pt>) -> Dimension {
     match sz {
         SizeValue::Auto => Dimension::AUTO,
         SizeValue::Length(pt) => Dimension::length(pt.raw().max(0.0)),
-        SizeValue::Percent(pct) => Dimension::percent(pct / 100.0),
+        SizeValue::Percent(pct) => Dimension::percent(*pct / 100.0),
+        SizeValue::Calc(expr) => {
+            if expr.is_percent_free() {
+                Dimension::length(expr.evaluate(Pt::ZERO).raw().max(0.0))
+            } else if let Some(ref_pt) = reference {
+                Dimension::length(expr.evaluate(ref_pt).raw().max(0.0))
+            } else {
+                Dimension::AUTO
+            }
+        }
     }
 }
 
-fn size_to_lp(sz: SizeValue) -> LengthPercentage {
+fn size_to_lp(sz: &SizeValue, reference: Option<Pt>) -> LengthPercentage {
     match sz {
         SizeValue::Auto => LengthPercentage::length(0.0),
         SizeValue::Length(pt) => LengthPercentage::length(pt.raw().max(0.0)),
-        SizeValue::Percent(pct) => LengthPercentage::percent(pct / 100.0),
+        SizeValue::Percent(pct) => LengthPercentage::percent(*pct / 100.0),
+        SizeValue::Calc(expr) => {
+            let ref_pt = reference.unwrap_or(Pt::ZERO);
+            LengthPercentage::length(expr.evaluate(ref_pt).raw().max(0.0))
+        }
     }
 }
 

@@ -383,10 +383,17 @@ pub(crate) fn resolve_replaced_content_size(
         .width
         .resolve(container_width)
         .map(|v| adjust_w(v.raw()));
-    let css_h = match style.height {
+    let css_h = match &style.height {
         SizeValue::Auto => None,
         SizeValue::Length(pt) => Some(adjust_h(pt.raw())),
         SizeValue::Percent(pct) => container_height.map(|ch| adjust_h((pct / 100.0) * ch.raw())),
+        SizeValue::Calc(expr) => {
+            if expr.is_percent_free() {
+                Some(adjust_h(expr.evaluate(Pt::ZERO).raw()))
+            } else {
+                container_height.map(|ch| adjust_h(expr.evaluate(ch).raw()))
+            }
+        }
     };
 
     let spec_w = css_w.or_else(|| node.attr_width.map(Pt::raw));
@@ -427,7 +434,12 @@ pub(crate) fn resolve_replaced_content_size(
         }
     }
 
-    if let SizeValue::Length(max_h) = style.max_height {
+    if let Some(max_h) = match &style.max_height {
+        SizeValue::Length(pt) => Some(*pt),
+        SizeValue::Calc(expr) if expr.is_percent_free() => Some(expr.evaluate(Pt::ZERO)),
+        SizeValue::Calc(expr) => container_height.map(|ch| expr.evaluate(ch)),
+        _ => None,
+    } {
         let mh = adjust_h(max_h.raw());
         if h > mh {
             let scale = if h > 0.0 { mh / h } else { 1.0 };
@@ -437,7 +449,12 @@ pub(crate) fn resolve_replaced_content_size(
             }
         }
     }
-    if let SizeValue::Length(min_h) = style.min_height {
+    if let Some(min_h) = match &style.min_height {
+        SizeValue::Length(pt) => Some(*pt),
+        SizeValue::Calc(expr) if expr.is_percent_free() => Some(expr.evaluate(Pt::ZERO)),
+        SizeValue::Calc(expr) => container_height.map(|ch| expr.evaluate(ch)),
+        _ => None,
+    } {
         let mh = adjust_h(min_h.raw());
         if h < mh {
             let scale = if h > 0.0 { mh / h } else { 1.0 };

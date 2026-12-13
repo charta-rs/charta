@@ -118,3 +118,35 @@ def test_renders_all_benchmark_corpus_files() -> None:
     for path in fixtures:
         pdf = HTML(path).write_pdf(engine=engine)
         assert_valid_pdf(pdf)
+
+
+def test_modern_css_vars_calc_and_font_face() -> None:
+    html = """
+    <style>
+      :root {
+        --page-margin: calc(10mm + 5mm);
+        --brand: #1e3a8a;
+        --gap: 8pt;
+      }
+      @page {
+        size: A4;
+        margin: var(--page-margin);
+        @top-left { content: "Modern CSS"; color: var(--brand); }
+      }
+      @font-face {
+        font-family: "MissingFallbackFont";
+        src: url("data:font/woff2;base64,invalid") format("woff2");
+      }
+      .card {
+        width: calc(100% - var(--gap) * 2);
+        padding: clamp(6pt, 1rem, 14pt);
+        border: 1pt solid var(--brand);
+        font-family: "MissingFallbackFont", sans-serif;
+      }
+    </style>
+    <div class="card"><h1>Vars + Calc + Font-Face</h1><p>Works in Python wheel.</p></div>
+    """
+    pdf1 = HTML(string=html).write_pdf()
+    pdf2 = HTML(string=html).write_pdf()
+    assert_valid_pdf(pdf1)
+    assert pdf1 == pdf2

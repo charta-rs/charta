@@ -7,6 +7,7 @@
 //! and explicit page budgets.
 
 mod block;
+mod fonts;
 mod inline;
 mod media;
 mod paged;
@@ -22,9 +23,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use charta_css::{Borders, Color, CornerRadii, PageStyle, Pt, StyleTree};
 use charta_dom::Document;
-use parley::fontique::{Blob, FontInfoOverride};
+use parley::fontique::Blob;
 use thiserror::Error;
 
+use crate::fonts::OwnedFontOverride;
 pub use media::ImageSource;
 
 /// Default maximum DOM nesting depth accepted by layout before returning
@@ -47,7 +49,7 @@ static CUSTOM_FONT_EPOCH: AtomicU64 = AtomicU64::new(0);
 #[derive(Default, Clone)]
 pub(crate) struct WorkerFontSync {
     epoch: u64,
-    custom_fonts: Arc<Vec<Blob<u8>>>,
+    custom_fonts: Arc<Vec<(Blob<u8>, Option<OwnedFontOverride>)>>,
 }
 
 impl WorkerFontSync {
@@ -73,10 +75,9 @@ impl WorkerFontSync {
             };
             if needs_init {
                 let mut font_cx = parley::FontContext::new();
-                for blob in self.custom_fonts.iter() {
-                    let _ = font_cx
-                        .collection
-                        .register_fonts(blob.clone(), None::<FontInfoOverride<'_>>);
+                for (blob, info_override) in self.custom_fonts.iter() {
+                    let ov = info_override.as_ref().map(OwnedFontOverride::as_fontique);
+                    let _ = font_cx.collection.register_fonts(blob.clone(), ov);
                 }
                 *slot = Some(LocalWorker {
                     font_cx,
@@ -97,7 +98,7 @@ impl WorkerFontSync {
 #[derive(Default, Clone)]
 pub struct FontContext {
     inner: parley::FontContext,
-    custom_fonts: Arc<Vec<Blob<u8>>>,
+    custom_fonts: Arc<Vec<(Blob<u8>, Option<OwnedFontOverride>)>>,
     custom_epoch: u64,
 }
 
@@ -118,16 +119,53 @@ impl FontContext {
         }
     }
 
-    /// Registers an in-memory OpenType/TrueType font file (`.ttf`, `.otf`, `.ttc`)
-    /// so it can be matched by CSS `font-family` rules.
+    /// Registers an in-memory OpenType/TrueType/WOFF/WOFF2 font file (`.ttf`, `.otf`, `.ttc`,
+    /// `.woff`, `.woff2`) so it can be matched by CSS `font-family` rules.
     pub fn register_font(&mut self, data: Vec<u8>) {
-        let blob: Blob<u8> = data.into();
-        let _ = self
-            .inner
-            .collection
-            .register_fonts(blob.clone(), None::<FontInfoOverride<'_>>);
-        Arc::make_mut(&mut self.custom_fonts).push(blob);
+        let Some(sfnt) = fonts::decode_font_bytes(data) else {
+            return;
+        };
+        self.register_sfnt_with_override(sfnt, None);
+    }
+
+    /// Registers an in-memory font file (`.ttf`, `.otf`, `.ttc`, `.woff`, `.woff2`) under
+    /// an explicit CSS `font-family` alias name.
+    pub fn register_font_with_family(&mut self, data: Vec<u8>, family_name: Option<&str>) {
+        let Some(sfnt) = fonts::decode_font_bytes(data) else {
+            return;
+        };
+        let ov = family_name.map(|name| OwnedFontOverride {
+            family_name: Some(name.to_string()),
+            ..OwnedFontOverride::default()
+        });
+        self.register_sfnt_with_override(sfnt, ov);
+    }
+
+    pub(crate) fn register_sfnt_with_override(
+        &mut self,
+        sfnt: Vec<u8>,
+        info_override: Option<OwnedFontOverride>,
+    ) {
+        let blob: Blob<u8> = sfnt.into();
+        let ov = info_override.as_ref().map(OwnedFontOverride::as_fontique);
+        let _ = self.inner.collection.register_fonts(blob.clone(), ov);
+        Arc::make_mut(&mut self.custom_fonts).push((blob, info_override));
         self.custom_epoch = CUSTOM_FONT_EPOCH.fetch_add(1, Ordering::Relaxed) + 1;
+    }
+
+    /// Creates a fresh isolated [`FontContext`] containing all custom fonts already registered
+    /// on `self`, without sharing mutable `fontique` collection state.
+    pub(crate) fn isolated_copy(&self) -> Self {
+        let mut isolated = Self::new();
+        for (blob, info_override) in self.custom_fonts.iter() {
+            let ov = info_override.as_ref().map(OwnedFontOverride::as_fontique);
+            let _ = isolated.inner.collection.register_fonts(blob.clone(), ov);
+            Arc::make_mut(&mut isolated.custom_fonts).push((blob.clone(), info_override.clone()));
+        }
+        if !self.custom_fonts.is_empty() {
+            isolated.custom_epoch = CUSTOM_FONT_EPOCH.fetch_add(1, Ordering::Relaxed) + 1;
+        }
+        isolated
     }
 
     /// Returns a mutable reference to the underlying `parley::FontContext`.
@@ -396,11 +434,19 @@ pub fn layout_document_profiled_with_depth(
     max_nesting_depth: usize,
     base_dir: Option<&Path>,
 ) -> Result<(LayoutDocument, LayoutTimings), LayoutError> {
-    let worker_sync = font_cx.worker_sync();
+    let mut scoped_font_cx = if style_tree.font_faces().is_empty() {
+        None
+    } else {
+        let mut isolated = font_cx.isolated_copy();
+        let _ = fonts::load_font_faces(style_tree.font_faces(), base_dir, &mut isolated);
+        Some(isolated)
+    };
+    let active_font_cx = scoped_font_cx.as_mut().unwrap_or(font_cx);
+    let worker_sync = active_font_cx.worker_sync();
     block::layout_tree(
         doc,
         style_tree,
-        font_cx.as_parley_mut(),
+        active_font_cx.as_parley_mut(),
         worker_sync,
         max_pages,
         max_nesting_depth,

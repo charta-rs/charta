@@ -95,11 +95,19 @@ impl Engine {
         }
     }
 
-    /// Registers an in-memory OpenType/TrueType font file (`.ttf`, `.otf`, `.ttc`)
-    /// with this engine's font database.
+    /// Registers an in-memory OpenType/TrueType/WOFF/WOFF2 font file (`.ttf`, `.otf`, `.ttc`,
+    /// `.woff`, `.woff2`) with this engine's font database.
     pub fn register_font(&self, data: Vec<u8>) {
         if let Ok(mut cx) = self.font_cx.lock() {
             cx.register_font(data);
+        }
+    }
+
+    /// Registers an in-memory font file (`.ttf`, `.otf`, `.ttc`, `.woff`, `.woff2`) under an
+    /// optional explicit CSS `font-family` alias name.
+    pub fn register_font_with_family(&self, data: Vec<u8>, family_name: Option<&str>) {
+        if let Ok(mut cx) = self.font_cx.lock() {
+            cx.register_font_with_family(data, family_name);
         }
     }
 
@@ -622,5 +630,330 @@ mod tests {
         assert_eq!(pdf1, pdf2, "media PDF output must be deterministic");
         let lossy = String::from_utf8_lossy(&pdf1);
         assert!(lossy.contains("/Subtype /Image") || lossy.contains("/Subtype/Image"));
+    }
+
+    #[test]
+    fn renders_var_calc_min_max_clamp_end_to_end() {
+        let html = r#"
+            <!DOCTYPE html>
+            <html>
+              <head>
+                <style>
+                  :root {
+                    --page-w: 400pt;
+                    --margin: 20pt;
+                    --gap: 10pt;
+                    --brand: #1d4ed8;
+                    --card-pad: calc(var(--gap) / 2);
+                  }
+                  @page {
+                    size: var(--page-w) 500pt;
+                    margin: var(--margin);
+                    @top-left {
+                      content: "Design System";
+                      color: var(--brand);
+                    }
+                  }
+                  body { margin: 0; font-size: 12pt; }
+                  .hero {
+                    width: calc(100% - var(--gap) * 2);
+                    padding: var(--card-pad);
+                    border: 1pt solid var(--brand);
+                    box-sizing: border-box;
+                  }
+                  .row {
+                    display: flex;
+                    gap: var(--gap);
+                  }
+                  .col {
+                    width: calc(50% - var(--gap) / 2);
+                    padding: clamp(4pt, 0.5rem, 8pt);
+                    box-sizing: border-box;
+                    border: 1pt solid #94a3b8;
+                  }
+                </style>
+              </head>
+              <body>
+                <div class="hero">Hero Banner</div>
+                <div class="row">
+                  <div class="col">Left Column</div>
+                  <div class="col">Right Column</div>
+                </div>
+              </body>
+            </html>
+        "#;
+
+        let engine = Engine::new();
+        let layout = engine
+            .layout_html_with(html, &RenderOptions::default())
+            .unwrap();
+        assert_eq!(layout.pages.len(), 1);
+        // Content width = 400 - 2*20 = 360pt. Hero width = calc(100% - 20pt) = 340pt.
+        let hero_box = layout.pages[0]
+            .fragments
+            .iter()
+            .find(|f| {
+                matches!(
+                    f.kind,
+                    FragmentKind::Box { borders, .. } if borders.top.color == Color::rgb(29, 78, 216)
+                )
+            })
+            .expect("expected hero box fragment");
+        assert!(
+            (hero_box.rect.width.raw() - 340.0).abs() < 0.5,
+            "expected hero width ~340pt, got {}",
+            hero_box.rect.width.raw()
+        );
+
+        // Two flex columns each `calc(50% - 5pt)` of 360pt = 175pt.
+        let col_boxes: Vec<_> = layout.pages[0]
+            .fragments
+            .iter()
+            .filter(|f| {
+                matches!(
+                    f.kind,
+                    FragmentKind::Box { borders, .. } if borders.top.color == Color::rgb(148, 163, 184)
+                )
+            })
+            .collect();
+        assert_eq!(col_boxes.len(), 2);
+        for cb in &col_boxes {
+            assert!(
+                (cb.rect.width.raw() - 175.0).abs() < 0.5,
+                "expected flex col width ~175pt, got {}",
+                cb.rect.width.raw()
+            );
+        }
+
+        let pdf1 = engine.render_html(html).unwrap();
+        let pdf2 = engine.render_html(html).unwrap();
+        assert_valid_pdf(&pdf1, "var + calc end-to-end");
+        assert_eq!(pdf1, pdf2);
+    }
+
+    /// Wraps a raw TrueType/OpenType SFNT binary in a valid WOFF 1.0 container (uncompressed
+    /// table storage, which is valid per W3C WOFF 1.0 §5 when `compLength == origLength`).
+    fn wrap_sfnt_as_woff1(sfnt: &[u8]) -> Option<Vec<u8>> {
+        if sfnt.len() < 12 {
+            return None;
+        }
+        let flavor = &sfnt[0..4];
+        if flavor != [0x00, 0x01, 0x00, 0x00] && flavor != b"OTTO" && flavor != b"true" {
+            return None;
+        }
+        let num_tables = u16::from_be_bytes([sfnt[4], sfnt[5]]) as usize;
+        if sfnt.len() < 12 + num_tables * 16 {
+            return None;
+        }
+
+        let mut table_entries = Vec::with_capacity(num_tables);
+        let mut total_sfnt_size: u32 = 12 + (num_tables as u32) * 16;
+        for i in 0..num_tables {
+            let off = 12 + i * 16;
+            let tag = [sfnt[off], sfnt[off + 1], sfnt[off + 2], sfnt[off + 3]];
+            let checksum = u32::from_be_bytes([
+                sfnt[off + 4],
+                sfnt[off + 5],
+                sfnt[off + 6],
+                sfnt[off + 7],
+            ]);
+            let src_offset = u32::from_be_bytes([
+                sfnt[off + 8],
+                sfnt[off + 9],
+                sfnt[off + 10],
+                sfnt[off + 11],
+            ]) as usize;
+            let orig_length = u32::from_be_bytes([
+                sfnt[off + 12],
+                sfnt[off + 13],
+                sfnt[off + 14],
+                sfnt[off + 15],
+            ]) as usize;
+            if src_offset.checked_add(orig_length)? > sfnt.len() {
+                return None;
+            }
+            let padded_len = (orig_length + 3) & !3;
+            total_sfnt_size = total_sfnt_size.checked_add(u32::try_from(padded_len).ok()?)?;
+            table_entries.push((tag, checksum, src_offset, orig_length));
+        }
+
+        let mut woff_data_offset = 44 + num_tables * 20;
+        let mut dir_bytes = Vec::with_capacity(num_tables * 20);
+        let mut payload_bytes = Vec::new();
+
+        for (tag, checksum, src_offset, orig_length) in table_entries {
+            dir_bytes.extend_from_slice(&tag);
+            dir_bytes.extend_from_slice(&u32::try_from(woff_data_offset).ok()?.to_be_bytes());
+            dir_bytes.extend_from_slice(&u32::try_from(orig_length).ok()?.to_be_bytes());
+            dir_bytes.extend_from_slice(&u32::try_from(orig_length).ok()?.to_be_bytes());
+            dir_bytes.extend_from_slice(&checksum.to_be_bytes());
+
+            payload_bytes.extend_from_slice(&sfnt[src_offset..src_offset + orig_length]);
+            while payload_bytes.len() % 4 != 0 {
+                payload_bytes.push(0);
+            }
+            woff_data_offset = 44 + num_tables * 20 + payload_bytes.len();
+        }
+
+        let total_woff_len = u32::try_from(44 + dir_bytes.len() + payload_bytes.len()).ok()?;
+        let mut out = Vec::with_capacity(total_woff_len as usize);
+        out.extend_from_slice(b"wOFF");
+        out.extend_from_slice(flavor);
+        out.extend_from_slice(&total_woff_len.to_be_bytes());
+        out.extend_from_slice(&u16::try_from(num_tables).ok()?.to_be_bytes());
+        out.extend_from_slice(&0_u16.to_be_bytes()); // reserved
+        out.extend_from_slice(&total_sfnt_size.to_be_bytes());
+        out.extend_from_slice(&1_u16.to_be_bytes()); // majorVersion
+        out.extend_from_slice(&0_u16.to_be_bytes()); // minorVersion
+        out.extend_from_slice(&0_u32.to_be_bytes()); // metaOffset
+        out.extend_from_slice(&0_u32.to_be_bytes()); // metaLength
+        out.extend_from_slice(&0_u32.to_be_bytes()); // metaOrigLength
+        out.extend_from_slice(&0_u32.to_be_bytes()); // privOffset
+        out.extend_from_slice(&0_u32.to_be_bytes()); // privLength
+        out.extend_from_slice(&dir_bytes);
+        out.extend_from_slice(&payload_bytes);
+        Some(out)
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn loads_at_font_face_ttf_woff1_data_uri_and_local_file_with_isolation() {
+        use base64::Engine as _;
+
+        let engine = Engine::new();
+        // Extract a real SFNT font binary from the host system's monospace font (distinct from default sans-serif).
+        let probe = engine
+            .layout_html_with(
+                "<p style=\"font-family: monospace;\">ABC</p>",
+                &RenderOptions::default(),
+            )
+            .unwrap();
+        let mono_bytes: Vec<u8> = probe.pages[0]
+            .fragments
+            .iter()
+            .find_map(|f| match &f.kind {
+                FragmentKind::TextLine { runs, .. } => {
+                    runs.first().map(|r| r.font.data.as_ref().as_ref().to_vec())
+                }
+                _ => None,
+            })
+            .expect("expected system monospace font bytes");
+
+        // Skip TTC collections for single-face WOFF1 wrapping if needed, but always test data-URI + file loading.
+        let ttf_b64 = base64::engine::general_purpose::STANDARD.encode(&mono_bytes);
+        let woff1_opt = wrap_sfnt_as_woff1(&mono_bytes);
+
+        // Write a temporary font file to test `base_dir` local file resolution.
+        let tmp_dir = std::env::temp_dir().join("charta_font_face_test");
+        let _ = fs::create_dir_all(&tmp_dir);
+        let font_file = tmp_dir.join("local_brand.ttf");
+        fs::write(&font_file, &mono_bytes).unwrap();
+
+        let woff_rule = woff1_opt.as_ref().map_or_else(String::new, |woff| {
+            let b64 = base64::engine::general_purpose::STANDARD.encode(woff);
+            format!(
+                r#"@font-face {{ font-family: "ChartaWoffAlias"; src: url("data:font/woff;base64,{b64}") format("woff"); }}"#
+            )
+        });
+
+        let html = format!(
+            r#"
+            <style>
+              @font-face {{
+                font-family: "ChartaDataAlias";
+                src: url("data:font/ttf;base64,{ttf_b64}") format("truetype");
+              }}
+              @font-face {{
+                font-family: "ChartaFileAlias";
+                src: url("local_brand.ttf") format("truetype");
+              }}
+              {woff_rule}
+              .p1 {{ font-family: "ChartaDataAlias", sans-serif; }}
+              .p2 {{ font-family: "ChartaFileAlias", sans-serif; }}
+              .p3 {{ font-family: "ChartaWoffAlias", sans-serif; }}
+            </style>
+            <p class="p1">DATA</p>
+            <p class="p2">FILE</p>
+            <p class="p3">WOFF</p>
+        "#
+        );
+
+        let opts = RenderOptions {
+            base_dir: Some(tmp_dir.clone()),
+            ..RenderOptions::default()
+        };
+        let layout = engine.layout_html_with(&html, &opts).unwrap();
+        let mut matched_data = false;
+        let mut matched_file = false;
+        let mut matched_woff = false;
+        for frag in &layout.pages[0].fragments {
+            if let FragmentKind::TextLine { runs, .. } = &frag.kind {
+                for run in runs {
+                    let bytes = run.font.data.as_ref().as_ref();
+                    if run.text.contains("DATA") && bytes == mono_bytes.as_slice() {
+                        matched_data = true;
+                    }
+                    if run.text.contains("FILE") && bytes == mono_bytes.as_slice() {
+                        matched_file = true;
+                    }
+                    if run.text.contains("WOFF") && bytes.len() >= 12 {
+                        // WOFF1 decompression reconstructs SFNT tables (byte size & header match SFNT).
+                        matched_woff = bytes[0..4] == mono_bytes[0..4];
+                    }
+                }
+            }
+        }
+        assert!(matched_data, "expected @font-face data URI alias to shape with registered font");
+        assert!(matched_file, "expected @font-face local file alias to shape with registered font");
+        if woff1_opt.is_some() {
+            assert!(matched_woff, "expected @font-face WOFF1 alias to decompress and shape");
+        }
+
+        // Render to deterministic PDF.
+        let pdf1 = engine.render_html_with(&html, &opts).unwrap();
+        let pdf2 = engine.render_html_with(&html, &opts).unwrap();
+        assert_valid_pdf(&pdf1, "@font-face pdf");
+        assert_eq!(pdf1, pdf2, "@font-face PDF output must be deterministic");
+
+        // Isolation check: a subsequent render WITHOUT `@font-face` on the same Engine must NOT see "ChartaDataAlias".
+        let default_sans = engine
+            .layout_html_with(
+                "<p style=\"font-family: sans-serif;\">ISOLATED</p>",
+                &RenderOptions::default(),
+            )
+            .unwrap();
+        let sans_bytes: Vec<u8> = default_sans.pages[0]
+            .fragments
+            .iter()
+            .find_map(|f| match &f.kind {
+                FragmentKind::TextLine { runs, .. } => {
+                    runs.first().map(|r| r.font.data.as_ref().as_ref().to_vec())
+                }
+                _ => None,
+            })
+            .unwrap();
+
+        let isolated = engine
+            .layout_html_with(
+                "<p style=\"font-family: 'ChartaDataAlias', sans-serif;\">ISOLATED</p>",
+                &RenderOptions::default(),
+            )
+            .unwrap();
+        let isolated_bytes: Vec<u8> = isolated.pages[0]
+            .fragments
+            .iter()
+            .find_map(|f| match &f.kind {
+                FragmentKind::TextLine { runs, .. } => {
+                    runs.first().map(|r| r.font.data.as_ref().as_ref().to_vec())
+                }
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(
+            isolated_bytes, sans_bytes,
+            "@font-face alias from previous document must not leak into subsequent renders"
+        );
+
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

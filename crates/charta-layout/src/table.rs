@@ -296,7 +296,7 @@ fn collect_col(
 
     for _ in 0..span {
         out_cols.push(TableCol {
-            width: style.width,
+            width: style.width.clone(),
             background_color: bg,
             borders,
         });
@@ -823,10 +823,13 @@ fn compute_auto_column_metrics(
 
     // Seed from <col> definitions.
     for (c, col) in table.cols.iter().enumerate().take(n) {
-        match col.width {
+        match &col.width {
             SizeValue::Length(pt) => spec_len[c] = Some(pt.raw().max(0.0)),
             SizeValue::Percent(pct) => spec_pct[c] = Some(pct.max(0.0)),
-            SizeValue::Auto => {}
+            SizeValue::Calc(expr) if expr.is_percent_free() => {
+                spec_len[c] = Some(expr.evaluate(Pt::ZERO).raw().max(0.0));
+            }
+            SizeValue::Auto | SizeValue::Calc(_) => {}
         }
     }
 
@@ -897,7 +900,7 @@ fn compute_auto_column_metrics(
                 let c = cell.col;
                 min_w[c] = min_w[c].max(c_min);
                 max_w[c] = max_w[c].max(c_max);
-                match cell.style.width {
+                match &cell.style.width {
                     SizeValue::Length(pt) => {
                         let w = pt.raw().max(0.0) + cell_horizontal_chrome(cell, is_collapse);
                         spec_len[c] = Some(spec_len[c].map_or(w, |prev| prev.max(w)));
@@ -906,7 +909,12 @@ fn compute_auto_column_metrics(
                         let p = pct.max(0.0);
                         spec_pct[c] = Some(spec_pct[c].map_or(p, |prev| prev.max(p)));
                     }
-                    SizeValue::Auto => {}
+                    SizeValue::Calc(expr) if expr.is_percent_free() => {
+                        let w = expr.evaluate(Pt::ZERO).raw().max(0.0)
+                            + cell_horizontal_chrome(cell, is_collapse);
+                        spec_len[c] = Some(spec_len[c].map_or(w, |prev| prev.max(w)));
+                    }
+                    SizeValue::Auto | SizeValue::Calc(_) => {}
                 }
             } else {
                 span_constraints.push(SpanConstraint {
@@ -914,7 +922,7 @@ fn compute_auto_column_metrics(
                     colspan: cell.colspan,
                     min_w: c_min,
                     max_w: c_max,
-                    spec_width: cell.style.width,
+                    spec_width: cell.style.width.clone(),
                 });
             }
         }
@@ -938,8 +946,11 @@ fn compute_auto_column_metrics(
             );
         }
 
-        let target_max = match sc.spec_width {
+        let target_max = match &sc.spec_width {
             SizeValue::Length(pt) => sc.max_w.max(pt.raw()),
+            SizeValue::Calc(expr) if expr.is_percent_free() => {
+                sc.max_w.max(expr.evaluate(Pt::ZERO).raw())
+            }
             _ => sc.max_w,
         };
         let cur_max: f32 = max_w[sc.col..end].iter().sum::<f32>() + internal_gaps;
