@@ -4,6 +4,11 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Fragmentation-first HTML+CSS Paged Media layout, tables, Flex/Grid, fonts, and PDF/UA structure tree for Charta"
+readme = "../../README.md"
 
 [features]
 default = ["parallel", "system-fonts"]

@@ -19,7 +19,9 @@ use rayon::prelude::*;
 use crate::accessibility::mark_fragments_as_artifact;
 use crate::block::{BlockChild, BlockNode, has_visible_box};
 use crate::inline::{InlineItem, PreparedInline, TextBrush, shape_inline_items};
-use crate::table::{layout_unpaginated_children, measure_block_intrinsic_widths, translate_fragments};
+use crate::table::{
+    layout_unpaginated_children, measure_block_intrinsic_widths, translate_fragments,
+};
 use crate::{
     ArtifactKind, Fragment, FragmentKind, FragmentTag, LinkAnnotation, LinkTarget, PageFragment,
     Rect, StructNodeId, StructRole, StructTree, WorkerFontSync,
@@ -309,11 +311,8 @@ pub(crate) fn render_all_page_margin_boxes(
         let mut current_display_page: i32 = 0;
 
         for (page_idx, page) in pages.iter_mut().enumerate() {
-            let resolved = style_tree.resolve_page(
-                page.page_number,
-                page.page_name.as_deref(),
-                page.is_blank,
-            );
+            let resolved =
+                style_tree.resolve_page(page.page_number, page.page_name.as_deref(), page.is_blank);
 
             let elem_reset = tracking
                 .page_counter_resets
@@ -391,117 +390,114 @@ pub(crate) fn render_all_page_margin_boxes(
     #[cfg(feature = "parallel")]
     {
         let mut entry_strings: HashMap<String, String> = HashMap::new();
-    let mut entry_running: HashMap<String, BlockNode> = HashMap::new();
-    let mut current_display_page: i32 = 0;
-    let mut jobs = Vec::with_capacity(pages.len());
+        let mut entry_running: HashMap<String, BlockNode> = HashMap::new();
+        let mut current_display_page: i32 = 0;
+        let mut jobs = Vec::with_capacity(pages.len());
 
-    for (page_idx, page) in pages.iter().enumerate() {
-        let resolved = style_tree.resolve_page(
-            page.page_number,
-            page.page_name.as_deref(),
-            page.is_blank,
-        );
+        for (page_idx, page) in pages.iter().enumerate() {
+            let resolved =
+                style_tree.resolve_page(page.page_number, page.page_name.as_deref(), page.is_blank);
 
-        let elem_reset = tracking
-            .page_counter_resets
-            .get(page_idx)
-            .copied()
-            .flatten();
-        if let Some(reset_val) = elem_reset.or(resolved.page_counter_reset) {
-            current_display_page = reset_val;
-        } else {
-            current_display_page += 1;
-        }
+            let elem_reset = tracking
+                .page_counter_resets
+                .get(page_idx)
+                .copied()
+                .flatten();
+            if let Some(reset_val) = elem_reset.or(resolved.page_counter_reset) {
+                current_display_page = reset_val;
+            } else {
+                current_display_page += 1;
+            }
 
-        jobs.push(PageMarginJob {
-            page_idx,
-            page_style: page.style,
-            background_color: resolved.background_color,
-            margin_boxes: resolved.margin_boxes,
-            display_page: current_display_page,
-            entry_strings: entry_strings.clone(),
-            entry_running: entry_running.clone(),
-        });
+            jobs.push(PageMarginJob {
+                page_idx,
+                page_style: page.style,
+                background_color: resolved.background_color,
+                margin_boxes: resolved.margin_boxes,
+                display_page: current_display_page,
+                entry_strings: entry_strings.clone(),
+                entry_running: entry_running.clone(),
+            });
 
-        if let Some(page_strings) = tracking.string_events.get(page_idx) {
-            for ev in page_strings {
-                entry_strings.insert(ev.name.clone(), ev.value.clone());
+            if let Some(page_strings) = tracking.string_events.get(page_idx) {
+                for ev in page_strings {
+                    entry_strings.insert(ev.name.clone(), ev.value.clone());
+                }
+            }
+            if let Some(page_running) = tracking.running_events.get(page_idx) {
+                for ev in page_running {
+                    entry_running.insert(ev.name.clone(), ev.block.clone());
+                }
             }
         }
-        if let Some(page_running) = tracking.running_events.get(page_idx) {
-            for ev in page_running {
-                entry_running.insert(ev.name.clone(), ev.block.clone());
-            }
-        }
-    }
 
-    let threads = rayon::current_num_threads().max(1);
-    let chunk_size = (jobs.len() / (threads * 2)).max(8);
-    let chunk_results: Vec<Vec<Vec<Fragment>>> = jobs
-        .par_chunks(chunk_size)
-        .map(|chunk| {
-            worker_sync.with_contexts(|fc, lc| {
-                chunk
-                    .iter()
-                    .map(|job| {
-                        if job.margin_boxes.is_empty() {
-                            return Vec::new();
-                        }
-                        let page_strings = tracking
-                            .string_events
-                            .get(job.page_idx)
-                            .map_or(&[][..], Vec::as_slice);
-                        let page_running = tracking
-                            .running_events
-                            .get(job.page_idx)
-                            .map_or(&[][..], Vec::as_slice);
-                        let eval_cx = PageEvalContext {
-                            display_page: job.display_page,
-                            total_pages,
-                            entry_strings: &job.entry_strings,
-                            page_strings,
-                            entry_running: &job.entry_running,
-                            page_running,
-                        };
-                        layout_page_margin_boxes(
-                            job.page_style,
-                            &job.margin_boxes,
-                            &eval_cx,
-                            fc,
-                            lc,
-                        )
-                    })
-                    .collect()
+        let threads = rayon::current_num_threads().max(1);
+        let chunk_size = (jobs.len() / (threads * 2)).max(8);
+        let chunk_results: Vec<Vec<Vec<Fragment>>> = jobs
+            .par_chunks(chunk_size)
+            .map(|chunk| {
+                worker_sync.with_contexts(|fc, lc| {
+                    chunk
+                        .iter()
+                        .map(|job| {
+                            if job.margin_boxes.is_empty() {
+                                return Vec::new();
+                            }
+                            let page_strings = tracking
+                                .string_events
+                                .get(job.page_idx)
+                                .map_or(&[][..], Vec::as_slice);
+                            let page_running = tracking
+                                .running_events
+                                .get(job.page_idx)
+                                .map_or(&[][..], Vec::as_slice);
+                            let eval_cx = PageEvalContext {
+                                display_page: job.display_page,
+                                total_pages,
+                                entry_strings: &job.entry_strings,
+                                page_strings,
+                                entry_running: &job.entry_running,
+                                page_running,
+                            };
+                            layout_page_margin_boxes(
+                                job.page_style,
+                                &job.margin_boxes,
+                                &eval_cx,
+                                fc,
+                                lc,
+                            )
+                        })
+                        .collect()
+                })
             })
-        })
-        .collect();
-    let mut per_page_frags = Vec::with_capacity(jobs.len());
-    for chunk in chunk_results {
-        per_page_frags.extend(chunk);
-    }
-
-    for ((page, job), mut margin_frags) in pages.iter_mut().zip(jobs).zip(per_page_frags) {
-        if job.background_color.a > 0 {
-            page.fragments.insert(
-                0,
-                Fragment {
-                    rect: Rect {
-                        x: Pt::ZERO,
-                        y: Pt::ZERO,
-                        width: page.style.size.width,
-                        height: page.style.size.height,
-                    },
-                    kind: FragmentKind::Box {
-                        background: job.background_color,
-                        borders: charta_css::Borders::default(),
-                        border_radius: charta_css::CornerRadii::default(),
-                    },
-                    tag: FragmentTag::Artifact(ArtifactKind::Background),
-                },
-            );
+            .collect();
+        let mut per_page_frags = Vec::with_capacity(jobs.len());
+        for chunk in chunk_results {
+            per_page_frags.extend(chunk);
         }
-        page.fragments.append(&mut margin_frags);
-    }
+
+        for ((page, job), mut margin_frags) in pages.iter_mut().zip(jobs).zip(per_page_frags) {
+            if job.background_color.a > 0 {
+                page.fragments.insert(
+                    0,
+                    Fragment {
+                        rect: Rect {
+                            x: Pt::ZERO,
+                            y: Pt::ZERO,
+                            width: page.style.size.width,
+                            height: page.style.size.height,
+                        },
+                        kind: FragmentKind::Box {
+                            background: job.background_color,
+                            borders: charta_css::Borders::default(),
+                            border_radius: charta_css::CornerRadii::default(),
+                        },
+                        tag: FragmentTag::Artifact(ArtifactKind::Background),
+                    },
+                );
+            }
+            page.fragments.append(&mut margin_frags);
+        }
     }
 }
 
@@ -600,6 +596,7 @@ fn apply_explicit_width(
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn layout_page_margin_boxes(
     page_style: PageStyle,
     margin_boxes: &[MarginBoxStyle],
@@ -621,10 +618,42 @@ fn layout_page_margin_boxes(
 
     // 1. Four fixed corner margin boxes.
     let corners = [
-        (MarginBoxKind::TopLeftCorner, Rect { x: Pt::ZERO, y: Pt::ZERO, width: Pt(ml), height: Pt(mt) }),
-        (MarginBoxKind::TopRightCorner, Rect { x: Pt(pw - mr), y: Pt::ZERO, width: Pt(mr), height: Pt(mt) }),
-        (MarginBoxKind::BottomLeftCorner, Rect { x: Pt::ZERO, y: Pt(ph - mb), width: Pt(ml), height: Pt(mb) }),
-        (MarginBoxKind::BottomRightCorner, Rect { x: Pt(pw - mr), y: Pt(ph - mb), width: Pt(mr), height: Pt(mb) }),
+        (
+            MarginBoxKind::TopLeftCorner,
+            Rect {
+                x: Pt::ZERO,
+                y: Pt::ZERO,
+                width: Pt(ml),
+                height: Pt(mt),
+            },
+        ),
+        (
+            MarginBoxKind::TopRightCorner,
+            Rect {
+                x: Pt(pw - mr),
+                y: Pt::ZERO,
+                width: Pt(mr),
+                height: Pt(mt),
+            },
+        ),
+        (
+            MarginBoxKind::BottomLeftCorner,
+            Rect {
+                x: Pt::ZERO,
+                y: Pt(ph - mb),
+                width: Pt(ml),
+                height: Pt(mb),
+            },
+        ),
+        (
+            MarginBoxKind::BottomRightCorner,
+            Rect {
+                x: Pt(pw - mr),
+                y: Pt(ph - mb),
+                width: Pt(mr),
+                height: Pt(mb),
+            },
+        ),
     ];
     for (kind, rect) in corners {
         if rect.width.raw() > 0.0
@@ -730,12 +759,9 @@ fn layout_horizontal_edge(
     layout_cx: &mut LayoutContext<TextBrush>,
     out: &mut Vec<Fragment>,
 ) {
-    let left = boxes[0]
-        .and_then(|b| prepare_margin_box(b, eval_cx, total_w, font_cx, layout_cx));
-    let center = boxes[1]
-        .and_then(|b| prepare_margin_box(b, eval_cx, total_w, font_cx, layout_cx));
-    let right = boxes[2]
-        .and_then(|b| prepare_margin_box(b, eval_cx, total_w, font_cx, layout_cx));
+    let left = boxes[0].and_then(|b| prepare_margin_box(b, eval_cx, total_w, font_cx, layout_cx));
+    let center = boxes[1].and_then(|b| prepare_margin_box(b, eval_cx, total_w, font_cx, layout_cx));
+    let right = boxes[2].and_then(|b| prepare_margin_box(b, eval_cx, total_w, font_cx, layout_cx));
 
     let slots = allocate_three_slots(
         total_w,
@@ -801,12 +827,9 @@ fn layout_vertical_edge(
     layout_cx: &mut LayoutContext<TextBrush>,
     out: &mut Vec<Fragment>,
 ) {
-    let top = boxes[0]
-        .and_then(|b| prepare_margin_box(b, eval_cx, strip_w, font_cx, layout_cx));
-    let mid = boxes[1]
-        .and_then(|b| prepare_margin_box(b, eval_cx, strip_w, font_cx, layout_cx));
-    let bot = boxes[2]
-        .and_then(|b| prepare_margin_box(b, eval_cx, strip_w, font_cx, layout_cx));
+    let top = boxes[0].and_then(|b| prepare_margin_box(b, eval_cx, strip_w, font_cx, layout_cx));
+    let mid = boxes[1].and_then(|b| prepare_margin_box(b, eval_cx, strip_w, font_cx, layout_cx));
+    let bot = boxes[2].and_then(|b| prepare_margin_box(b, eval_cx, strip_w, font_cx, layout_cx));
 
     let measure_h = |p: &PreparedMarginBox<'_>,
                      fc: &mut ParleyFontContext,
@@ -1037,10 +1060,8 @@ fn render_margin_box_into(
         - bw.horizontal().raw()
         - style.padding.horizontal().raw())
     .max(1.0));
-    let content_h = (border_rect.height.raw()
-        - bw.vertical().raw()
-        - style.padding.vertical().raw())
-    .max(0.0);
+    let content_h =
+        (border_rect.height.raw() - bw.vertical().raw() - style.padding.vertical().raw()).max(0.0);
 
     match &prep.content {
         PreparedMarginContent::Text(text) => {
@@ -1228,11 +1249,7 @@ fn push_resolved_link(
             StructRole::Link { alt_text, .. } if !alt_text.is_empty() => Some(alt_text.clone()),
             _ => None,
         })
-        .or_else(|| {
-            fallback_text
-                .map(collapse_ws)
-                .filter(|t| !t.is_empty())
-        });
+        .or_else(|| fallback_text.map(collapse_ws).filter(|t| !t.is_empty()));
 
     if let Some(fragment_id) = trimmed.strip_prefix('#') {
         if let Some(&(target_page, tx, ty)) = anchor_map.get(fragment_id) {

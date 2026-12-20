@@ -4,6 +4,11 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Per-page display list builder with PDF/UA semantic tagging for the Charta PDF engine"
+readme = "../../README.md"
 
 [features]
 default = ["parallel"]

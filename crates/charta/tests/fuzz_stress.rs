@@ -70,8 +70,14 @@ fn adversarial_html_css_tables_paged_media_never_panic() {
         ("empty", ""),
         ("whitespace_only", "   \n\t\r\n  "),
         ("null_and_control_bytes", "<p>a\0b\x01\x07\x1b[31mhi</p>"),
-        ("unicode_rtl_emoji_combining", "<p>مرحبا بالعالم 🌍👨‍👩‍👧‍👦 e\u{0301}\u{200b}\u{feff} 日本語テスト</p>"),
-        ("unclosed_tags_foster_parenting", "<table><div><tr><td>A<td>B<table><tr><td>C</div>"),
+        (
+            "unicode_rtl_emoji_combining",
+            "<p>مرحبا بالعالم 🌍👨‍👩‍👧‍👦 e\u{0301}\u{200b}\u{feff} 日本語テスト</p>",
+        ),
+        (
+            "unclosed_tags_foster_parenting",
+            "<table><div><tr><td>A<td>B<table><tr><td>C</div>",
+        ),
         (
             "zero_and_huge_page_dimensions",
             "<style>@page { size: 0pt 0pt; margin: 9999pt; }</style><p>Tiny page</p>",
@@ -142,7 +148,10 @@ fn adversarial_html_css_tables_paged_media_never_panic() {
         match (res1, res2) {
             (Ok(pdf1), Ok(pdf2)) => {
                 assert_valid_pdf_bytes(&pdf1, name);
-                assert_eq!(pdf1, pdf2, "adversarial case '{name}' must be deterministic");
+                assert_eq!(
+                    pdf1, pdf2,
+                    "adversarial case '{name}' must be deterministic"
+                );
             }
             (Err(_), Err(_)) => {
                 // Clean error (e.g. InvalidPageDimensions or PageBudgetExceeded) is valid!
@@ -209,15 +218,68 @@ fn deeply_nested_dom_respects_budget_without_stack_overflow() {
 fn fuzz_css_parser_random_and_mutated_inputs() {
     let mut rng = Rng::new(0xC4A7_7A01_5EED_CAFE);
     let tokens = [
-        "@page", ":first", ":left", ":right", ":blank", "@top-left", "@bottom-center",
-        "@media print", "@media screen", "{", "}", ";", ":", ",", "(", ")", "[", "]",
-        "size:", "margin:", "padding:", "border:", "border-radius:", "display:", "flex",
-        "grid", "table", "none", "auto", "100%", "12pt", "-5px", "0", "999999em", "1fr",
-        "repeat(100, 1fr)", "minmax(0, 1fr)", "counter(page)", "counter(pages, upper-roman)",
-        "string(ch, first-except)", "element(hdr)", "running(hdr)", "content:", "\"abc\"",
-        "attr(title)", "nth-child(2n+1)", "nth-child(even)", "!important", "#ff00aa",
-        "rgb(1,2,3)", "rgba(0,0,0,0.5)", "break-before:", "left", "right", "always",
-        "avoid", "bookmark-level:", "/*", "*/", "\\", "\0", "\n",
+        "@page",
+        ":first",
+        ":left",
+        ":right",
+        ":blank",
+        "@top-left",
+        "@bottom-center",
+        "@media print",
+        "@media screen",
+        "{",
+        "}",
+        ";",
+        ":",
+        ",",
+        "(",
+        ")",
+        "[",
+        "]",
+        "size:",
+        "margin:",
+        "padding:",
+        "border:",
+        "border-radius:",
+        "display:",
+        "flex",
+        "grid",
+        "table",
+        "none",
+        "auto",
+        "100%",
+        "12pt",
+        "-5px",
+        "0",
+        "999999em",
+        "1fr",
+        "repeat(100, 1fr)",
+        "minmax(0, 1fr)",
+        "counter(page)",
+        "counter(pages, upper-roman)",
+        "string(ch, first-except)",
+        "element(hdr)",
+        "running(hdr)",
+        "content:",
+        "\"abc\"",
+        "attr(title)",
+        "nth-child(2n+1)",
+        "nth-child(even)",
+        "!important",
+        "#ff00aa",
+        "rgb(1,2,3)",
+        "rgba(0,0,0,0.5)",
+        "break-before:",
+        "left",
+        "right",
+        "always",
+        "avoid",
+        "bookmark-level:",
+        "/*",
+        "*/",
+        "\\",
+        "\0",
+        "\n",
     ];
 
     for _ in 0..600 {
@@ -311,7 +373,10 @@ fn fuzz_grammar_generated_html_documents_end_to_end() {
         let pdf1 = r1.unwrap_or_else(|e| panic!("generated doc #{idx} failed: {e}"));
         let pdf2 = r2.unwrap_or_else(|e| panic!("generated doc #{idx} failed on 2nd run: {e}"));
         assert_valid_pdf_bytes(&pdf1, &format!("fuzz doc #{idx}"));
-        assert_eq!(pdf1, pdf2, "fuzz doc #{idx} must be byte-for-byte deterministic across Rayon batch");
+        assert_eq!(
+            pdf1, pdf2,
+            "fuzz doc #{idx} must be byte-for-byte deterministic across Rayon batch"
+        );
     }
 }
 
@@ -321,11 +386,7 @@ fn adversarial_calc_vars_and_font_face_never_panic_or_hang() {
     let opts = fuzz_limits();
 
     // 1. Deeply nested `calc(...)` beyond MAX_CALC_DEPTH, divide-by-zero, invalid units.
-    let deep_calc = format!(
-        "{}10pt{}",
-        "calc(".repeat(80),
-        ")".repeat(80)
-    );
+    let deep_calc = format!("{}10pt{}", "calc(".repeat(80), ")".repeat(80));
     // 2. Billion-laughs CSS variable expansion + cyclic variables.
     let mut bomb_vars = String::from(":root { --v0: 1pt 1pt 1pt 1pt;");
     for i in 1..=25 {
@@ -335,16 +396,22 @@ fn adversarial_calc_vars_and_font_face_never_panic_or_hang() {
 
     // 3. Corrupted `@font-face` WOFF1/WOFF2/base64 payloads + blocked remote URLs.
     let cases = [
-        format!("<style>div {{ width: {deep_calc}; height: calc(10pt / 0); padding: min(10pt, max(2em, clamp(1pt, 50%, 9999999pt))); }}</style><div>Calc stress</div>"),
-        format!("<style>{bomb_vars} p {{ margin: var(--v25); color: var(--cyc1); padding: var(--cyc1, var(--missing, 4pt)); }}</style><p>Var bomb</p>"),
-        String::from(r#"<style>
+        format!(
+            "<style>div {{ width: {deep_calc}; height: calc(10pt / 0); padding: min(10pt, max(2em, clamp(1pt, 50%, 9999999pt))); }}</style><div>Calc stress</div>"
+        ),
+        format!(
+            "<style>{bomb_vars} p {{ margin: var(--v25); color: var(--cyc1); padding: var(--cyc1, var(--missing, 4pt)); }}</style><p>Var bomb</p>"
+        ),
+        String::from(
+            r#"<style>
             @font-face { font-family: "Bad1"; src: url("data:font/woff2;base64,d09GMgABAAAAAA==") format("woff2"); }
             @font-face { font-family: "Bad2"; src: url("data:font/woff;base64,d09GRgABAAAAAA==") format("woff"); }
             @font-face { font-family: "Bad3"; src: url("data:font/ttf;base64,!!!not-base64!!!"); }
             @font-face { font-family: "Remote"; src: url("https://evil.example/font.woff2") format("woff2"); }
             @font-face { font-family: "Traversal"; src: url("../../../../Windows/Fonts/arial.ttf"); }
             p { font-family: "Bad1", "Bad2", "Bad3", "Remote", "Traversal", sans-serif; }
-        </style><p>Fallback works safely.</p>"#),
+        </style><p>Fallback works safely.</p>"#,
+        ),
     ];
 
     for (idx, html) in cases.iter().enumerate() {

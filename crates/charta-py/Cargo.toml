@@ -4,6 +4,9 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 rust-version = "1.85"
+publish = false
+repository = "https://github.com/charta-rs/charta"
+description = "PyO3 abi3 Python bindings for the Charta HTML+CSS Paged Media to PDF engine"
 
 [lib]
 name = "_charta"

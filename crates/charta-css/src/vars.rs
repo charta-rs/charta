@@ -164,24 +164,24 @@ fn expand_slice(
 
                 let var_result: Result<(String, Option<String>), cssparser::ParseError<'_, ()>> =
                     parser.parse_nested_block(|args| {
-                    args.skip_whitespace();
-                    let prop_name = match args.next() {
-                        Ok(Token::Ident(ident)) if ident.starts_with("--") => ident.to_string(),
-                        _ => return Err(args.new_custom_error(())),
-                    };
-                    args.skip_whitespace();
-                    let fallback = if args.try_parse(Parser::expect_comma).is_ok() {
-                        let fb_start = args.position();
-                        while args.next_including_whitespace_and_comments().is_ok() {}
-                        let fb_raw = args.slice_from(fb_start).to_string();
-                        Some(fb_raw)
-                    } else if args.is_exhausted() {
-                        None
-                    } else {
-                        return Err(args.new_custom_error(()));
-                    };
-                    Ok((prop_name, fallback))
-                });
+                        args.skip_whitespace();
+                        let prop_name = match args.next() {
+                            Ok(Token::Ident(ident)) if ident.starts_with("--") => ident.to_string(),
+                            _ => return Err(args.new_custom_error(())),
+                        };
+                        args.skip_whitespace();
+                        let fallback = if args.try_parse(Parser::expect_comma).is_ok() {
+                            let fb_start = args.position();
+                            while args.next_including_whitespace_and_comments().is_ok() {}
+                            let fb_raw = args.slice_from(fb_start).to_string();
+                            Some(fb_raw)
+                        } else if args.is_exhausted() {
+                            None
+                        } else {
+                            return Err(args.new_custom_error(()));
+                        };
+                        Ok((prop_name, fallback))
+                    });
 
                 let (prop_name, fallback) = var_result.ok()?;
                 expand_var_call(&prop_name, fallback.as_deref(), vars, visiting, depth, out)?;

@@ -566,7 +566,11 @@ mod tests {
                 assert!(
                     page_text.contains("FY2026 General Ledger")
                         && page_text.contains("CONFIDENTIAL")
-                        && page_text.contains(&format!("Page {} of {}", idx + 1, layout.pages.len())),
+                        && page_text.contains(&format!(
+                            "Page {} of {}",
+                            idx + 1,
+                            layout.pages.len()
+                        )),
                     "financial ledger page {} missing @page margin boxes",
                     idx + 1
                 );
@@ -579,7 +583,10 @@ mod tests {
                     if background == Color::rgb(249, 250, 251)
                 )
             });
-            assert!(has_zebra_bg, "expected zebra-striped row background from :nth-child(even)");
+            assert!(
+                has_zebra_bg,
+                "expected zebra-striped row background from :nth-child(even)"
+            );
         }
 
         // Verify `03_resume_flex.html` lays out sidebar + main side-by-side via Flexbox.
@@ -590,22 +597,30 @@ mod tests {
                 .layout_html_with(&html, &RenderOptions::default())
                 .unwrap();
             assert_eq!(layout.pages.len(), 1);
-            let alex = layout.pages[0].fragments.iter().find_map(|f| match &f.kind {
-                FragmentKind::TextLine { runs, .. }
-                    if runs.iter().any(|r| r.text.contains("Alex Rivera")) =>
-                {
-                    Some(f.rect)
-                }
-                _ => None,
-            }).unwrap();
-            let exp = layout.pages[0].fragments.iter().find_map(|f| match &f.kind {
-                FragmentKind::TextLine { runs, .. }
-                    if runs.iter().any(|r| r.text.contains("EXPERIENCE")) =>
-                {
-                    Some(f.rect)
-                }
-                _ => None,
-            }).unwrap();
+            let alex = layout.pages[0]
+                .fragments
+                .iter()
+                .find_map(|f| match &f.kind {
+                    FragmentKind::TextLine { runs, .. }
+                        if runs.iter().any(|r| r.text.contains("Alex Rivera")) =>
+                    {
+                        Some(f.rect)
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            let exp = layout.pages[0]
+                .fragments
+                .iter()
+                .find_map(|f| match &f.kind {
+                    FragmentKind::TextLine { runs, .. }
+                        if runs.iter().any(|r| r.text.contains("EXPERIENCE")) =>
+                    {
+                        Some(f.rect)
+                    }
+                    _ => None,
+                })
+                .unwrap();
             assert!(
                 exp.x.raw() > alex.x.raw() + 150.0,
                 "resume Experience column (x={}) should sit to the right of sidebar (x={})",
@@ -661,7 +676,10 @@ mod tests {
                 .fragments
                 .iter()
                 .any(|f| matches!(f.kind, FragmentKind::Image { .. }));
-            assert!(has_svg, "expected inline SVG chart fragment in 05_styled_svg_report.html");
+            assert!(
+                has_svg,
+                "expected inline SVG chart fragment in 05_styled_svg_report.html"
+            );
         }
     }
 
@@ -717,7 +735,10 @@ mod tests {
         assert_eq!(pdf1, pdf2, "paged media PDF must be deterministic");
 
         let lossy = String::from_utf8_lossy(&pdf1);
-        assert!(lossy.contains("/Outlines"), "expected PDF bookmarks /Outlines");
+        assert!(
+            lossy.contains("/Outlines"),
+            "expected PDF bookmarks /Outlines"
+        );
         assert!(
             lossy.contains("/Subtype /Link") || lossy.contains("/Subtype/Link"),
             "expected clickable PDF link annotations"
@@ -870,18 +891,11 @@ mod tests {
         for i in 0..num_tables {
             let off = 12 + i * 16;
             let tag = [sfnt[off], sfnt[off + 1], sfnt[off + 2], sfnt[off + 3]];
-            let checksum = u32::from_be_bytes([
-                sfnt[off + 4],
-                sfnt[off + 5],
-                sfnt[off + 6],
-                sfnt[off + 7],
-            ]);
-            let src_offset = u32::from_be_bytes([
-                sfnt[off + 8],
-                sfnt[off + 9],
-                sfnt[off + 10],
-                sfnt[off + 11],
-            ]) as usize;
+            let checksum =
+                u32::from_be_bytes([sfnt[off + 4], sfnt[off + 5], sfnt[off + 6], sfnt[off + 7]]);
+            let src_offset =
+                u32::from_be_bytes([sfnt[off + 8], sfnt[off + 9], sfnt[off + 10], sfnt[off + 11]])
+                    as usize;
             let orig_length = u32::from_be_bytes([
                 sfnt[off + 12],
                 sfnt[off + 13],
@@ -1022,10 +1036,19 @@ mod tests {
                 }
             }
         }
-        assert!(matched_data, "expected @font-face data URI alias to shape with registered font");
-        assert!(matched_file, "expected @font-face local file alias to shape with registered font");
+        assert!(
+            matched_data,
+            "expected @font-face data URI alias to shape with registered font"
+        );
+        assert!(
+            matched_file,
+            "expected @font-face local file alias to shape with registered font"
+        );
         if woff1_opt.is_some() {
-            assert!(matched_woff, "expected @font-face WOFF1 alias to decompress and shape");
+            assert!(
+                matched_woff,
+                "expected @font-face WOFF1 alias to decompress and shape"
+            );
         }
 
         // Render to deterministic PDF.
@@ -1129,7 +1152,10 @@ mod tests {
         let pdf1 = hermetic.render_html(html).unwrap();
         let pdf2 = hermetic.render_html(html).unwrap();
         assert_valid_pdf(&pdf1, "hermetic pdf");
-        assert_eq!(pdf1, pdf2, "hermetic PDF must be byte-for-byte deterministic");
+        assert_eq!(
+            pdf1, pdf2,
+            "hermetic PDF must be byte-for-byte deterministic"
+        );
         let lossy = String::from_utf8_lossy(&pdf1);
         assert!(lossy.contains("/FontDescriptor"));
     }

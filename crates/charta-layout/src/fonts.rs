@@ -13,7 +13,9 @@ use std::path::Path;
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
 use charta_css::{FontFaceRule, FontFaceSrc, FontStyle as CssFontStyle};
-use parley::fontique::{FontInfoOverride, FontStyle as FontiqueStyle, FontWeight as FontiqueWeight};
+use parley::fontique::{
+    FontInfoOverride, FontStyle as FontiqueStyle, FontWeight as FontiqueWeight,
+};
 
 use crate::FontContext;
 
@@ -191,7 +193,10 @@ fn decode_data_uri(rest: &str) -> Option<Vec<u8>> {
         .any(|part| part.trim().eq_ignore_ascii_case("base64"));
 
     let bytes = if is_base64 {
-        let compact: String = payload.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+        let compact: String = payload
+            .chars()
+            .filter(|c| !c.is_ascii_whitespace())
+            .collect();
         if compact.len() > MAX_FONT_BYTES * 2 {
             return None;
         }

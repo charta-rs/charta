@@ -27,8 +27,19 @@ classifiers = [
     "Topic :: Text Processing :: Markup :: HTML",
 ]
 
+[project.urls]
+Homepage = "https://github.com/charta-rs/charta"
+Repository = "https://github.com/charta-rs/charta"
+Issues = "https://github.com/charta-rs/charta/issues"
+Changelog = "https://github.com/charta-rs/charta/blob/main/CHANGELOG.md"
+
 [tool.maturin]
 manifest-path = "crates/charta-py/Cargo.toml"
 python-source = "python"
 module-name = "charta._charta"
 strip = true
+include = [
+    { path = "LICENSE-MIT", format = ["sdist", "wheel"] },
+    { path = "LICENSE-APACHE", format = ["sdist", "wheel"] },
+    { path = "CHANGELOG.md", format = "sdist" },
+]

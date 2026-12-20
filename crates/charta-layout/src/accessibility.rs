@@ -412,7 +412,8 @@ fn walk_node(
             }
 
             let tag_lower = el.tag.to_ascii_lowercase();
-            let elem_lang = extract_lang(el).filter(|l| ctx.active_lang.as_deref() != Some(l.as_str()));
+            let elem_lang =
+                extract_lang(el).filter(|l| ctx.active_lang.as_deref() != Some(l.as_str()));
             let next_lang = elem_lang.clone().or_else(|| ctx.active_lang.clone());
 
             // Decorative `<hr>` rule -> layout artifact.
@@ -696,9 +697,7 @@ fn classify_element_role(
         "strong" | "b" => Some(StructRole::Strong),
         "em" | "i" => Some(StructRole::Em),
         "abbr" | "acronym" => {
-            let has_title = el
-                .attr("title")
-                .is_some_and(|t| !t.trim().is_empty());
+            let has_title = el.attr("title").is_some_and(|t| !t.trim().is_empty());
             if has_title || has_lang_change {
                 Some(StructRole::Span)
             } else {
@@ -760,9 +759,7 @@ fn is_decorative_or_hidden(el: &ElementData) -> bool {
 fn is_decorative_img(el: &ElementData) -> bool {
     // Per HTML/WCAG/PDF/UA-1, explicit `alt=""` with no `aria-label` marks a decorative image.
     el.attr("alt").is_some_and(|a| a.trim().is_empty())
-        && el
-            .attr("aria-label")
-            .is_none_or(|a| a.trim().is_empty())
+        && el.attr("aria-label").is_none_or(|a| a.trim().is_empty())
 }
 
 fn extract_img_alt(el: &ElementData) -> Option<String> {
@@ -847,7 +844,11 @@ fn extract_lang(el: &ElementData) -> Option<String> {
 }
 
 fn parse_ul_numbering(el: &ElementData) -> ListNumbering {
-    match el.attr("type").map(|t| t.trim().to_ascii_lowercase()).as_deref() {
+    match el
+        .attr("type")
+        .map(|t| t.trim().to_ascii_lowercase())
+        .as_deref()
+    {
         Some("circle") => ListNumbering::Circle,
         Some("square") => ListNumbering::Square,
         Some("none") => ListNumbering::None,

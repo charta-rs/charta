@@ -11,8 +11,7 @@ use charta::{
 use charta_layout::FragmentKind;
 use charta_pdf::PdfError;
 
-const TINY_PNG_B64: &str =
-    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+const TINY_PNG_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
 
 fn assert_valid_pdf(pdf: &[u8], label: &str) {
     assert!(
@@ -127,7 +126,10 @@ fn renders_full_pdf_ua1_document_with_structure_tree_xmp_lang_tables_lists_links
     let pdf1 = engine.render_html_with(&html, &opts).unwrap();
     let pdf2 = engine.render_html_with(&html, &opts).unwrap();
     assert_valid_pdf(&pdf1, "full PDF/UA-1");
-    assert_eq!(pdf1, pdf2, "PDF/UA-1 output must be byte-for-byte deterministic");
+    assert_eq!(
+        pdf1, pdf2,
+        "PDF/UA-1 output must be byte-for-byte deterministic"
+    );
 
     let lossy = String::from_utf8_lossy(&pdf1);
 
@@ -136,16 +138,25 @@ fn renders_full_pdf_ua1_document_with_structure_tree_xmp_lang_tables_lists_links
         lossy.contains("pdfuaid:part>1</pdfuaid:part"),
         "expected PDF/UA-1 identifier in XMP metadata"
     );
-    assert!(lossy.contains("/StructTreeRoot"), "expected /StructTreeRoot");
+    assert!(
+        lossy.contains("/StructTreeRoot"),
+        "expected /StructTreeRoot"
+    );
     assert!(lossy.contains("/ParentTree"), "expected /ParentTree");
     assert!(lossy.contains("/MarkInfo"), "expected /MarkInfo");
     assert!(lossy.contains("/Marked true"), "expected /Marked true");
-    assert!(lossy.contains("/Suspects false"), "expected /Suspects false");
+    assert!(
+        lossy.contains("/Suspects false"),
+        "expected /Suspects false"
+    );
     assert!(
         lossy.contains("/DisplayDocTitle true"),
         "expected /DisplayDocTitle true"
     );
-    assert!(lossy.contains("/Tabs /S") || lossy.contains("/Tabs/S"), "expected structure tab order /Tabs /S");
+    assert!(
+        lossy.contains("/Tabs /S") || lossy.contains("/Tabs/S"),
+        "expected structure tab order /Tabs /S"
+    );
     assert!(lossy.contains("/Outlines"), "expected /Outlines");
 
     // Rich metadata (PDF Info + XMP)
@@ -157,9 +168,18 @@ fn renders_full_pdf_ua1_document_with_structure_tree_xmp_lang_tables_lists_links
     assert!(lossy.contains("en-US"));
 
     // Logical structure roles & accessibility attributes
-    assert!(lossy.contains("/S /H1") || lossy.contains("/S/H1"), "expected H1 structure element");
-    assert!(lossy.contains("/S /H2") || lossy.contains("/S/H2"), "expected H2 structure element");
-    assert!(lossy.contains("/S /P") || lossy.contains("/S/P"), "expected P structure element");
+    assert!(
+        lossy.contains("/S /H1") || lossy.contains("/S/H1"),
+        "expected H1 structure element"
+    );
+    assert!(
+        lossy.contains("/S /H2") || lossy.contains("/S/H2"),
+        "expected H2 structure element"
+    );
+    assert!(
+        lossy.contains("/S /P") || lossy.contains("/S/P"),
+        "expected P structure element"
+    );
     assert!(lossy.contains("/S /BlockQuote") || lossy.contains("/S/BlockQuote"));
     assert!(lossy.contains("/S /L") || lossy.contains("/S/L"));
     assert!(lossy.contains("/S /LI") || lossy.contains("/S/LI"));
@@ -180,15 +200,24 @@ fn renders_full_pdf_ua1_document_with_structure_tree_xmp_lang_tables_lists_links
     assert!(lossy.contains("/Scope /Row") || lossy.contains("/Scope/Row"));
     assert!(lossy.contains("/ColSpan 2"));
     assert!(lossy.contains("/RowSpan 2"));
-    assert!(lossy.contains("/Headers"), "expected TH/TD /Headers linkage");
+    assert!(
+        lossy.contains("/Headers"),
+        "expected TH/TD /Headers linkage"
+    );
     assert!(lossy.contains("/Summary"), "expected table /Summary");
     assert!(lossy.contains("/S /Figure") || lossy.contains("/S/Figure"));
     assert!(lossy.contains("/S /Caption") || lossy.contains("/S/Caption"));
     assert!(lossy.contains("/S /Link") || lossy.contains("/S/Link"));
     assert!(lossy.contains("/OBJR"), "expected tagged annotation /OBJR");
     assert!(lossy.contains("Company Logo"), "expected img alt text");
-    assert!(lossy.contains("Revenue Chart"), "expected SVG <title> alt text");
-    assert!(lossy.contains("Portable Document Format"), "expected <abbr title> expansion");
+    assert!(
+        lossy.contains("Revenue Chart"),
+        "expected SVG <title> alt text"
+    );
+    assert!(
+        lossy.contains("Portable Document Format"),
+        "expected <abbr title> expansion"
+    );
     assert!(lossy.contains("(fr)"), "expected inline /Lang (fr)");
 }
 
@@ -266,9 +295,7 @@ fn pdf_ua1_rejects_missing_title_and_missing_figure_alt_text() {
           <svg aria-hidden="true" width="40" height="20" viewBox="0 0 40 20"><rect width="40" height="20" fill="#000"/></svg>
         </body></html>"##
     );
-    let dec_pdf = engine
-        .render_html_with(&decorative_html, &ua_opts)
-        .unwrap();
+    let dec_pdf = engine.render_html_with(&decorative_html, &ua_opts).unwrap();
     assert_valid_pdf(&dec_pdf, "decorative media PDF/UA-1");
 }
 
@@ -437,12 +464,13 @@ fn renders_benchmark_corpus_in_pdf_ua1_and_tagged_modes() {
         ..RenderOptions::default()
     };
 
-    // Invoice, 114-page Financial Report, Flex Resume, and Paged Contract all pass strict PDF/UA-1!
+    // All 5 benchmark corpus documents pass strict PDF/UA-1 validation!
     for file in [
         "01_invoice.html",
         "02_financial_report.html",
         "03_resume_flex.html",
         "04_contract_paged.html",
+        "05_styled_svg_report.html",
     ] {
         let path = corpus_dir.join(file);
         if path.exists() {
@@ -454,7 +482,10 @@ fn renders_benchmark_corpus_in_pdf_ua1_and_tagged_modes() {
                 lossy.contains("pdfuaid:part>1</pdfuaid:part"),
                 "{file} missing PDF/UA-1 XMP marker"
             );
-            assert!(lossy.contains("/StructTreeRoot"), "{file} missing /StructTreeRoot");
+            assert!(
+                lossy.contains("/StructTreeRoot"),
+                "{file} missing /StructTreeRoot"
+            );
             if file == "01_invoice.html" {
                 let pdf2 = engine.render_html_with(&html, &ua_opts).unwrap();
                 assert_eq!(pdf1, pdf2, "{file} PDF/UA-1 must be deterministic");
@@ -462,8 +493,7 @@ fn renders_benchmark_corpus_in_pdf_ua1_and_tagged_modes() {
         }
     }
 
-    // `05_styled_svg_report.html` contains an inline `<svg>` without `<title>`, so Tagged mode
-    // produces a valid tagged PDF while strict PDF/UA-1 accurately flags missing figure alt text.
+    // Verify Tagged mode also succeeds on the SVG report.
     let svg_path = corpus_dir.join("05_styled_svg_report.html");
     if svg_path.exists() {
         let html = fs::read_to_string(&svg_path).unwrap();

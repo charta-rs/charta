@@ -152,7 +152,8 @@ fn load_image_src(src: &str, base_dir: Option<&Path>) -> Option<(ImageSource, Pt
     };
 
     let metadata = fs::metadata(&candidate).ok()?;
-    if !metadata.is_file() || usize::try_from(metadata.len()).unwrap_or(usize::MAX) > MAX_IMAGE_BYTES
+    if !metadata.is_file()
+        || usize::try_from(metadata.len()).unwrap_or(usize::MAX) > MAX_IMAGE_BYTES
     {
         return None;
     }
@@ -170,7 +171,10 @@ fn decode_data_uri(rest: &str) -> Option<(ImageSource, Pt, Pt)> {
     let mime = meta_lower.split(';').next().unwrap_or("").trim();
 
     let bytes = if is_base64 {
-        let compact: String = payload.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+        let compact: String = payload
+            .chars()
+            .filter(|c| !c.is_ascii_whitespace())
+            .collect();
         if compact.len() > MAX_IMAGE_BYTES * 2 {
             return None;
         }
@@ -209,7 +213,10 @@ fn classify_and_measure_image(bytes: Vec<u8>, hint_svg: bool) -> Option<(ImageSo
 
     // SVG text detection
     let trimmed = std::str::from_utf8(&bytes).ok()?.trim_start();
-    if hint_svg || trimmed.starts_with("<svg") || (trimmed.starts_with("<?xml") && trimmed.contains("<svg")) {
+    if hint_svg
+        || trimmed.starts_with("<svg")
+        || (trimmed.starts_with("<?xml") && trimmed.contains("<svg"))
+    {
         let (w, h) = extract_svg_root_dimensions(trimmed);
         return Some((ImageSource::Svg(Arc::new(bytes)), w, h));
     }
@@ -254,7 +261,11 @@ fn extract_xml_attr<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
             i += 1;
         }
         let key_start = i;
-        while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'=' && bytes[i] != b'/' {
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'='
+            && bytes[i] != b'/'
+        {
             i += 1;
         }
         let key = &tag[key_start..i];
@@ -369,6 +380,7 @@ fn hex_val(b: u8) -> Option<u8> {
 /// Resolves the final content-box `(width, height)` of a replaced element within `container_width`,
 /// preserving intrinsic aspect ratio and honoring CSS `width`/`height`/`min-*`/`max-*`/`aspect-ratio`.
 #[must_use]
+#[allow(clippy::too_many_lines)]
 pub(crate) fn resolve_replaced_content_size(
     node: &ReplacedNode,
     container_width: Pt,
@@ -418,13 +430,30 @@ pub(crate) fn resolve_replaced_content_size(
 
     let (mut w, mut h) = match (spec_w, spec_h) {
         (Some(w), Some(h)) => (w, h),
-        (Some(w), None) => (w, if ratio > 0.0 { w / ratio } else { node.natural_height.raw() }),
-        (None, Some(h)) => (if ratio > 0.0 { h * ratio } else { node.natural_width.raw() }, h),
+        (Some(w), None) => (
+            w,
+            if ratio > 0.0 {
+                w / ratio
+            } else {
+                node.natural_height.raw()
+            },
+        ),
+        (None, Some(h)) => (
+            if ratio > 0.0 {
+                h * ratio
+            } else {
+                node.natural_width.raw()
+            },
+            h,
+        ),
         (None, None) => (node.natural_width.raw(), node.natural_height.raw()),
     };
 
     // Apply `max-width` / `min-width` proportionally when height is auto.
-    if let Some(max_w) = style.max_width.resolve(container_width).map(|v| adjust_w(v.raw()))
+    if let Some(max_w) = style
+        .max_width
+        .resolve(container_width)
+        .map(|v| adjust_w(v.raw()))
         && w > max_w
     {
         let scale = if w > 0.0 { max_w / w } else { 1.0 };
@@ -433,7 +462,10 @@ pub(crate) fn resolve_replaced_content_size(
             h *= scale;
         }
     }
-    if let Some(min_w) = style.min_width.resolve(container_width).map(|v| adjust_w(v.raw()))
+    if let Some(min_w) = style
+        .min_width
+        .resolve(container_width)
+        .map(|v| adjust_w(v.raw()))
         && w < min_w
     {
         let scale = if w > 0.0 { min_w / w } else { 1.0 };

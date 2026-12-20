@@ -9,6 +9,8 @@ benchmarks/corpus/02_financial_report.html
 benchmarks/.venv/
 .venv/
 crates/charta-wasm/pkg/
+crates/charta-wasm/pkg-*/
+dist/
 fuzz/artifacts/
 fuzz/corpus/
 __pycache__/

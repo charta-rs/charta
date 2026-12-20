@@ -4,6 +4,11 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Indexed, Rayon-parallel CSS Paged Media cascade, custom properties, and calc() engine for Charta"
+readme = "../../README.md"
 
 [features]
 default = ["parallel"]

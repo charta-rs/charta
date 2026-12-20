@@ -4,6 +4,11 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories = ["command-line-utilities", "text-processing", "rendering"]
+description = "Command-line interface and flamegraph profiler for the Charta HTML+CSS to PDF engine"
+readme = "../../README.md"
 
 [[bin]]
 name = "charta"

@@ -264,7 +264,8 @@ mod js_api {
             description: Option<String>,
             author: Option<String>,
         ) {
-            self.inner.set_metadata(title, language, description, author);
+            self.inner
+                .set_metadata(title, language, description, author);
         }
 
         /// Renders an HTML+CSS string into deterministic PDF bytes (`Uint8Array`).

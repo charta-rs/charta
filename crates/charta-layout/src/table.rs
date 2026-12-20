@@ -715,7 +715,9 @@ struct TableHorizontalGeometry {
 
 impl TableHorizontalGeometry {
     fn cell_span_bounds(&self, col: usize, colspan: usize) -> (f32, f32) {
-        let last_col = (col + colspan).saturating_sub(1).min(self.col_widths.len() - 1);
+        let last_col = (col + colspan)
+            .saturating_sub(1)
+            .min(self.col_widths.len() - 1);
         let x0 = self.col_xs[col];
         let x1 = self.col_xs[last_col] + self.col_widths[last_col];
         (x0, (x1 - x0).max(1.0))
@@ -762,7 +764,10 @@ pub(crate) fn measure_table_intrinsic_widths(
         table.style.borders.widths().horizontal().raw() + table.style.padding.horizontal().raw()
     };
     let margin_h = table.style.margin.horizontal().raw();
-    (sum_min + gaps + chrome + margin_h, sum_max + gaps + chrome + margin_h)
+    (
+        sum_min + gaps + chrome + margin_h,
+        sum_max + gaps + chrome + margin_h,
+    )
 }
 
 /// Computes intrinsic `(min_width, max_width)` of a [`BlockNode`] (for cell/flex/grid sizing).
@@ -920,42 +925,37 @@ fn compute_auto_column_metrics(
         #[cfg(not(feature = "parallel"))]
         let _ = worker_sync;
         #[cfg(feature = "parallel")]
-        let measured: Vec<(f32, f32)> =
-            if sec.cells.len() >= PARALLEL_CELLS_THRESHOLD && let Some(ws) = worker_sync {
-                let threads = rayon::current_num_threads().max(1);
-                let chunk_size = (sec.cells.len() / (threads * 2)).max(64);
-                let mut out = vec![(0.0_f32, 0.0_f32); sec.cells.len()];
-                sec.cells
-                    .par_chunks(chunk_size)
-                    .zip(cache_slice.par_chunks_mut(chunk_size))
-                    .zip(out.par_chunks_mut(chunk_size))
-                    .for_each(|((cell_chunk, slot_chunk), out_chunk)| {
-                        ws.with_contexts(|fc, lc| {
-                            for ((cell, slot), dst) in cell_chunk
-                                .iter()
-                                .zip(slot_chunk.iter_mut())
-                                .zip(out_chunk.iter_mut())
-                            {
-                                *dst = measure_cell_intrinsic_widths(
-                                    cell,
-                                    is_collapse,
-                                    slot,
-                                    fc,
-                                    lc,
-                                );
-                            }
-                        });
+        let measured: Vec<(f32, f32)> = if sec.cells.len() >= PARALLEL_CELLS_THRESHOLD
+            && let Some(ws) = worker_sync
+        {
+            let threads = rayon::current_num_threads().max(1);
+            let chunk_size = (sec.cells.len() / (threads * 2)).max(64);
+            let mut out = vec![(0.0_f32, 0.0_f32); sec.cells.len()];
+            sec.cells
+                .par_chunks(chunk_size)
+                .zip(cache_slice.par_chunks_mut(chunk_size))
+                .zip(out.par_chunks_mut(chunk_size))
+                .for_each(|((cell_chunk, slot_chunk), out_chunk)| {
+                    ws.with_contexts(|fc, lc| {
+                        for ((cell, slot), dst) in cell_chunk
+                            .iter()
+                            .zip(slot_chunk.iter_mut())
+                            .zip(out_chunk.iter_mut())
+                        {
+                            *dst = measure_cell_intrinsic_widths(cell, is_collapse, slot, fc, lc);
+                        }
                     });
-                out
-            } else {
-                sec.cells
-                    .iter()
-                    .zip(cache_slice.iter_mut())
-                    .map(|(cell, slot)| {
-                        measure_cell_intrinsic_widths(cell, is_collapse, slot, font_cx, layout_cx)
-                    })
-                    .collect()
-            };
+                });
+            out
+        } else {
+            sec.cells
+                .iter()
+                .zip(cache_slice.iter_mut())
+                .map(|(cell, slot)| {
+                    measure_cell_intrinsic_widths(cell, is_collapse, slot, font_cx, layout_cx)
+                })
+                .collect()
+        };
         #[cfg(not(feature = "parallel"))]
         let measured: Vec<(f32, f32)> = sec
             .cells
@@ -1097,8 +1097,7 @@ fn resolve_table_horizontal_geometry(
             + spacing_h * ((n + 1) as f32)
     };
 
-    let avail_border_box =
-        (container_width.raw() - table.style.margin.horizontal().raw()).max(1.0);
+    let avail_border_box = (container_width.raw() - table.style.margin.horizontal().raw()).max(1.0);
     let explicit_table_w = table.style.width.resolve(container_width).map(Pt::raw);
 
     let (col_widths, resolved_table_w) =
@@ -1130,8 +1129,7 @@ fn resolve_table_horizontal_geometry(
         let slack = (container_width.raw() - resolved_table_w).max(0.0);
         Pt(container_x.raw() + slack * 0.5)
     } else if table.style.margin_left_auto {
-        let right_edge =
-            container_x.raw() + container_width.raw() - table.style.margin.right.raw();
+        let right_edge = container_x.raw() + container_width.raw() - table.style.margin.right.raw();
         Pt((right_edge - resolved_table_w).max(container_x.raw()))
     } else {
         Pt(container_x.raw() + table.style.margin.left.raw())
@@ -1464,37 +1462,38 @@ fn layout_section_cells(
     #[cfg(not(feature = "parallel"))]
     let _ = worker_sync;
     #[cfg(feature = "parallel")]
-    let cell_results: Vec<(LaidOutCell, f32)> =
-        if section.cells.len() >= PARALLEL_CELLS_THRESHOLD && let Some(ws) = worker_sync {
-            let threads = rayon::current_num_threads().max(1);
-            let chunk_size = (section.cells.len() / (threads * 2)).max(64);
-            let chunk_vecs: Vec<Vec<(LaidOutCell, f32)>> = section
-                .cells
-                .par_chunks(chunk_size)
-                .zip(cache_slice.par_chunks_mut(chunk_size))
-                .map(|(cell_chunk, slot_chunk)| {
-                    ws.with_contexts(|fc, lc| {
-                        cell_chunk
-                            .iter()
-                            .zip(slot_chunk.iter_mut())
-                            .map(|(cell, slot)| compute_cell(cell, slot, fc, lc))
-                            .collect()
-                    })
+    let cell_results: Vec<(LaidOutCell, f32)> = if section.cells.len() >= PARALLEL_CELLS_THRESHOLD
+        && let Some(ws) = worker_sync
+    {
+        let threads = rayon::current_num_threads().max(1);
+        let chunk_size = (section.cells.len() / (threads * 2)).max(64);
+        let chunk_vecs: Vec<Vec<(LaidOutCell, f32)>> = section
+            .cells
+            .par_chunks(chunk_size)
+            .zip(cache_slice.par_chunks_mut(chunk_size))
+            .map(|(cell_chunk, slot_chunk)| {
+                ws.with_contexts(|fc, lc| {
+                    cell_chunk
+                        .iter()
+                        .zip(slot_chunk.iter_mut())
+                        .map(|(cell, slot)| compute_cell(cell, slot, fc, lc))
+                        .collect()
                 })
-                .collect();
-            let mut flat = Vec::with_capacity(section.cells.len());
-            for chunk in chunk_vecs {
-                flat.extend(chunk);
-            }
-            flat
-        } else {
-            section
-                .cells
-                .iter()
-                .zip(cache_slice.iter_mut())
-                .map(|(cell, slot)| compute_cell(cell, slot, font_cx, layout_cx))
-                .collect()
-        };
+            })
+            .collect();
+        let mut flat = Vec::with_capacity(section.cells.len());
+        for chunk in chunk_vecs {
+            flat.extend(chunk);
+        }
+        flat
+    } else {
+        section
+            .cells
+            .iter()
+            .zip(cache_slice.iter_mut())
+            .map(|(cell, slot)| compute_cell(cell, slot, font_cx, layout_cx))
+            .collect()
+    };
     #[cfg(not(feature = "parallel"))]
     let cell_results: Vec<(LaidOutCell, f32)> = section
         .cells
@@ -1752,13 +1751,8 @@ pub(crate) fn layout_unpaginated_children(
                     cursor_y += nested_table.style.margin.top.raw();
                 }
 
-                let (t_h, mut t_frags) = layout_unpaginated_table(
-                    nested_table,
-                    origin_x,
-                    width,
-                    font_cx,
-                    layout_cx,
-                );
+                let (t_h, mut t_frags) =
+                    layout_unpaginated_table(nested_table, origin_x, width, font_cx, layout_cx);
                 translate_fragments(&mut t_frags, 0.0, cursor_y);
                 out.extend(t_frags);
 
@@ -2847,13 +2841,21 @@ pub(crate) fn layout_table_paginated(
 
     if let Some(id) = &table.id {
         let (_, origin_y) = paginator.content_origin();
-        paginator.record_anchor(id, container_x, Pt(origin_y.raw() + paginator.cursor_y.raw()));
+        paginator.record_anchor(
+            id,
+            container_x,
+            Pt(origin_y.raw() + paginator.cursor_y.raw()),
+        );
     }
     paginator.record_element_counter_reset(&table.style);
 
     if table.num_cols == 0 {
         // Still render captions if present on an empty table.
-        for cap in table.top_captions.iter().chain(table.bottom_captions.iter()) {
+        for cap in table
+            .top_captions
+            .iter()
+            .chain(table.bottom_captions.iter())
+        {
             paginator.layout_block(cap, container_x, container_width, false)?;
         }
         return Ok(());
@@ -2890,9 +2892,17 @@ pub(crate) fn layout_table_paginated(
 
     // Collect repeating header & footer rows.
     let mut header_rows = Vec::new();
-    append_section_slice_rows(&table.header_sections, SectionKind::Header, &mut header_rows);
+    append_section_slice_rows(
+        &table.header_sections,
+        SectionKind::Header,
+        &mut header_rows,
+    );
     let mut footer_rows = Vec::new();
-    append_section_slice_rows(&table.footer_sections, SectionKind::Footer, &mut footer_rows);
+    append_section_slice_rows(
+        &table.footer_sections,
+        SectionKind::Footer,
+        &mut footer_rows,
+    );
 
     let header_h = section_group_height(&laid.header, geom.spacing_v);
     let footer_h = section_group_height(&laid.footer, geom.spacing_v);
@@ -2975,7 +2985,16 @@ pub(crate) fn layout_table_paginated(
             let (_, origin_y) = paginator.content_origin();
             let slice_top_y = origin_y.raw() + paginator.cursor_y.raw();
             let mut frags = Vec::new();
-            let h = emit_table_slice(table, &laid, &geom, &slice_rows, slice_top_y, true, true, &mut frags);
+            let h = emit_table_slice(
+                table,
+                &laid,
+                &geom,
+                &slice_rows,
+                slice_top_y,
+                true,
+                true,
+                &mut frags,
+            );
             paginator.current_page_mut().fragments.extend(frags);
             paginator.cursor_y = Pt(paginator.cursor_y.raw() + h);
             paginator.page_has_content = true;
@@ -3005,8 +3024,9 @@ pub(crate) fn layout_table_paginated(
             } else {
                 0.0
             };
-            let budget_for_body = (remaining - top_c - slice_header_h - reserved_footer - table_bottom_chrome)
-                .max(0.0);
+            let budget_for_body =
+                (remaining - top_c - slice_header_h - reserved_footer - table_bottom_chrome)
+                    .max(0.0);
 
             let mut taken_end = cluster_idx;
             let mut used_body_h = 0.0_f32;
@@ -3030,7 +3050,8 @@ pub(crate) fn layout_table_paginated(
                     0.0
                 };
 
-                if used_body_h + gap + cluster.height + extra_final_footer <= budget_for_body + 0.05 {
+                if used_body_h + gap + cluster.height + extra_final_footer <= budget_for_body + 0.05
+                {
                     used_body_h += gap + cluster.height;
                     taken_end += 1;
                     if cluster.break_after == BreakRule::Always {
@@ -3198,13 +3219,8 @@ pub(crate) fn measure_table_min_start_height(
                     - bw.horizontal().raw()
                     - cell.style.padding.horizontal().raw())
                 .max(1.0));
-                let (h, _) = layout_unpaginated_children(
-                    &cell.content.children,
-                    Pt::ZERO,
-                    inner_w,
-                    fc,
-                    lc,
-                );
+                let (h, _) =
+                    layout_unpaginated_children(&cell.content.children, Pt::ZERO, inner_w, fc, lc);
                 max_h = max_h.max(h + bw.vertical().raw() + cell.style.padding.vertical().raw());
             }
         }

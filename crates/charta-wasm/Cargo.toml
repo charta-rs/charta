@@ -4,7 +4,11 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 rust-version = "1.85"
+repository = "https://github.com/charta-rs/charta"
+keywords = ["pdf", "html", "css", "wasm", "paged-media"]
+categories = ["wasm", "web-programming", "rendering"]
 description = "Pure-Rust WebAssembly (browser, edge, and universal WASM) HTML+CSS Paged Media to PDF engine"
+readme = "README.md"
 
 [workspace]
 
@@ -19,9 +23,12 @@ js = ["dep:wasm-bindgen"]
 raw-abi = []
 
 [dependencies]
-charta = { path = "../charta", default-features = false }
-charta-css = { path = "../charta-css", default-features = false }
+charta = { version = "0.1.0", path = "../charta", default-features = false }
+charta-css = { version = "0.1.0", path = "../charta-css", default-features = false }
 wasm-bindgen = { version = "0.2", optional = true }
+
+[package.metadata.wasm-pack.profile.release]
+wasm-opt = ["-Oz", "--enable-bulk-memory", "--enable-nontrapping-float-to-int"]
 
 [lints.clippy]
 all = { level = "warn", priority = -1 }

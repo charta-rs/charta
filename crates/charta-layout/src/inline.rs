@@ -123,8 +123,7 @@ impl PreparedInline {
                 }
                 InlineItem::LineBreak { style } => {
                     let families = to_parley_families(&style.font_family);
-                    let mut span_style =
-                        make_text_style(style, &families, false, 0, None, None);
+                    let mut span_style = make_text_style(style, &families, false, 0, None, None);
                     span_style.white_space_collapse = WhiteSpaceCollapse::PreserveBreaks;
                     builder.push_style_span(span_style);
                     builder.push_text("\n");
@@ -304,7 +303,14 @@ fn extract_shaped_lines(
         let mut cursor_x = metrics.inline_min_coord + metrics.offset;
 
         for run in line.runs() {
-            extract_run_groups(&run, text, link_table, baseline, &mut cursor_x, &mut runs_out);
+            extract_run_groups(
+                &run,
+                text,
+                link_table,
+                baseline,
+                &mut cursor_x,
+                &mut runs_out,
+            );
         }
 
         shaped_lines.push(ShapedLine {
@@ -488,7 +494,11 @@ fn merge_visual_atoms(
         }
 
         let glyph_adv: f32 = glyphs.iter().map(|g| g.advance).sum();
-        let effective_advance = if glyphs.is_empty() { advance } else { glyph_adv };
+        let effective_advance = if glyphs.is_empty() {
+            advance
+        } else {
+            glyph_adv
+        };
 
         atom_entries.push(AtomEntry {
             style_index,

@@ -20,15 +20,18 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 rust-version = "1.85"
+repository = "https://github.com/charta-rs/charta"
+keywords = ["pdf", "html", "css", "paged-media", "typesetting"]
+categories = ["text-processing", "rendering"]
 
 [workspace.dependencies]
 # Internal crates
-charta-dom = { path = "crates/charta-dom" }
-charta-css = { path = "crates/charta-css" }
-charta-layout = { path = "crates/charta-layout" }
-charta-paint = { path = "crates/charta-paint" }
-charta-pdf = { path = "crates/charta-pdf" }
-charta = { path = "crates/charta" }
+charta-dom = { version = "0.1.0", path = "crates/charta-dom" }
+charta-css = { version = "0.1.0", path = "crates/charta-css" }
+charta-layout = { version = "0.1.0", path = "crates/charta-layout" }
+charta-paint = { version = "0.1.0", path = "crates/charta-paint" }
+charta-pdf = { version = "0.1.0", path = "crates/charta-pdf" }
+charta = { version = "0.1.0", path = "crates/charta" }
 
 # Shared external dependencies
 base64 = "0.22"

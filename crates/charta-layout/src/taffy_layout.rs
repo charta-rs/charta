@@ -374,7 +374,8 @@ fn measure_taffy_leaf(
     match ctx {
         TaffyItemCtx::Container(_) => Size::ZERO,
         TaffyItemCtx::Block(block) => {
-            let (raw_min, raw_max) = measure_block_content_intrinsic_widths(block, font_cx, layout_cx);
+            let (raw_min, raw_max) =
+                measure_block_content_intrinsic_widths(block, font_cx, layout_cx);
             let content_w = match available_space.width {
                 AvailableSpace::MinContent => raw_min,
                 AvailableSpace::MaxContent => raw_max,
@@ -410,8 +411,9 @@ fn measure_taffy_leaf(
         TaffyItemCtx::Table(table) => {
             let (raw_min, raw_max) = measure_table_intrinsic_widths(table, font_cx, layout_cx);
             let bw = table.style.borders.widths();
-            let h_chrome =
-                table.style.margin.horizontal().raw() + bw.horizontal().raw() + table.style.padding.horizontal().raw();
+            let h_chrome = table.style.margin.horizontal().raw()
+                + bw.horizontal().raw()
+                + table.style.padding.horizontal().raw();
             let min_c = (raw_min - h_chrome).max(0.0);
             let max_c = (raw_max - h_chrome).max(min_c);
 
@@ -467,7 +469,9 @@ fn measure_taffy_leaf(
                     AvailableSpace::MinContent | AvailableSpace::MaxContent => (nat_w, nat_h),
                     AvailableSpace::Definite(avail) => {
                         let avail = avail.max(0.0);
-                        if nat_w > avail && avail > 0.0 && !matches!(replaced.style.max_width, SizeValue::Auto)
+                        if nat_w > avail
+                            && avail > 0.0
+                            && !matches!(replaced.style.max_width, SizeValue::Auto)
                         {
                             (avail, if ratio > 0.0 { avail / ratio } else { nat_h })
                         } else {
@@ -496,7 +500,8 @@ fn measure_block_content_intrinsic_widths(
     for child in &block.children {
         let (c_min, c_max) = match child {
             BlockChild::Inline { items, style, .. } => {
-                let prepared = crate::inline::PreparedInline::prepare(items, style, font_cx, layout_cx);
+                let prepared =
+                    crate::inline::PreparedInline::prepare(items, style, font_cx, layout_cx);
                 prepared.content_widths()
             }
             BlockChild::Block(b) => measure_block_intrinsic_widths(b, font_cx, layout_cx),
@@ -548,7 +553,9 @@ pub(crate) fn measure_flex_grid_intrinsic_widths(
     let mut max_w = 0.0_f32;
     for (idx, item) in node.children.iter().enumerate() {
         let (c_min, c_max) = match item {
-            FlexGridItem::FlexGrid(fg) => measure_flex_grid_intrinsic_widths(fg, font_cx, layout_cx),
+            FlexGridItem::FlexGrid(fg) => {
+                measure_flex_grid_intrinsic_widths(fg, font_cx, layout_cx)
+            }
             FlexGridItem::Block(b) => measure_block_intrinsic_widths(b, font_cx, layout_cx),
             FlexGridItem::Table(t) => measure_table_intrinsic_widths(t, font_cx, layout_cx),
             FlexGridItem::Replaced(r) => measure_replaced_intrinsic_widths(r),
@@ -658,7 +665,11 @@ pub(crate) fn layout_flex_grid_paginated(
 
     if let Some(id) = &node.id {
         let (_, origin_y) = paginator.content_origin();
-        paginator.record_anchor(id, container_x, Pt(origin_y.raw() + paginator.cursor_y.raw()));
+        paginator.record_anchor(
+            id,
+            container_x,
+            Pt(origin_y.raw() + paginator.cursor_y.raw()),
+        );
     }
     paginator.record_element_counter_reset(style);
 
@@ -887,14 +898,16 @@ fn group_direct_children_into_bands(computed: &ComputedTaffy<'_>) -> Vec<VisualB
         .iter()
         .filter_map(|&id| {
             let l = computed.tree.layout(id).ok()?;
-            Some((l.location.y, l.location.y + l.size.height.max(0.0), l.location.x, id))
+            Some((
+                l.location.y,
+                l.location.y + l.size.height.max(0.0),
+                l.location.x,
+                id,
+            ))
         })
         .collect();
 
-    positioned.sort_by(|a, b| {
-        a.0.total_cmp(&b.0)
-            .then_with(|| a.2.total_cmp(&b.2))
-    });
+    positioned.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.2.total_cmp(&b.2)));
 
     let mut bands: Vec<VisualBand> = Vec::new();
     for (top, bottom, _x, id) in positioned {
@@ -1028,8 +1041,10 @@ fn emit_taffy_node_unsplit_at(
                 let bw = block.style.borders.widths();
                 let inner_x = Pt(abs_x + bw.left.raw() + block.style.padding.left.raw());
                 let inner_y = abs_y + bw.top.raw() + block.style.padding.top.raw();
-                let inner_w =
-                    Pt((w - bw.horizontal().raw() - block.style.padding.horizontal().raw()).max(1.0));
+                let inner_w = Pt((w
+                    - bw.horizontal().raw()
+                    - block.style.padding.horizontal().raw())
+                .max(1.0));
                 let (_, mut inner_frags) = layout_unpaginated_children(
                     &block.children,
                     inner_x,
@@ -1069,7 +1084,8 @@ fn emit_taffy_node_unsplit_at(
                 x: Pt(abs_x + bw.left.raw() + replaced.style.padding.left.raw()),
                 y: Pt(abs_y + bw.top.raw() + replaced.style.padding.top.raw()),
                 width: Pt(
-                    (w - bw.horizontal().raw() - replaced.style.padding.horizontal().raw()).max(1.0),
+                    (w - bw.horizontal().raw() - replaced.style.padding.horizontal().raw())
+                        .max(1.0),
                 ),
                 height: Pt(
                     (h - bw.vertical().raw() - replaced.style.padding.vertical().raw()).max(1.0),
@@ -1393,12 +1409,10 @@ fn to_taffy_max_breadth(b: CssGridTrackBreadth) -> MaxTrackSizingFunction {
 
 fn to_taffy_track_size(sz: CssGridTrackSize) -> TrackSizingFunction {
     match sz {
-        CssGridTrackSize::Single(CssGridTrackBreadth::Fr(fr)) => {
-            TrackSizingFunction {
-                min: MinTrackSizingFunction::AUTO,
-                max: MaxTrackSizingFunction::fr(fr.max(0.0)),
-            }
-        }
+        CssGridTrackSize::Single(CssGridTrackBreadth::Fr(fr)) => TrackSizingFunction {
+            min: MinTrackSizingFunction::AUTO,
+            max: MaxTrackSizingFunction::fr(fr.max(0.0)),
+        },
         CssGridTrackSize::Single(b) => TrackSizingFunction {
             min: to_taffy_min_breadth(b),
             max: to_taffy_max_breadth(b),

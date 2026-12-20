@@ -521,9 +521,10 @@ impl BorderSide {
     pub const fn effective_width(self) -> Pt {
         match self.style {
             BorderStyle::None | BorderStyle::Hidden => Pt::ZERO,
-            BorderStyle::Solid | BorderStyle::Dashed | BorderStyle::Dotted | BorderStyle::Double => {
-                self.width
-            }
+            BorderStyle::Solid
+            | BorderStyle::Dashed
+            | BorderStyle::Dotted
+            | BorderStyle::Double => self.width,
         }
     }
 }

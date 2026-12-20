@@ -834,8 +834,16 @@ mod tests {
         let fixed_layout = layout_html(fixed_html, 5).unwrap();
         let c1 = find_text_rect(&fixed_layout.pages[0], "Short").unwrap();
         let c2 = find_text_rect(&fixed_layout.pages[0], "Second column").unwrap();
-        assert!((c1.width.raw() - 100.0).abs() < 1.0, "col1 width={}", c1.width.raw());
-        assert!((c2.width.raw() - 300.0).abs() < 1.0, "col2 width={}", c2.width.raw());
+        assert!(
+            (c1.width.raw() - 100.0).abs() < 1.0,
+            "col1 width={}",
+            c1.width.raw()
+        );
+        assert!(
+            (c2.width.raw() - 300.0).abs() < 1.0,
+            "col2 width={}",
+            c2.width.raw()
+        );
         assert!((c2.x.raw() - (c1.x.raw() + 100.0)).abs() < 1.0);
     }
 
@@ -936,7 +944,10 @@ mod tests {
                     && (borders.left.width.raw() - 4.0).abs() < 0.05
             )
         });
-        assert!(saw_red_4pt_vertical, "expected 4pt red collapsed border to win");
+        assert!(
+            saw_red_4pt_vertical,
+            "expected 4pt red collapsed border to win"
+        );
 
         // 2. The `hidden` border between Middle (col 1) and Right (col 2) must suppress the shared edge.
         let middle = find_text_rect(page, "Middle").unwrap();
@@ -1046,7 +1057,9 @@ mod tests {
         let p2 = page_text(&layout.pages[1]);
         assert!(p1.contains("R1") && p1.contains("R3"));
         assert!(!p1.contains("CLUSTER") && !p1.contains("C1"));
-        assert!(p2.contains("CLUSTER") && p2.contains("C1") && p2.contains("C2") && p2.contains("C3"));
+        assert!(
+            p2.contains("CLUSTER") && p2.contains("C1") && p2.contains("C2") && p2.contains("C3")
+        );
     }
 
     #[test]
@@ -1083,7 +1096,10 @@ mod tests {
             outer.x.raw()
         );
         let caption = find_text_rect(page, "Invoice Totals").unwrap();
-        assert!(caption.y.raw() < outer.y.raw(), "top caption must appear above rows");
+        assert!(
+            caption.y.raw() < outer.y.raw(),
+            "top caption must appear above rows"
+        );
         let inner_a = find_text_rect(page, "InnerA").unwrap();
         let inner_b = find_text_rect(page, "InnerB").unwrap();
         assert!(inner_b.x.raw() > inner_a.x.raw());
@@ -1264,15 +1280,31 @@ mod tests {
             .iter()
             .filter(|f| matches!(f.kind, FragmentKind::Image { .. }))
             .collect();
-        assert_eq!(images.len(), 2, "expected 1 PNG img + 1 inline SVG fragment");
+        assert_eq!(
+            images.len(),
+            2,
+            "expected 1 PNG img + 1 inline SVG fragment"
+        );
 
         // 1x1 PNG inside 80x40 box with `object-fit: contain` centers as a 40x40 square!
-        assert!(matches!(images[0].kind, FragmentKind::Image { source: ImageSource::Png(_), .. }));
+        assert!(matches!(
+            images[0].kind,
+            FragmentKind::Image {
+                source: ImageSource::Png(_),
+                ..
+            }
+        ));
         assert!((images[0].rect.width.raw() - 40.0).abs() < 0.5);
         assert!((images[0].rect.height.raw() - 40.0).abs() < 0.5);
 
         // 200x100 px SVG -> 150pt x 75pt!
-        assert!(matches!(images[1].kind, FragmentKind::Image { source: ImageSource::Svg(_), .. }));
+        assert!(matches!(
+            images[1].kind,
+            FragmentKind::Image {
+                source: ImageSource::Svg(_),
+                ..
+            }
+        ));
         assert!((images[1].rect.width.raw() - 150.0).abs() < 0.5);
         assert!((images[1].rect.height.raw() - 75.0).abs() < 0.5);
     }
@@ -1310,8 +1342,23 @@ mod tests {
         let page = &layout.pages[0];
 
         for marker in [
-            "TLC", "TL", "TC", "TR", "TRC", "RT", "RM", "RB", "BRC", "BR", "BC", "BL", "BLC",
-            "LB", "LM", "LT", "BODY-CONTENT",
+            "TLC",
+            "TL",
+            "TC",
+            "TR",
+            "TRC",
+            "RT",
+            "RM",
+            "RB",
+            "BRC",
+            "BR",
+            "BC",
+            "BL",
+            "BLC",
+            "LB",
+            "LM",
+            "LT",
+            "BODY-CONTENT",
         ] {
             assert!(
                 find_text_rect(page, marker).is_some(),
@@ -1447,7 +1494,10 @@ mod tests {
         assert!(p1_txt.contains("FIRST:Alpha"), "p1={p1_txt}");
         assert!(p1_txt.contains("LAST:Beta"), "p1={p1_txt}");
         assert!(!p1_txt.contains("EXC:Alpha") && !p1_txt.contains("EXC:Beta"));
-        assert!(p1_txt.contains("i/3"), "expected lower-roman page 1 of 3, p1={p1_txt}");
+        assert!(
+            p1_txt.contains("i/3"),
+            "expected lower-roman page 1 of 3, p1={p1_txt}"
+        );
         let brand_rect = find_text_rect(p1, "ACME-CORP").unwrap();
         assert!(
             brand_rect.y.raw() >= 220.0,
@@ -1462,12 +1512,18 @@ mod tests {
         assert!(p2_txt.contains("LAST:Beta"), "p2={p2_txt}");
         assert!(p2_txt.contains("EXC:Beta"), "p2={p2_txt}");
         assert!(p2_txt.contains("ii/3"), "p2={p2_txt}");
-        assert!(p2_txt.contains("ACME-CORP"), "running element should persist onto page 2");
+        assert!(
+            p2_txt.contains("ACME-CORP"),
+            "running element should persist onto page 2"
+        );
 
         // Page 3 has `counter-reset: page 1` and heading Gamma.
         let p3_txt = page_text(&layout.pages[2]);
         assert!(p3_txt.contains("FIRST:Gamma"), "p3={p3_txt}");
-        assert!(p3_txt.contains("i/3"), "expected counter-reset: page 1 -> i/3, p3={p3_txt}");
+        assert!(
+            p3_txt.contains("i/3"),
+            "expected counter-reset: page 1 -> i/3, p3={p3_txt}"
+        );
     }
 
     #[test]
@@ -1495,8 +1551,18 @@ mod tests {
         assert_eq!(layout.title.as_deref(), Some("Spec Book"));
 
         // Anchors recorded on exact pages.
-        assert!(layout.anchors.iter().any(|a| a.name == "intro" && a.page_index == 0));
-        assert!(layout.anchors.iter().any(|a| a.name == "ch2-sec" && a.page_index == 1));
+        assert!(
+            layout
+                .anchors
+                .iter()
+                .any(|a| a.name == "intro" && a.page_index == 0)
+        );
+        assert!(
+            layout
+                .anchors
+                .iter()
+                .any(|a| a.name == "ch2-sec" && a.page_index == 1)
+        );
 
         // Page 1 has both an internal link to page 2 (#ch2-sec) and an external URI link.
         let links = &layout.pages[0].links;

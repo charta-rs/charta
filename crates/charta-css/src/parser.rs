@@ -9,7 +9,6 @@ use cssparser::{
 };
 
 use crate::selector::{Selector, parse_selector_list};
-use crate::vars::{consume_raw_value_with_important, parser_contains_var};
 use crate::values::{
     BorderRadiusLengths, BorderShorthand, BoxLengths, ColorValue, FlexShorthand, FontSizeValue,
     GapLengths, Length, LineHeightValue, MarginBoxLengths, MarginLength, RawGridTrackEntry,
@@ -22,12 +21,13 @@ use crate::values::{
     parse_font_family, parse_font_size, parse_font_style, parse_font_weight, parse_gap,
     parse_gap_single, parse_grid_auto_flow, parse_grid_auto_tracks, parse_grid_line_placement,
     parse_grid_line_shorthand, parse_grid_template_tracks, parse_i32, parse_justify_content,
-    parse_justify_items, parse_justify_self, parse_length, parse_letter_spacing,
-    parse_line_height, parse_margin_box_shorthand, parse_margin_length, parse_non_negative_f32,
-    parse_object_fit, parse_page_property, parse_page_size, parse_position, parse_positive_u16,
-    parse_size_length, parse_size_length_or_none, parse_string_set, parse_table_layout,
-    parse_text_align, parse_text_transform, parse_vertical_align,
+    parse_justify_items, parse_justify_self, parse_length, parse_letter_spacing, parse_line_height,
+    parse_margin_box_shorthand, parse_margin_length, parse_non_negative_f32, parse_object_fit,
+    parse_page_property, parse_page_size, parse_position, parse_positive_u16, parse_size_length,
+    parse_size_length_or_none, parse_string_set, parse_table_layout, parse_text_align,
+    parse_text_transform, parse_vertical_align,
 };
+use crate::vars::{consume_raw_value_with_important, parser_contains_var};
 use crate::{
     AlignContent, AlignItems, AlignSelf, BookmarkLevel, BookmarkState, BorderCollapse, BorderStyle,
     BoxSizing, BreakRule, CaptionSide, ContentItem, ContentValue, Display, FlexDirection, FlexWrap,
@@ -40,10 +40,7 @@ use crate::{
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FontFaceSrc {
     /// `url("...") [format("...")]`
-    Url {
-        url: String,
-        format: Option<String>,
-    },
+    Url { url: String, format: Option<String> },
     /// `local("Font Name")`
     Local(String),
 }
@@ -265,9 +262,15 @@ pub enum Property {
     Orphans(u16),
     Widows(u16),
     /// A CSS custom property declaration (`--name: <raw value>`).
-    Custom { name: String, value: String },
+    Custom {
+        name: String,
+        value: String,
+    },
     /// A standard property declaration containing `var(...)`, deferred until cascade substitution.
-    DeferredVar { name: String, raw_value: String },
+    DeferredVar {
+        name: String,
+        raw_value: String,
+    },
 }
 
 /// Parses a CSS stylesheet string into a [`Stylesheet`], tolerating unknown rules/properties
@@ -573,12 +576,9 @@ impl<'i> DeclarationParser<'i> for PageBodyParser {
                 parse_length(input).map_err(|_| input.new_custom_error(()))?,
             )
         } else if name.eq_ignore_ascii_case("margin-left") {
-            PageDescriptor::MarginLeft(
-                parse_length(input).map_err(|_| input.new_custom_error(()))?,
-            )
+            PageDescriptor::MarginLeft(parse_length(input).map_err(|_| input.new_custom_error(()))?)
         } else {
-            let property =
-                parse_property(&name, input).map_err(|_| input.new_custom_error(()))?;
+            let property = parse_property(&name, input).map_err(|_| input.new_custom_error(()))?;
             let important = input.try_parse(parse_important).is_ok();
             input.skip_whitespace();
             if !input.is_exhausted() {
@@ -684,8 +684,7 @@ impl<'i> DeclarationParser<'i> for StyleDeclarationParser {
                 important,
             });
         }
-        let property =
-            parse_property(&name, input).map_err(|_| input.new_custom_error(()))?;
+        let property = parse_property(&name, input).map_err(|_| input.new_custom_error(()))?;
         let important = input.try_parse(parse_important).is_ok();
         input.skip_whitespace();
         if !input.is_exhausted() {
@@ -741,20 +740,21 @@ impl<'i> DeclarationParser<'i> for FontFaceBodyParser {
     ) -> Result<Self::Declaration, ParseError<'i, Self::Error>> {
         if name.eq_ignore_ascii_case("font-family") {
             let families = parse_font_family(input).map_err(|_| input.new_custom_error(()))?;
-            let first = families.into_iter().next().ok_or_else(|| input.new_custom_error(()))?;
+            let first = families
+                .into_iter()
+                .next()
+                .ok_or_else(|| input.new_custom_error(()))?;
             input.skip_whitespace();
             if !input.is_exhausted() {
                 return Err(input.new_custom_error(()));
             }
             Ok(FontFaceDescriptor::Family(first))
         } else if name.eq_ignore_ascii_case("src") {
-            let sources = parse_font_face_src_list(input).map_err(|_| input.new_custom_error(()))?;
+            let sources =
+                parse_font_face_src_list(input).map_err(|_| input.new_custom_error(()))?;
             Ok(FontFaceDescriptor::Src(sources))
         } else if name.eq_ignore_ascii_case("font-weight") {
-            if input
-                .try_parse(|p| p.expect_ident_matching("auto"))
-                .is_ok()
-            {
+            if input.try_parse(|p| p.expect_ident_matching("auto")).is_ok() {
                 return Ok(FontFaceDescriptor::Weight((400, 400)));
             }
             let first = parse_font_weight(input).map_err(|_| input.new_custom_error(()))?;
@@ -763,10 +763,7 @@ impl<'i> DeclarationParser<'i> for FontFaceBodyParser {
             let hi = first.max(second);
             Ok(FontFaceDescriptor::Weight((lo, hi)))
         } else if name.eq_ignore_ascii_case("font-style") {
-            if input
-                .try_parse(|p| p.expect_ident_matching("auto"))
-                .is_ok()
-            {
+            if input.try_parse(|p| p.expect_ident_matching("auto")).is_ok() {
                 return Ok(FontFaceDescriptor::Style(FontStyle::Normal));
             }
             let style = parse_font_style(input).map_err(|_| input.new_custom_error(()))?;
@@ -928,7 +925,10 @@ pub(crate) fn parse_property_from_str(name: &str, raw_value: &str) -> Option<Pro
 }
 
 #[allow(clippy::too_many_lines)]
-pub(crate) fn parse_property(name: &str, input: &mut Parser<'_, '_>) -> Result<Property, crate::CssParseError> {
+pub(crate) fn parse_property(
+    name: &str,
+    input: &mut Parser<'_, '_>,
+) -> Result<Property, crate::CssParseError> {
     let lower = name.to_ascii_lowercase();
     match lower.as_str() {
         "display" => parse_display(input).map(Property::Display),
@@ -987,9 +987,7 @@ pub(crate) fn parse_property(name: &str, input: &mut Parser<'_, '_>) -> Result<P
         "border-bottom-right-radius" => parse_length(input).map(Property::BorderBottomRightRadius),
         "border-bottom-left-radius" => parse_length(input).map(Property::BorderBottomLeftRadius),
         "border-collapse" => parse_border_collapse(input).map(Property::BorderCollapse),
-        "border-spacing" => {
-            parse_border_spacing(input).map(|(h, v)| Property::BorderSpacing(h, v))
-        }
+        "border-spacing" => parse_border_spacing(input).map(|(h, v)| Property::BorderSpacing(h, v)),
         "table-layout" => parse_table_layout(input).map(Property::TableLayout),
         "caption-side" => parse_caption_side(input).map(Property::CaptionSide),
         "flex-direction" => parse_flex_direction(input).map(Property::FlexDirection),
@@ -1071,8 +1069,14 @@ mod tests {
         assert_eq!(sheet.page_rules[0].margin_top, Some(Length::Mm(25.0)));
         assert_eq!(sheet.page_rules[0].margin_right, Some(Length::Mm(20.0)));
         assert_eq!(sheet.page_rules[0].margin_boxes.len(), 2);
-        assert_eq!(sheet.page_rules[0].margin_boxes[0].kind, MarginBoxKind::TopLeft);
-        assert_eq!(sheet.page_rules[0].margin_boxes[1].kind, MarginBoxKind::BottomCenter);
+        assert_eq!(
+            sheet.page_rules[0].margin_boxes[0].kind,
+            MarginBoxKind::TopLeft
+        );
+        assert_eq!(
+            sheet.page_rules[0].margin_boxes[1].kind,
+            MarginBoxKind::BottomCenter
+        );
         assert_eq!(
             sheet.page_rules[1].selectors,
             vec![PageSelector {
@@ -1111,7 +1115,8 @@ mod tests {
 
     #[test]
     fn parses_important_and_inline_declarations() {
-        let decls = parse_inline_declarations("color: rgb(10, 20, 30) !important; padding: 4pt 8pt");
+        let decls =
+            parse_inline_declarations("color: rgb(10, 20, 30) !important; padding: 4pt 8pt");
         assert_eq!(decls.len(), 2);
         assert!(decls[0].important);
         assert_eq!(

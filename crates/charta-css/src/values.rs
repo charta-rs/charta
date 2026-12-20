@@ -192,10 +192,7 @@ pub fn parse_length(input: &mut Parser<'_, '_>) -> Result<Length, CssParseError>
 /// # Errors
 /// Returns [`CssParseError`] if the token is neither a length nor `auto`.
 pub fn parse_margin_length(input: &mut Parser<'_, '_>) -> Result<MarginLength, CssParseError> {
-    if input
-        .try_parse(|p| p.expect_ident_matching("auto"))
-        .is_ok()
-    {
+    if input.try_parse(|p| p.expect_ident_matching("auto")).is_ok() {
         return Ok(MarginLength::Auto);
     }
     parse_length(input).map(MarginLength::Length)
@@ -245,10 +242,7 @@ pub fn parse_margin_box_shorthand(
 /// # Errors
 /// Returns [`CssParseError`] if the token is neither a length/percentage nor `auto`.
 pub fn parse_size_length(input: &mut Parser<'_, '_>) -> Result<SizeLength, CssParseError> {
-    if input
-        .try_parse(|p| p.expect_ident_matching("auto"))
-        .is_ok()
-    {
+    if input.try_parse(|p| p.expect_ident_matching("auto")).is_ok() {
         return Ok(SizeLength::Auto);
     }
     parse_length(input).map(SizeLength::Length)
@@ -311,7 +305,8 @@ pub fn parse_color(input: &mut Parser<'_, '_>) -> Result<ColorValue, CssParseErr
     let token = input.next().map_err(|_| CssParseError)?.clone();
     match token {
         Token::Hash(hex) | Token::IDHash(hex) => {
-            let (r, g, b, a) = color::parse_hash_color(hex.as_bytes()).map_err(|()| CssParseError)?;
+            let (r, g, b, a) =
+                color::parse_hash_color(hex.as_bytes()).map_err(|()| CssParseError)?;
             Ok(ColorValue::Color(Color::rgba(
                 r,
                 g,
@@ -397,8 +392,7 @@ pub fn parse_font_family(input: &mut Parser<'_, '_>) -> Result<Vec<String>, CssP
             Token::QuotedString(s) => families.push(s.to_string()),
             Token::Ident(first) => {
                 let mut name = first.to_string();
-                while let Ok(part) =
-                    input.try_parse(|p| p.expect_ident().map(ToString::to_string))
+                while let Ok(part) = input.try_parse(|p| p.expect_ident().map(ToString::to_string))
                 {
                     name.push(' ');
                     name.push_str(&part);
@@ -669,7 +663,9 @@ pub fn parse_border_collapse(input: &mut Parser<'_, '_>) -> Result<BorderCollaps
 /// Returns [`CssParseError`] if no valid length is found.
 pub fn parse_border_spacing(input: &mut Parser<'_, '_>) -> Result<(Length, Length), CssParseError> {
     let first = parse_length(input)?;
-    let second = input.try_parse(parse_length).unwrap_or_else(|_| first.clone());
+    let second = input
+        .try_parse(parse_length)
+        .unwrap_or_else(|_| first.clone());
     Ok((first, second))
 }
 
@@ -909,10 +905,7 @@ pub enum RawGridTrackEntry {
 /// # Errors
 /// Returns [`CssParseError`] if the token is invalid.
 pub fn parse_size_length_or_none(input: &mut Parser<'_, '_>) -> Result<SizeLength, CssParseError> {
-    if input
-        .try_parse(|p| p.expect_ident_matching("none"))
-        .is_ok()
-    {
+    if input.try_parse(|p| p.expect_ident_matching("none")).is_ok() {
         return Ok(SizeLength::Auto);
     }
     parse_size_length(input)
@@ -938,10 +931,7 @@ pub fn parse_box_sizing(input: &mut Parser<'_, '_>) -> Result<BoxSizing, CssPars
 /// # Errors
 /// Returns [`CssParseError`] on invalid ratios.
 pub fn parse_aspect_ratio(input: &mut Parser<'_, '_>) -> Result<Option<f32>, CssParseError> {
-    if input
-        .try_parse(|p| p.expect_ident_matching("auto"))
-        .is_ok()
-    {
+    if input.try_parse(|p| p.expect_ident_matching("auto")).is_ok() {
         return Ok(None);
     }
     let num = input.expect_number().map_err(|_| CssParseError)?;
@@ -1122,20 +1112,14 @@ pub fn parse_i32(input: &mut Parser<'_, '_>) -> Result<i32, CssParseError> {
 /// # Errors
 /// Returns [`CssParseError`] on unrecognized syntax.
 pub fn parse_flex_shorthand(input: &mut Parser<'_, '_>) -> Result<FlexShorthand, CssParseError> {
-    if input
-        .try_parse(|p| p.expect_ident_matching("none"))
-        .is_ok()
-    {
+    if input.try_parse(|p| p.expect_ident_matching("none")).is_ok() {
         return Ok(FlexShorthand {
             grow: 0.0,
             shrink: 0.0,
             basis: SizeLength::Auto,
         });
     }
-    if input
-        .try_parse(|p| p.expect_ident_matching("auto"))
-        .is_ok()
-    {
+    if input.try_parse(|p| p.expect_ident_matching("auto")).is_ok() {
         return Ok(FlexShorthand {
             grow: 1.0,
             shrink: 1.0,
@@ -1363,7 +1347,9 @@ pub fn parse_justify_self(input: &mut Parser<'_, '_>) -> Result<JustifySelf, Css
 /// Returns [`CssParseError`] if no valid gap length is found.
 pub fn parse_gap(input: &mut Parser<'_, '_>) -> Result<GapLengths, CssParseError> {
     let row = parse_gap_single(input)?;
-    let column = input.try_parse(parse_gap_single).unwrap_or_else(|_| row.clone());
+    let column = input
+        .try_parse(parse_gap_single)
+        .unwrap_or_else(|_| row.clone());
     Ok(GapLengths { row, column })
 }
 
@@ -1475,10 +1461,7 @@ fn parse_grid_track_size(input: &mut Parser<'_, '_>) -> Result<RawGridTrackSize,
 pub fn parse_grid_template_tracks(
     input: &mut Parser<'_, '_>,
 ) -> Result<Vec<RawGridTrackEntry>, CssParseError> {
-    if input
-        .try_parse(|p| p.expect_ident_matching("none"))
-        .is_ok()
-    {
+    if input.try_parse(|p| p.expect_ident_matching("none")).is_ok() {
         return Ok(Vec::new());
     }
 
@@ -1490,8 +1473,7 @@ pub fn parse_grid_template_tracks(
         }
         // Optional line names `[name1 name2]` are skipped gracefully.
         let _ = input.try_parse(|p| {
-            p.expect_square_bracket_block()
-                .map_err(|_| CssParseError)?;
+            p.expect_square_bracket_block().map_err(|_| CssParseError)?;
             Ok::<_, CssParseError>(())
         });
         input.skip_whitespace();
@@ -1514,7 +1496,9 @@ pub fn parse_grid_template_tracks(
                 {
                     GridRepeatCount::AutoFit
                 } else {
-                    let n = args.expect_integer().map_err(|_| args.new_custom_error(()))?;
+                    let n = args
+                        .expect_integer()
+                        .map_err(|_| args.new_custom_error(()))?;
                     if n < 1 {
                         return Err(args.new_custom_error(()));
                     }
@@ -1574,16 +1558,10 @@ pub fn parse_grid_auto_tracks(
 pub fn parse_grid_line_placement(
     input: &mut Parser<'_, '_>,
 ) -> Result<GridLinePlacement, CssParseError> {
-    if input
-        .try_parse(|p| p.expect_ident_matching("auto"))
-        .is_ok()
-    {
+    if input.try_parse(|p| p.expect_ident_matching("auto")).is_ok() {
         return Ok(GridLinePlacement::Auto);
     }
-    if input
-        .try_parse(|p| p.expect_ident_matching("span"))
-        .is_ok()
-    {
+    if input.try_parse(|p| p.expect_ident_matching("span")).is_ok() {
         let n = input.try_parse(Parser::expect_integer).unwrap_or(1);
         if n < 1 {
             return Err(CssParseError);
@@ -1696,12 +1674,10 @@ fn parse_counter_style(ident: &str) -> Option<CounterStyle> {
         Some(CounterStyle::LowerRoman)
     } else if ident.eq_ignore_ascii_case("upper-roman") {
         Some(CounterStyle::UpperRoman)
-    } else if ident.eq_ignore_ascii_case("lower-alpha")
-        || ident.eq_ignore_ascii_case("lower-latin")
+    } else if ident.eq_ignore_ascii_case("lower-alpha") || ident.eq_ignore_ascii_case("lower-latin")
     {
         Some(CounterStyle::LowerAlpha)
-    } else if ident.eq_ignore_ascii_case("upper-alpha")
-        || ident.eq_ignore_ascii_case("upper-latin")
+    } else if ident.eq_ignore_ascii_case("upper-alpha") || ident.eq_ignore_ascii_case("upper-latin")
     {
         Some(CounterStyle::UpperAlpha)
     } else {
@@ -1847,10 +1823,7 @@ pub fn parse_content_value(input: &mut Parser<'_, '_>) -> Result<ContentValue, C
     {
         return Ok(ContentValue::Normal);
     }
-    if input
-        .try_parse(|p| p.expect_ident_matching("none"))
-        .is_ok()
-    {
+    if input.try_parse(|p| p.expect_ident_matching("none")).is_ok() {
         return Ok(ContentValue::None);
     }
     parse_content_items(input).map(ContentValue::Items)
@@ -1861,10 +1834,7 @@ pub fn parse_content_value(input: &mut Parser<'_, '_>) -> Result<ContentValue, C
 /// # Errors
 /// Returns [`CssParseError`] on invalid syntax.
 pub fn parse_string_set(input: &mut Parser<'_, '_>) -> Result<Vec<StringSetEntry>, CssParseError> {
-    if input
-        .try_parse(|p| p.expect_ident_matching("none"))
-        .is_ok()
-    {
+    if input.try_parse(|p| p.expect_ident_matching("none")).is_ok() {
         return Ok(Vec::new());
     }
     let mut entries = Vec::new();
@@ -1887,10 +1857,7 @@ pub fn parse_string_set(input: &mut Parser<'_, '_>) -> Result<Vec<StringSetEntry
 /// # Errors
 /// Returns [`CssParseError`] on invalid syntax.
 pub fn parse_bookmark_level(input: &mut Parser<'_, '_>) -> Result<BookmarkLevel, CssParseError> {
-    if input
-        .try_parse(|p| p.expect_ident_matching("none"))
-        .is_ok()
-    {
+    if input.try_parse(|p| p.expect_ident_matching("none")).is_ok() {
         return Ok(BookmarkLevel::None);
     }
     let level = input.expect_integer().map_err(|_| CssParseError)?;
@@ -1907,10 +1874,7 @@ pub fn parse_bookmark_level(input: &mut Parser<'_, '_>) -> Result<BookmarkLevel,
 pub fn parse_bookmark_label(
     input: &mut Parser<'_, '_>,
 ) -> Result<Option<Vec<ContentItem>>, CssParseError> {
-    if input
-        .try_parse(|p| p.expect_ident_matching("none"))
-        .is_ok()
-    {
+    if input.try_parse(|p| p.expect_ident_matching("none")).is_ok() {
         return Ok(Some(Vec::new()));
     }
     parse_content_items(input).map(Some)
@@ -1939,10 +1903,7 @@ pub fn parse_counter_ops(
     input: &mut Parser<'_, '_>,
     default_value: i32,
 ) -> Result<Vec<(String, i32)>, CssParseError> {
-    if input
-        .try_parse(|p| p.expect_ident_matching("none"))
-        .is_ok()
-    {
+    if input.try_parse(|p| p.expect_ident_matching("none")).is_ok() {
         return Ok(Vec::new());
     }
     let mut ops = Vec::new();

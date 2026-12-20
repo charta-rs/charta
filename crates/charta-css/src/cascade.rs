@@ -270,8 +270,8 @@ pub fn resolve_styles(
                 custom_vars[node_id.index()] = parent_vars;
             }
             _ => {
-                styles[node_id.index()] = parent_idx
-                    .map_or_else(ComputedStyle::default, |p| styles[p].clone());
+                styles[node_id.index()] =
+                    parent_idx.map_or_else(ComputedStyle::default, |p| styles[p].clone());
                 custom_vars[node_id.index()] = parent_vars;
             }
         }
@@ -489,10 +489,18 @@ fn apply_page_rule(page: &mut PageStyle, rule: &PageRule) {
     if let Some(len) = rule.margin_top.as_ref().and_then(Length::resolve_absolute) {
         page.margin.top = len;
     }
-    if let Some(len) = rule.margin_right.as_ref().and_then(Length::resolve_absolute) {
+    if let Some(len) = rule
+        .margin_right
+        .as_ref()
+        .and_then(Length::resolve_absolute)
+    {
         page.margin.right = len;
     }
-    if let Some(len) = rule.margin_bottom.as_ref().and_then(Length::resolve_absolute) {
+    if let Some(len) = rule
+        .margin_bottom
+        .as_ref()
+        .and_then(Length::resolve_absolute)
+    {
         page.margin.bottom = len;
     }
     if let Some(len) = rule.margin_left.as_ref().and_then(Length::resolve_absolute) {
@@ -639,7 +647,16 @@ fn collect_matched_declarations<'a>(
 ) -> Vec<OrderedDecl<'a>> {
     let mut matched: Vec<OrderedDecl<'a>> = Vec::new();
 
-    collect_sheet(doc, node_id, tag, ua_sheet, ua_index, dom_index, true, &mut matched);
+    collect_sheet(
+        doc,
+        node_id,
+        tag,
+        ua_sheet,
+        ua_index,
+        dom_index,
+        true,
+        &mut matched,
+    );
     collect_sheet(
         doc,
         node_id,
@@ -1398,7 +1415,10 @@ mod tests {
             .find(|&id| doc.element(id).is_some_and(|e| e.tag == "td"))
             .unwrap();
         // `border-collapse` is inherited from `table`.
-        assert_eq!(tree.get(td).border_collapse, crate::BorderCollapse::Collapse);
+        assert_eq!(
+            tree.get(td).border_collapse,
+            crate::BorderCollapse::Collapse
+        );
         assert_eq!(tree.get(td).borders.bottom.style, BorderStyle::Hidden);
         assert_eq!(tree.get(td).vertical_align, crate::VerticalAlign::Bottom);
 

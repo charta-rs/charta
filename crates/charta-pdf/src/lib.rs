@@ -191,7 +191,8 @@ pub fn emit_pdf_with_metadata(
         document.set_metadata(krilla_meta);
     }
 
-    let mut tag_collector = TagLeafCollector::new(tagging_enabled, metadata.struct_tree.nodes.len());
+    let mut tag_collector =
+        TagLeafCollector::new(tagging_enabled, metadata.struct_tree.nodes.len());
 
     let mut font_cache: HashMap<FontCacheKey, Font> = HashMap::new();
     let mut blob_hashes: HashMap<u64, u64> = HashMap::new();
@@ -202,12 +203,11 @@ pub fn emit_pdf_with_metadata(
     for page_dl in pages {
         let w = page_dl.size.width.raw();
         let h = page_dl.size.height.raw();
-        let page_settings =
-            PageSettings::from_wh(w, h).ok_or(PdfError::InvalidPageDimensions {
-                page_number: page_dl.page_number,
-                width: w,
-                height: h,
-            })?;
+        let page_settings = PageSettings::from_wh(w, h).ok_or(PdfError::InvalidPageDimensions {
+            page_number: page_dl.page_number,
+            width: w,
+            height: h,
+        })?;
 
         let mut page = document.start_page_with(page_settings);
         let mut surface = page.surface();
@@ -364,7 +364,8 @@ pub fn emit_pdf_with_metadata(
                                 tag_collector.push_content(Some(sid), ident);
                             }
                             FragmentTag::None => {
-                                let ident = surface.start_tagged(ContentTag::Span(SpanTag::empty()));
+                                let ident =
+                                    surface.start_tagged(ContentTag::Span(SpanTag::empty()));
                                 tag_collector.push_content(None, ident);
                             }
                         }
@@ -391,7 +392,8 @@ pub fn emit_pdf_with_metadata(
                     source,
                     tag,
                 } => {
-                    let Some(size) = KrillaSize::from_wh(rect.width.raw(), rect.height.raw()) else {
+                    let Some(size) = KrillaSize::from_wh(rect.width.raw(), rect.height.raw())
+                    else {
                         continue;
                     };
 
@@ -660,7 +662,10 @@ fn format_validation_error(err: &ValidationError) -> String {
             String::from("glyph has no Unicode codepoint mapping")
         }
         ValidationError::InvalidCodepointMapping(_, _, ch, _) => {
-            format!("glyph maps to forbidden Unicode codepoint U+{:04X}", *ch as u32)
+            format!(
+                "glyph maps to forbidden Unicode codepoint U+{:04X}",
+                *ch as u32
+            )
         }
         ValidationError::RestrictedLicense(_) => {
             String::from("font license forbids embedding for universal accessibility")
@@ -822,8 +827,8 @@ fn mark_surviving_nodes(
     let Some(node) = struct_tree.get(node_id) else {
         return false;
     };
-    let mut alive = !collector.content_leaves[idx].is_empty()
-        || !collector.annot_leaves[idx].is_empty();
+    let mut alive =
+        !collector.content_leaves[idx].is_empty() || !collector.annot_leaves[idx].is_empty();
     for &child_id in &node.children {
         if mark_surviving_nodes(struct_tree, collector, child_id, has_content) {
             alive = true;
@@ -946,18 +951,14 @@ fn build_tag_group(
     Some((min_seq, group))
 }
 
-fn build_krilla_tag_kind(
-    node: &charta_layout::StructNode,
-    valid_ids: &HashSet<&str>,
-) -> TagKind {
+fn build_krilla_tag_kind(node: &charta_layout::StructNode, valid_ids: &HashSet<&str>) -> TagKind {
     match &node.role {
         StructRole::Document | StructRole::Div => KrillaTag::Div.into(),
         StructRole::Part => KrillaTag::Part.into(),
         StructRole::Article => KrillaTag::Article.into(),
         StructRole::Section => KrillaTag::Section.into(),
         StructRole::Heading { level, title } => {
-            let nz = NonZeroU16::new(u16::from((*level).clamp(1, 6)))
-                .unwrap_or(NonZeroU16::MIN);
+            let nz = NonZeroU16::new(u16::from((*level).clamp(1, 6))).unwrap_or(NonZeroU16::MIN);
             let title_opt = (!title.is_empty()).then(|| title.clone());
             KrillaTag::Hn(nz, title_opt).into()
         }
@@ -1397,7 +1398,10 @@ mod tests {
 
         assert!(first.starts_with(b"%PDF-1."));
         assert!(first.ends_with(b"%%EOF") || first.ends_with(b"%%EOF\n"));
-        assert_eq!(first, second, "PDF output must be byte-for-byte deterministic");
+        assert_eq!(
+            first, second,
+            "PDF output must be byte-for-byte deterministic"
+        );
     }
 
     #[test]
@@ -1490,13 +1494,19 @@ mod tests {
         let pages = [p1, p2];
         let pdf1 = emit_pdf_with_metadata(&pages, &meta).unwrap();
         let pdf2 = emit_pdf_with_metadata(&pages, &meta).unwrap();
-        assert_eq!(pdf1, pdf2, "annotated PDF must be byte-for-byte deterministic");
+        assert_eq!(
+            pdf1, pdf2,
+            "annotated PDF must be byte-for-byte deterministic"
+        );
 
         let lossy = String::from_utf8_lossy(&pdf1);
         assert!(lossy.contains("/Subtype /Link") || lossy.contains("/Subtype/Link"));
         assert!(lossy.contains("https://charta.dev"));
         assert!(lossy.contains("/Outlines"));
-        assert!(lossy.contains("/Title (Charta Paged Media)") || lossy.contains("/Title(Charta Paged Media)"));
+        assert!(
+            lossy.contains("/Title (Charta Paged Media)")
+                || lossy.contains("/Title(Charta Paged Media)")
+        );
         assert!(lossy.contains("chapter-2"));
     }
 }

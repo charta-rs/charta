@@ -54,14 +54,20 @@ impl CalcExpr {
             Self::Min(items) => {
                 let v = items
                     .iter()
-                    .map(|item| item.resolve(em_font_size, rem_font_size, percent_base).raw())
+                    .map(|item| {
+                        item.resolve(em_font_size, rem_font_size, percent_base)
+                            .raw()
+                    })
                     .fold(f32::INFINITY, f32::min);
                 Pt(if v.is_finite() { v } else { 0.0 })
             }
             Self::Max(items) => {
                 let v = items
                     .iter()
-                    .map(|item| item.resolve(em_font_size, rem_font_size, percent_base).raw())
+                    .map(|item| {
+                        item.resolve(em_font_size, rem_font_size, percent_base)
+                            .raw()
+                    })
                     .fold(f32::NEG_INFINITY, f32::max);
                 Pt(if v.is_finite() { v } else { 0.0 })
             }
@@ -544,7 +550,10 @@ fn parse_calc_sum(input: &mut Parser<'_, '_>, depth: usize) -> Result<MathValue,
     Ok(lhs)
 }
 
-fn parse_calc_product(input: &mut Parser<'_, '_>, depth: usize) -> Result<MathValue, CssParseError> {
+fn parse_calc_product(
+    input: &mut Parser<'_, '_>,
+    depth: usize,
+) -> Result<MathValue, CssParseError> {
     let mut lhs = parse_calc_value(input, depth)?;
 
     loop {
@@ -688,8 +697,7 @@ fn parse_calc_value(input: &mut Parser<'_, '_>, depth: usize) -> Result<MathValu
         }
         Token::ParenthesisBlock => input
             .parse_nested_block(|inner| {
-                let v = parse_calc_sum(inner, depth + 1)
-                    .map_err(|_| inner.new_custom_error(()))?;
+                let v = parse_calc_sum(inner, depth + 1).map_err(|_| inner.new_custom_error(()))?;
                 inner.skip_whitespace();
                 if !inner.is_exhausted() {
                     return Err(inner.new_custom_error(()));

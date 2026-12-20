@@ -4,6 +4,11 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Flat-arena HTML5 DOM with explicit node and nesting budgets for the Charta PDF engine"
+readme = "../../README.md"
 
 [dependencies]
 html5ever.workspace = true

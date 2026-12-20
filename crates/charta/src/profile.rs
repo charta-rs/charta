@@ -116,7 +116,8 @@ impl RenderProfile {
             + self.layout.margin_boxes_us
             + self.layout.links_us;
         let layout_total = self.layout.total_us.max(layout_sum);
-        let stage_sum = self.dom_parse_us + css_total + layout_total + self.paint_us + self.pdf_emit_us;
+        let stage_sum =
+            self.dom_parse_us + css_total + layout_total + self.paint_us + self.pdf_emit_us;
         let total = self.total_us.max(stage_sum).max(1);
 
         let mut spans: Vec<Span> = Vec::new();

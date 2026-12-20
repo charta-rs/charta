@@ -156,7 +156,10 @@ pub(crate) fn build_block_tree(
     );
 
     BlockNode {
-        id: doc.element(start).and_then(|el| el.id()).map(ToString::to_string),
+        id: doc
+            .element(start)
+            .and_then(|el| el.id())
+            .map(ToString::to_string),
         tag: root_tag,
         style: root_style,
         is_hr: false,
@@ -285,8 +288,7 @@ fn collect_node(
                     container_tag,
                     out_children,
                 );
-                if let Some(replaced) =
-                    build_svg_node(doc, style_tree, node_id, next_href, tag_map)
+                if let Some(replaced) = build_svg_node(doc, style_tree, node_id, next_href, tag_map)
                 {
                     out_children.push(BlockChild::Replaced(replaced));
                 }
@@ -761,7 +763,8 @@ impl<'a> Paginator<'a> {
             let start_origin_y = self.pages[start_page].style.margin.top;
             let start_content_h = self.pages[start_page].style.content_height();
             for active in &saved_boxes {
-                let slice_height = Pt((start_content_h.raw() - active.slice_start_y.raw()).max(0.0));
+                let slice_height =
+                    Pt((start_content_h.raw() - active.slice_start_y.raw()).max(0.0));
                 let borders = Borders {
                     top: if active.is_continuation {
                         BorderSide::default()
@@ -1060,22 +1063,18 @@ impl<'a> Paginator<'a> {
             }
         }
 
-        let avail_border_box =
-            (container_width.raw() - style.margin.horizontal().raw()).max(1.0);
-        let mut border_box_w = if !is_root
-            && let Some(spec_w) = style.width.resolve(container_width)
-        {
-            let raw = match style.box_sizing {
-                BoxSizing::BorderBox => spec_w.raw(),
-                BoxSizing::ContentBox => spec_w.raw() + h_chrome,
+        let avail_border_box = (container_width.raw() - style.margin.horizontal().raw()).max(1.0);
+        let mut border_box_w =
+            if !is_root && let Some(spec_w) = style.width.resolve(container_width) {
+                let raw = match style.box_sizing {
+                    BoxSizing::BorderBox => spec_w.raw(),
+                    BoxSizing::ContentBox => spec_w.raw() + h_chrome,
+                };
+                raw.min(avail_border_box).max(1.0)
+            } else {
+                avail_border_box
             };
-            raw.min(avail_border_box).max(1.0)
-        } else {
-            avail_border_box
-        };
-        if !is_root
-            && let Some(max_w) = style.max_width.resolve(container_width)
-        {
+        if !is_root && let Some(max_w) = style.max_width.resolve(container_width) {
             let cap = match style.box_sizing {
                 BoxSizing::BorderBox => max_w.raw(),
                 BoxSizing::ContentBox => max_w.raw() + h_chrome,
@@ -1084,7 +1083,8 @@ impl<'a> Paginator<'a> {
         }
         let border_box_width = Pt(border_box_w);
         let border_box_x = if !is_root && style.margin_left_auto && style.margin_right_auto {
-            Pt(container_x.raw() + ((container_width.raw() - border_box_width.raw()).max(0.0)) * 0.5)
+            Pt(container_x.raw()
+                + ((container_width.raw() - border_box_width.raw()).max(0.0)) * 0.5)
         } else if !is_root && style.margin_left_auto {
             let right_edge = container_x.raw() + container_width.raw() - style.margin.right.raw();
             Pt((right_edge - border_box_width.raw()).max(container_x.raw()))
@@ -1336,22 +1336,26 @@ impl<'a> Paginator<'a> {
                         let margin_gap = self.peek_collapsed_margin(child_block.style.margin.top);
                         let this_h = self.measure_block_height(child_block, cur_w);
                         let next_margin = match next_sibling {
-                            BlockChild::Block(nb) => {
-                                collapse_margins(child_block.style.margin.bottom, nb.style.margin.top)
-                                    .raw()
-                            }
-                            BlockChild::FlexGrid(nf) => {
-                                collapse_margins(child_block.style.margin.bottom, nf.style.margin.top)
-                                    .raw()
-                            }
-                            BlockChild::Table(nt) => {
-                                collapse_margins(child_block.style.margin.bottom, nt.style.margin.top)
-                                    .raw()
-                            }
-                            BlockChild::Replaced(nr) => {
-                                collapse_margins(child_block.style.margin.bottom, nr.style.margin.top)
-                                    .raw()
-                            }
+                            BlockChild::Block(nb) => collapse_margins(
+                                child_block.style.margin.bottom,
+                                nb.style.margin.top,
+                            )
+                            .raw(),
+                            BlockChild::FlexGrid(nf) => collapse_margins(
+                                child_block.style.margin.bottom,
+                                nf.style.margin.top,
+                            )
+                            .raw(),
+                            BlockChild::Table(nt) => collapse_margins(
+                                child_block.style.margin.bottom,
+                                nt.style.margin.top,
+                            )
+                            .raw(),
+                            BlockChild::Replaced(nr) => collapse_margins(
+                                child_block.style.margin.bottom,
+                                nr.style.margin.top,
+                            )
+                            .raw(),
                             BlockChild::Inline { .. } | BlockChild::RunningElement { .. } => {
                                 child_block.style.margin.bottom.raw()
                             }
@@ -1542,7 +1546,12 @@ impl<'a> Paginator<'a> {
                 recorded_meta = true;
             }
 
-            self.place_lines(&lines[idx..idx + take], content_x, content_width, inline_tag);
+            self.place_lines(
+                &lines[idx..idx + take],
+                content_x,
+                content_width,
+                inline_tag,
+            );
             idx += take;
             if idx < lines.len() {
                 self.new_page()?;
@@ -1624,12 +1633,8 @@ impl<'a> Paginator<'a> {
                     if !first {
                         total += collapse_margins(prev_margin, tb.style.margin.top).raw();
                     }
-                    total += measure_table_height(
-                        tb,
-                        content_width,
-                        self.font_cx,
-                        &mut self.layout_cx,
-                    );
+                    total +=
+                        measure_table_height(tb, content_width, self.font_cx, &mut self.layout_cx);
                     prev_margin = tb.style.margin.bottom;
                     first = false;
                 }
@@ -1693,12 +1698,9 @@ impl<'a> Paginator<'a> {
                 self.font_cx,
                 &mut self.layout_cx,
             ),
-            Some(BlockChild::Table(tb)) => measure_table_min_start_height(
-                tb,
-                content_width,
-                self.font_cx,
-                &mut self.layout_cx,
-            ),
+            Some(BlockChild::Table(tb)) => {
+                measure_table_min_start_height(tb, content_width, self.font_cx, &mut self.layout_cx)
+            }
             Some(BlockChild::Replaced(rep)) => measure_replaced_height(rep, content_width),
             Some(BlockChild::RunningElement { .. }) | None => {
                 bw.bottom.raw() + style.padding.bottom.raw()
@@ -1846,9 +1848,8 @@ impl Stopwatch {
 pub(crate) fn measure_replaced_intrinsic_widths(replaced: &ReplacedNode) -> (f32, f32) {
     let style = &replaced.style;
     let bw = style.borders.widths();
-    let chrome = style.margin.horizontal().raw()
-        + bw.horizontal().raw()
-        + style.padding.horizontal().raw();
+    let chrome =
+        style.margin.horizontal().raw() + bw.horizontal().raw() + style.padding.horizontal().raw();
     let w = match &style.width {
         SizeValue::Length(pt) => match style.box_sizing {
             BoxSizing::BorderBox => pt.raw().max(0.0) + style.margin.horizontal().raw(),
@@ -1895,7 +1896,8 @@ pub(crate) fn layout_replaced_unpaginated(
     let bw = style.borders.widths();
     let avail_w = Pt((container_width.raw() - style.margin.horizontal().raw()).max(1.0));
     let (content_w, content_h) = resolve_replaced_content_size(replaced, avail_w, None);
-    let border_box_w = Pt(content_w.raw() + bw.horizontal().raw() + style.padding.horizontal().raw());
+    let border_box_w =
+        Pt(content_w.raw() + bw.horizontal().raw() + style.padding.horizontal().raw());
     let border_box_h = content_h.raw() + bw.vertical().raw() + style.padding.vertical().raw();
 
     let border_box_x = if style.margin_left_auto && style.margin_right_auto {

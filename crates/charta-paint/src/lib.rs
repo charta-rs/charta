@@ -178,11 +178,7 @@ fn emit_box_borders(
     {
         let side = borders.top;
         let bw = side.effective_width().raw();
-        if bw > 0.0
-            && side.color.a > 0
-            && rect.width.raw() > bw
-            && rect.height.raw() > bw
-        {
+        if bw > 0.0 && side.color.a > 0 && rect.width.raw() > bw && rect.height.raw() > bw {
             let half = bw * 0.5;
             let inset_rect = Rect {
                 x: Pt(rect.x.raw() + half),

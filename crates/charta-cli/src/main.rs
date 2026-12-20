@@ -8,13 +8,17 @@ use std::time::Instant;
 
 fn print_usage() {
     eprintln!(
-        "Usage: charta <input.html> [-o <output.pdf>] [--tagged | --pdf-ua] [--xmp] [--title <T>] [--lang <L>] [--author <A>] [--description <D>] [--profile] [--flamegraph <out.svg>] [--folded <out.folded>] [--runs <N>]"
+        "Usage: charta <input.html> [-o <output.pdf>] [--tagged | --pdf-ua] [--xmp] [--title <T>] [--lang <L>] [--author <A>] [--description <D>] [--profile] [--flamegraph <out.svg>] [--folded <out.folded>] [--runs <N>] [-V | --version]"
     );
 }
 
 #[allow(clippy::too_many_lines)]
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
+    if args.iter().any(|a| a == "-V" || a == "--version") {
+        println!("charta {}", env!("CARGO_PKG_VERSION"));
+        return ExitCode::SUCCESS;
+    }
     if args.is_empty() || args.iter().any(|a| a == "-h" || a == "--help") {
         print_usage();
         return ExitCode::SUCCESS;
@@ -188,11 +192,17 @@ fn main() -> ExitCode {
     if let Some(svg_path) = flamegraph_path {
         let title = format!(
             "Charta Flamegraph — {}",
-            input.file_name().and_then(|s| s.to_str()).unwrap_or("document")
+            input
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("document")
         );
         let svg = last_profile.to_flamegraph_svg(&title);
         if let Err(err) = fs::write(&svg_path, svg) {
-            eprintln!("error: failed to write flamegraph {}: {err}", svg_path.display());
+            eprintln!(
+                "error: failed to write flamegraph {}: {err}",
+                svg_path.display()
+            );
             return ExitCode::FAILURE;
         }
         eprintln!("charta: wrote flamegraph {}", svg_path.display());
@@ -200,7 +210,10 @@ fn main() -> ExitCode {
 
     if let Some(folded) = folded_path {
         if let Err(err) = fs::write(&folded, last_profile.to_folded_stacks()) {
-            eprintln!("error: failed to write folded stacks {}: {err}", folded.display());
+            eprintln!(
+                "error: failed to write folded stacks {}: {err}",
+                folded.display()
+            );
             return ExitCode::FAILURE;
         }
     }

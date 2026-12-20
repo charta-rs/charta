@@ -1,0 +1,353 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Build & validate all release artifacts without publishing"
+        required: true
+        type: boolean
+        default: true
+      tag:
+        description: "Tag to validate in dry-run mode (e.g. v0.1.0)"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  preflight:
+    name: Release Preflight
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      is_dry_run: ${{ steps.meta.outputs.is_dry_run }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Resolve tag & validate release metadata
+        id: meta
+        shell: bash
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            DRY_RUN="${{ inputs.dry_run }}"
+            TAG="${{ inputs.tag }}"
+          else
+            DRY_RUN="false"
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          if [[ -n "$TAG" ]]; then
+            python scripts/check_release.py --tag "$TAG" --verify-packaging
+          else
+            python scripts/check_release.py --verify-packaging
+            TAG="v$(python -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["workspace"]["package"]["version"])')"
+          fi
+          VERSION="${TAG#v}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "is_dry_run=$DRY_RUN" >> "$GITHUB_OUTPUT"
+
+  cli-binaries:
+    name: CLI (${{ matrix.target }})
+    needs: preflight
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+            archive: tar.gz
+            bin: charta
+            native_smoke: true
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+            archive: tar.gz
+            bin: charta
+            native_smoke: true
+          - target: x86_64-apple-darwin
+            os: macos-latest
+            archive: tar.gz
+            bin: charta
+            native_smoke: false
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            archive: tar.gz
+            bin: charta
+            native_smoke: true
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            archive: zip
+            bin: charta.exe
+            native_smoke: true
+          - target: aarch64-pc-windows-msvc
+            os: windows-latest
+            archive: zip
+            bin: charta.exe
+            native_smoke: false
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+      - name: Build charta-cli (${{ matrix.target }})
+        run: cargo build --release -p charta-cli --target ${{ matrix.target }}
+      - name: Smoke test binary
+        if: matrix.native_smoke
+        shell: bash
+        run: target/${{ matrix.target }}/release/${{ matrix.bin }} --version
+      - name: Package archive (tar.gz)
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        run: |
+          NAME="charta-${{ needs.preflight.outputs.tag }}-${{ matrix.target }}"
+          mkdir -p "dist/${NAME}"
+          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/${NAME}/"
+          cp README.md LICENSE-MIT LICENSE-APACHE "dist/${NAME}/"
+          tar -C dist -czf "dist/${NAME}.tar.gz" "${NAME}"
+      - name: Package archive (zip)
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          $name = "charta-${{ needs.preflight.outputs.tag }}-${{ matrix.target }}"
+          New-Item -ItemType Directory -Force -Path "dist/$name" | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/${{ matrix.bin }}" "dist/$name/"
+          Copy-Item README.md, LICENSE-MIT, LICENSE-APACHE "dist/$name/"
+          Compress-Archive -Path "dist/$name/*" -DestinationPath "dist/$name.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cli-${{ matrix.target }}
+          path: |
+            dist/*.tar.gz
+            dist/*.zip
+
+  python-wheels:
+    name: Python Wheel (${{ matrix.label }})
+    needs: preflight
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: linux-x86_64
+            os: ubuntu-latest
+            target: x86_64
+            manylinux: auto
+          - label: linux-aarch64
+            os: ubuntu-24.04-arm
+            target: aarch64
+            manylinux: auto
+          - label: musllinux-x86_64
+            os: ubuntu-latest
+            target: x86_64
+            manylinux: musllinux_1_2
+          - label: musllinux-aarch64
+            os: ubuntu-24.04-arm
+            target: aarch64
+            manylinux: musllinux_1_2
+          - label: macos-x86_64
+            os: macos-latest
+            target: x86_64
+            manylinux: ""
+          - label: macos-aarch64
+            os: macos-latest
+            target: aarch64
+            manylinux: ""
+          - label: windows-x64
+            os: windows-latest
+            target: x64
+            manylinux: ""
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build wheel
+        uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.target }}
+          args: --release --out dist
+          manylinux: ${{ matrix.manylinux }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheel-${{ matrix.label }}
+          path: dist/*.whl
+
+  python-sdist:
+    name: Python sdist
+    needs: preflight
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build sdist
+        uses: PyO3/maturin-action@v1
+        with:
+          command: sdist
+          args: --out dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: python-sdist
+          path: dist/*.tar.gz
+
+  publish-pypi:
+    name: Publish to PyPI
+    needs: [preflight, python-wheels, python-sdist]
+    if: needs.preflight.outputs.is_dry_run == 'false'
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/charta
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: wheel-*
+          merge-multiple: true
+          path: dist
+      - uses: actions/download-artifact@v4
+        with:
+          name: python-sdist
+          path: dist
+      - name: Publish wheels and sdist to PyPI (Trusted Publishing)
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist
+
+  wasm-npm:
+    name: WASM & npm Package
+    needs: preflight
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install fonts for wasmtime check
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends fonts-dejavu-core
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/charta-wasm
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          registry-url: "https://registry.npmjs.org"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install wasm-pack
+        run: curl https://rustwasm.github.io/wasm-pack/installer/init.sh -sSf | sh
+      - name: Build multi-target wasm-pack bundles (web, bundler, nodejs)
+        run: |
+          wasm-pack build crates/charta-wasm --target web --release --out-dir pkg-web
+          wasm-pack build crates/charta-wasm --target bundler --release --out-dir pkg-bundler
+          wasm-pack build crates/charta-wasm --target nodejs --release --out-dir pkg-nodejs
+          python scripts/build_npm_package.py \
+            --web crates/charta-wasm/pkg-web \
+            --bundler crates/charta-wasm/pkg-bundler \
+            --nodejs crates/charta-wasm/pkg-nodejs \
+            --out dist/npm
+          mkdir -p dist/release
+          npm pack ./dist/npm --pack-destination dist/release
+      - name: Build & verify standalone zero-import raw-abi WASM
+        run: |
+          cargo build --manifest-path crates/charta-wasm/Cargo.toml --target wasm32-unknown-unknown --release --no-default-features --features raw-abi
+          pip install --no-cache-dir wasmtime
+          python crates/charta-wasm/tests/verify_wasm.py
+          cp crates/charta-wasm/target/wasm32-unknown-unknown/release/charta_wasm.wasm \
+             "dist/release/charta-wasm-${{ needs.preflight.outputs.tag }}-raw-abi.wasm"
+      - name: Publish npm package
+        if: needs.preflight.outputs.is_dry_run == 'false'
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: npm publish ./dist/npm --provenance --access public
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wasm-release-assets
+          path: dist/release/*
+
+  publish-crates:
+    name: Publish to crates.io
+    needs: preflight
+    runs-on: ubuntu-latest
+    environment:
+      name: crates-io
+      url: https://crates.io/crates/charta
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Dry-run package check for all 7 crates
+        if: needs.preflight.outputs.is_dry_run == 'true'
+        run: |
+          cargo package --workspace --no-verify
+          cargo publish --dry-run -p charta-dom
+      - name: Publish 7 crates in topological order
+        if: needs.preflight.outputs.is_dry_run == 'false'
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          for crate in charta-dom charta-css charta-layout charta-paint charta-pdf charta charta-cli; do
+            echo "::group::Publishing $crate"
+            cargo publish -p "$crate"
+            echo "::endgroup::"
+            if [[ "$crate" != "charta-cli" ]]; then
+              sleep 25
+            fi
+          done
+
+  github-release:
+    name: Create GitHub Release
+    needs: [preflight, cli-binaries, wasm-npm]
+    if: needs.preflight.outputs.is_dry_run == 'false'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: cli-*
+          merge-multiple: true
+          path: release-assets
+      - uses: actions/download-artifact@v4
+        with:
+          name: wasm-release-assets
+          path: release-assets
+      - name: Generate SHA256SUMS.txt
+        working-directory: release-assets
+        run: sha256sum * > SHA256SUMS.txt
+      - name: Extract changelog notes for ${{ needs.preflight.outputs.version }}
+        id: notes
+        run: |
+          python3 - <<'PY'
+          import pathlib, re
+          version = "${{ needs.preflight.outputs.version }}"
+          text = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8")
+          m = re.search(rf"^## \[{re.escape(version)}\].*?\n(.*?)(?=^## \[|\Z)", text, re.S | re.M)
+          body = m.group(1).strip() if m else f"Release v{version}"
+          pathlib.Path("release_notes.md").write_text(body + "\n", encoding="utf-8")
+          PY
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.preflight.outputs.tag }}
+          name: Charta ${{ needs.preflight.outputs.tag }}
+          body_path: release_notes.md
+          files: release-assets/*

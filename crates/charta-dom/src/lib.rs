@@ -395,8 +395,10 @@ impl Document {
     /// Returns the first `<body>` element in the document, if present.
     #[must_use]
     pub fn body(&self) -> Option<NodeId> {
-        self.descendants(self.root())
-            .find(|&id| self.element(id).is_some_and(|el| el.tag.eq_ignore_ascii_case("body")))
+        self.descendants(self.root()).find(|&id| {
+            self.element(id)
+                .is_some_and(|el| el.tag.eq_ignore_ascii_case("body"))
+        })
     }
 
     /// Concatenates all descendant text node contents beneath `root`.

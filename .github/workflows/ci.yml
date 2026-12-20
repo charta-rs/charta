@@ -1,0 +1,166 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  preflight:
+    name: Preflight & Formatting
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Release metadata & version consistency check
+        run: python scripts/check_release.py
+      - name: Check Rust formatting (workspace, wasm, py)
+        run: |
+          cargo fmt --all -- --check
+          cargo fmt --manifest-path crates/charta-wasm/Cargo.toml -- --check
+          cargo fmt --manifest-path crates/charta-py/Cargo.toml -- --check
+
+  rust:
+    name: Rust (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - name: Pedantic Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Workspace tests
+        run: cargo test --workspace
+      - name: Feature-gate combinations
+        run: |
+          cargo check -p charta --no-default-features
+          cargo check -p charta --no-default-features --features parallel
+          cargo check -p charta --no-default-features --features system-fonts
+      - name: Verify crates.io package archives
+        if: runner.os == 'Linux'
+        run: |
+          python3 scripts/check_release.py --verify-packaging
+          cargo run -p charta-cli -- --version
+
+  wasm:
+    name: WebAssembly (wasm32 + wasmtime)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install test TrueType font for wasmtime verification
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends fonts-dejavu-core
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/charta-wasm
+      - name: Clippy on wasm32 (js and raw-abi)
+        run: |
+          cargo clippy --manifest-path crates/charta-wasm/Cargo.toml --target wasm32-unknown-unknown -- -D warnings
+          cargo clippy --manifest-path crates/charta-wasm/Cargo.toml --target wasm32-unknown-unknown --no-default-features --features raw-abi -- -D warnings
+      - name: Host unit tests for charta-wasm
+        run: cargo test --manifest-path crates/charta-wasm/Cargo.toml
+      - name: Build release wasm32 binaries (js and raw-abi)
+        run: |
+          cargo build --manifest-path crates/charta-wasm/Cargo.toml --target wasm32-unknown-unknown --release
+          cargo build --manifest-path crates/charta-wasm/Cargo.toml --target wasm32-unknown-unknown --release --no-default-features --features raw-abi
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Execute raw-abi WASM in wasmtime & check determinism
+        run: |
+          pip install --no-cache-dir wasmtime
+          python crates/charta-wasm/tests/verify_wasm.py
+      - name: Verify wasm-pack web build
+        run: |
+          curl https://rustwasm.github.io/wasm-pack/installer/init.sh -sSf | sh
+          wasm-pack build crates/charta-wasm --target web --release --out-dir pkg-ci
+
+  python:
+    name: Python Wheel (${{ matrix.os }} / py${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            python: "3.9"
+          - os: ubuntu-latest
+            python: "3.12"
+          - os: ubuntu-latest
+            python: "3.13"
+          - os: macos-latest
+            python: "3.12"
+          - os: windows-latest
+            python: "3.12"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/charta-py
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Build abi3 wheel & run pytest
+        run: |
+          python -m pip install --upgrade pip maturin pytest
+          maturin build --release --out target/wheels
+          python -m pip install --force-reinstall target/wheels/*.whl
+          pytest -v python/tests
+
+  regression:
+    name: Corpus Determinism, PDF/UA-1 & Previews
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install fonts
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends fonts-dejavu-core
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build release CLI
+        run: cargo build --release -p charta-cli
+      - name: Run determinism, PDF/UA-1, and raster preview checks
+        run: |
+          pip install --no-cache-dir pypdfium2 pillow
+          python benchmarks/bench.py --engine charta --runs 2 --check-determinism --rasterize --json-report benchmarks/out/standard.json
+          python benchmarks/bench.py --engine charta --runs 2 --check-determinism --pdf-ua --json-report benchmarks/out/pdf-ua.json
+      - name: Upload regression report & rasterized previews
+        uses: actions/upload-artifact@v4
+        with:
+          name: corpus-regression-report
+          path: |
+            benchmarks/out/*.json
+            benchmarks/out/previews/*.png
+          retention-days: 14
