@@ -193,8 +193,6 @@ jobs:
     name: Python Wheel (musllinux-${{ matrix.arch }})
     needs: preflight
     runs-on: ${{ matrix.os }}
-    container:
-      image: quay.io/pypa/musllinux_1_2_${{ matrix.arch }}
     strategy:
       fail-fast: false
       matrix:
@@ -205,16 +203,16 @@ jobs:
             os: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v4
-      - name: Install Alpine fontconfig & Rust toolchain
+      - name: Build musllinux_1_2 abi3 wheel in Alpine container
         run: |
-          apk add --no-cache fontconfig-dev pkgconf curl
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-      - name: Build musllinux_1_2 abi3 wheel
-        run: |
-          PYBIN="$(echo /opt/python/cp312-*/bin | awk '{print $1}')"
-          "$PYBIN/pip" install --no-cache-dir maturin
-          "$PYBIN/maturin" build --release --compatibility musllinux_1_2 -i "$PYBIN/python" --out dist
+          docker run --rm -v "$PWD:/io" -w /io "quay.io/pypa/musllinux_1_2_${{ matrix.arch }}" sh -eu -c '
+            apk add --no-cache fontconfig-dev pkgconf curl
+            curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+            export PATH="$HOME/.cargo/bin:$PATH"
+            for d in /opt/python/cp312-*/bin; do PYBIN="$d"; break; done
+            "$PYBIN/pip" install --no-cache-dir maturin
+            "$PYBIN/maturin" build --release --compatibility musllinux_1_2 -i "$PYBIN/python" --out dist
+          '
       - uses: actions/upload-artifact@v4
         with:
           name: wheel-musllinux-${{ matrix.arch }}
