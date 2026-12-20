@@ -10,6 +10,7 @@ pub mod parser;
 pub mod selector;
 pub mod values;
 mod vars;
+pub mod visual;
 
 use std::sync::{Arc, OnceLock};
 
@@ -24,11 +25,24 @@ pub use parser::{
     Declaration, FontFaceRule, FontFaceSrc, MarginBoxRule, PagePseudo, PageRule, PageSelector,
     Property, StyleRule, Stylesheet, parse_inline_declarations, parse_stylesheet,
 };
-pub use selector::{Combinator, CompoundSelector, Selector, Specificity, parse_selector_list};
+pub use selector::{
+    Combinator, CompoundSelector, PseudoElement, Selector, Specificity, parse_selector_list,
+};
 pub use values::{
     BorderRadiusLengths, BoxLengths, ColorValue, FlexShorthand, FontSizeValue, GapLengths, Length,
     LineHeightValue, MarginBoxLengths, MarginLength, RawGridTrackBreadth, RawGridTrackEntry,
     RawGridTrackSize, SizeLength,
+};
+pub use visual::{
+    BackgroundImage, BackgroundPosition, BackgroundRepeat, BackgroundSize, BoxShadow,
+    GradientDirection, GradientStop, HorizontalSide, LengthOrPercent, ListStyleImage,
+    ListStylePosition, ListStyleShorthand, ListStyleType, Overflow, OverflowWrap, RadialShape,
+    RadialSize, RawBackgroundImage, RawBackgroundPosition, RawBackgroundShorthand,
+    RawBackgroundSize, RawBoxShadow, RawGradientStop, RawRadialSize, RawTextDecoration,
+    RawTextDecorationThickness, RawTransformOp, RawTransformOrigin, TextDecoration,
+    TextDecorationLine, TextDecorationStyle, TextDecorationThickness, TextIndent, TransformOp,
+    TransformOrigin, VerticalSide, Visibility, WhiteSpace, WordBreak, compute_transform_matrix,
+    is_identity_affine, mul_affine,
 };
 
 /// Error returned when a CSS selector or value token stream cannot be parsed.
@@ -378,6 +392,7 @@ pub enum TextTransform {
     None,
     Uppercase,
     Lowercase,
+    Capitalize,
 }
 
 /// Resolved CSS math size expression (with `em`/`rem` already folded to points;
@@ -928,6 +943,17 @@ pub struct ComputedStyle {
     pub aspect_ratio: Option<f32>,
     pub color: Color,
     pub background_color: Color,
+    pub background_images: Vec<BackgroundImage>,
+    pub background_size: BackgroundSize,
+    pub background_position: BackgroundPosition,
+    pub background_repeat: BackgroundRepeat,
+    pub box_shadows: Vec<BoxShadow>,
+    pub opacity: f32,
+    pub visibility: Visibility,
+    pub overflow_x: Overflow,
+    pub overflow_y: Overflow,
+    pub transform: Vec<TransformOp>,
+    pub transform_origin: TransformOrigin,
     pub font_family: Arc<[String]>,
     pub font_size: Pt,
     pub font_weight: u16,
@@ -936,6 +962,14 @@ pub struct ComputedStyle {
     pub letter_spacing: Pt,
     pub text_align: TextAlign,
     pub text_transform: TextTransform,
+    pub text_decoration: TextDecoration,
+    pub white_space: WhiteSpace,
+    pub overflow_wrap: OverflowWrap,
+    pub word_break: WordBreak,
+    pub text_indent: TextIndent,
+    pub list_style_type: ListStyleType,
+    pub list_style_position: ListStylePosition,
+    pub list_style_image: ListStyleImage,
     pub vertical_align: VerticalAlign,
     pub margin: Edges,
     pub margin_top_auto: bool,
@@ -1003,6 +1037,17 @@ impl Default for ComputedStyle {
             aspect_ratio: None,
             color: Color::BLACK,
             background_color: Color::TRANSPARENT,
+            background_images: Vec::new(),
+            background_size: BackgroundSize::Auto,
+            background_position: BackgroundPosition::default(),
+            background_repeat: BackgroundRepeat::Repeat,
+            box_shadows: Vec::new(),
+            opacity: 1.0,
+            visibility: Visibility::Visible,
+            overflow_x: Overflow::Visible,
+            overflow_y: Overflow::Visible,
+            transform: Vec::new(),
+            transform_origin: TransformOrigin::default(),
             font_family: default_font_family(),
             font_size: Pt(12.0),
             font_weight: 400,
@@ -1011,6 +1056,14 @@ impl Default for ComputedStyle {
             letter_spacing: Pt::ZERO,
             text_align: TextAlign::Left,
             text_transform: TextTransform::None,
+            text_decoration: TextDecoration::default(),
+            white_space: WhiteSpace::Normal,
+            overflow_wrap: OverflowWrap::Normal,
+            word_break: WordBreak::Normal,
+            text_indent: TextIndent::default(),
+            list_style_type: ListStyleType::Disc,
+            list_style_position: ListStylePosition::Outside,
+            list_style_image: ListStyleImage::None,
             vertical_align: VerticalAlign::Baseline,
             margin: Edges::default(),
             margin_top_auto: false,

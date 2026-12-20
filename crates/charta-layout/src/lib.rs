@@ -23,7 +23,11 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use charta_css::{Borders, Color, CornerRadii, PageStyle, Pt, StyleTree};
+use charta_css::{
+    BackgroundPosition, BackgroundRepeat, BackgroundSize, Borders, BoxShadow, Color, CornerRadii,
+    GradientDirection, GradientStop, PageStyle, Pt, RadialShape, RadialSize, StyleTree,
+    TextDecorationStyle,
+};
 use charta_dom::Document;
 use parley::fontique::{Blob, Collection, CollectionOptions, FamilyId, GenericFamily, SourceCache};
 use thiserror::Error;
@@ -357,6 +361,32 @@ pub struct ShapedGlyph {
     pub text_range: Range<usize>,
 }
 
+/// One resolved text decoration line (underline, overline, or line-through) attached to a glyph run.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RunDecorationLine {
+    pub style: TextDecorationStyle,
+    pub color: Color,
+    /// Stroke thickness in PDF points.
+    pub thickness: Pt,
+    /// Vertical center offset from the run's baseline in PDF points (Y-down: positive = below baseline).
+    pub y_offset: Pt,
+}
+
+/// Resolved text-decoration lines drawn across a [`ShapedGlyphRun`].
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct RunDecorations {
+    pub underline: Option<RunDecorationLine>,
+    pub overline: Option<RunDecorationLine>,
+    pub line_through: Option<RunDecorationLine>,
+}
+
+impl RunDecorations {
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.underline.is_none() && self.overline.is_none() && self.line_through.is_none()
+    }
+}
+
 /// A contiguous run of shaped glyphs sharing one font, size, color, and baseline.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ShapedGlyphRun {
@@ -373,6 +403,10 @@ pub struct ShapedGlyphRun {
     pub text: String,
     /// Positioned glyphs in visual paint order.
     pub glyphs: Vec<ShapedGlyph>,
+    /// Resolved text-decoration lines (underline, overline, line-through) for this run.
+    pub decorations: RunDecorations,
+    /// Whether this run is visually painted (`false` for `visibility: hidden` while preserving advance/layout).
+    pub visible: bool,
     /// Optional `<a href="...">` target covering this glyph run.
     pub link_href: Option<String>,
     /// Optional logical structure element owning this glyph run (for Tagged PDF / PDF/UA).
@@ -389,14 +423,48 @@ pub struct ShapedLine {
     pub runs: Vec<ShapedGlyphRun>,
 }
 
+/// A resolved CSS `background-image` layer ready for painting.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ResolvedBackgroundLayer {
+    LinearGradient {
+        direction: GradientDirection,
+        stops: Vec<GradientStop>,
+        repeating: bool,
+    },
+    RadialGradient {
+        shape: RadialShape,
+        size: RadialSize,
+        position: BackgroundPosition,
+        stops: Vec<GradientStop>,
+        repeating: bool,
+    },
+    ConicGradient {
+        from_angle: f32,
+        position: BackgroundPosition,
+        stops: Vec<GradientStop>,
+        repeating: bool,
+    },
+    Image {
+        source: ImageSource,
+        natural_width: Pt,
+        natural_height: Pt,
+        size: BackgroundSize,
+        position: BackgroundPosition,
+        repeat: BackgroundRepeat,
+    },
+}
+
 /// Content rendered inside a laid-out [`Fragment`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum FragmentKind {
-    /// A box background fill and/or CSS borders (already sliced across page breaks).
+    /// A box background fill, background image/gradient layers, CSS borders, and box shadows
+    /// (already sliced across page breaks).
     Box {
         background: Color,
+        background_layers: Vec<ResolvedBackgroundLayer>,
         borders: Borders,
         border_radius: CornerRadii,
+        box_shadows: Vec<BoxShadow>,
     },
     /// A shaped line of text composed of zero or more [`ShapedGlyphRun`]s.
     TextLine {
@@ -408,6 +476,18 @@ pub enum FragmentKind {
         source: ImageSource,
         clip_rect: Option<Rect>,
     },
+    /// Pushes a rectangular or rounded-rectangle clipping region (`fragment.rect` + `radii`).
+    PushClip { radii: CornerRadii },
+    /// Pops the most recently pushed clipping region.
+    PopClip,
+    /// Pushes an isolated opacity group (`0.0..=1.0`).
+    PushOpacity(f32),
+    /// Pops the most recently pushed opacity group.
+    PopOpacity,
+    /// Pushes a 2D affine transformation matrix `[a, b, c, d, tx, ty]` in PDF points.
+    PushTransform([f32; 6]),
+    /// Pops the most recently pushed transformation matrix.
+    PopTransform,
 }
 
 /// A single positioned fragment placed onto a specific page.
@@ -1591,5 +1671,223 @@ mod tests {
         assert_eq!(layout.bookmarks[2].title, "Pagination Engine");
         assert_eq!(layout.bookmarks[2].level, 3);
         assert_eq!(layout.bookmarks[2].page_index, 1);
+    }
+
+    #[test]
+    fn typography_white_space_overflow_wrap_word_break_text_indent_and_decorations() {
+        let html = r#"
+            <style>
+              @page { size: 200pt 400pt; margin: 20pt; }
+              body { margin: 0; font-size: 10pt; line-height: 1.4; }
+              .nowrap { white-space: nowrap; }
+              .preline { white-space: pre-line; }
+              .wrapword { width: 80pt; overflow-wrap: break-word; }
+              .breakall { width: 80pt; word-break: break-all; }
+              .indented { width: 140pt; text-indent: 24pt; }
+              .dec { text-decoration: underline #dc2626; }
+              .dec .inner { color: #2563eb; text-decoration: line-through; }
+            </style>
+            <p class="nowrap">A very long single line of text that must not wrap despite exceeding container width</p>
+            <p class="preline">Alpha
+Beta</p>
+            <p class="wrapword">SupercalifragilisticexpialidociousToken</p>
+            <p class="breakall">AnotherExtremelyLongUnbrokenIdentifier</p>
+            <p class="indented">First line starts indented while the second wrapped line returns to the left edge.</p>
+            <p class="dec">Underlined <span class="inner">and struck</span></p>
+        "#;
+
+        let layout = layout_html(html, 5).unwrap();
+        assert_eq!(layout.pages.len(), 1);
+        let lines: Vec<&Fragment> = layout.pages[0]
+            .fragments
+            .iter()
+            .filter(|f| matches!(f.kind, FragmentKind::TextLine { .. }))
+            .collect();
+
+        // 1. `white-space: nowrap` keeps the whole sentence on 1 line.
+        let nowrap_lines: Vec<_> = lines
+            .iter()
+            .filter(|f| match &f.kind {
+                FragmentKind::TextLine { runs, .. } => {
+                    let s: String = runs.iter().map(|r| r.text.as_str()).collect();
+                    s.contains("A very long") || s.contains("container width")
+                }
+                _ => false,
+            })
+            .collect();
+        assert_eq!(nowrap_lines.len(), 1, "nowrap must stay on 1 line");
+
+        // 2. `white-space: pre-line` preserves the newline between Alpha and Beta.
+        let alpha_y = find_text_rect(&layout.pages[0], "Alpha").unwrap().y.raw();
+        let beta_y = find_text_rect(&layout.pages[0], "Beta").unwrap().y.raw();
+        assert!(beta_y > alpha_y + 5.0, "pre-line must break on newline");
+
+        // 3. `overflow-wrap: break-word` and `word-break: break-all` split unbroken words.
+        let full_text = page_text(&layout.pages[0]);
+        assert!(
+            !full_text.contains("SupercalifragilisticexpialidociousToken"),
+            "overflow-wrap: break-word must break unbroken word across lines:\n{full_text}"
+        );
+        assert!(
+            full_text
+                .replace('\n', "")
+                .contains("SupercalifragilisticexpialidociousToken"),
+            "all characters of wrapped word must be preserved:\n{full_text}"
+        );
+        assert!(
+            !full_text.contains("AnotherExtremelyLongUnbrokenIdentifier"),
+            "word-break: break-all must break unbroken word across lines:\n{full_text}"
+        );
+        assert!(
+            full_text
+                .replace('\n', "")
+                .contains("AnotherExtremelyLongUnbrokenIdentifier"),
+            "all characters of break-all word must be preserved:\n{full_text}"
+        );
+
+        // 4. `text-indent: 24pt` indents first line only.
+        let first_indented = lines
+            .iter()
+            .find_map(|f| match &f.kind {
+                FragmentKind::TextLine { runs, .. }
+                    if runs.iter().any(|r| r.text.contains("First line")) =>
+                {
+                    Some(runs[0].x_offset.raw())
+                }
+                _ => None,
+            })
+            .unwrap();
+        assert!(
+            first_indented >= 23.0,
+            "expected first line x_offset >= 24pt, got {first_indented}"
+        );
+
+        // 5. Propagating `text-decoration`: inner span keeps ancestor red underline + own blue line-through!
+        let inner_run = layout.pages[0]
+            .fragments
+            .iter()
+            .find_map(|f| match &f.kind {
+                FragmentKind::TextLine { runs, .. } => {
+                    runs.iter().find(|r| r.text.contains("and struck"))
+                }
+                _ => None,
+            })
+            .expect("expected inner decorated run");
+        let ul = inner_run
+            .decorations
+            .underline
+            .expect("expected propagated underline");
+        assert_eq!(ul.color, Color::rgb(220, 38, 38));
+        let lt = inner_run
+            .decorations
+            .line_through
+            .expect("expected own line-through");
+        assert_eq!(lt.color, Color::rgb(37, 99, 235));
+    }
+
+    #[test]
+    fn lists_pseudo_elements_visibility_overflow_opacity_and_transforms() {
+        let html = r#"
+            <style>
+              @page { size: 300pt 400pt; margin: 20pt; }
+              body { margin: 0; font-size: 10pt; line-height: 1.4; counter-reset: item; }
+              .counted { counter-increment: item; }
+              .counted::before { content: counter(item) ". [" attr(data-k) "] "; }
+              .counted::after { content: " (end)"; }
+              .clipped { height: 24pt; overflow: hidden; border: 1pt solid #000; }
+              .ghost { visibility: hidden; height: 20pt; }
+              .ghost .peek { visibility: visible; }
+              .fx { opacity: 0.5; transform: rotate(10deg); background: #eee; padding: 4pt; }
+              ol.alpha { list-style-type: lower-alpha; list-style-position: outside; }
+              ul.none { list-style-type: none; }
+            </style>
+            <div class="counted" data-k="A">First</div>
+            <div class="counted" data-k="B">Second</div>
+            <div class="clipped"><p>Line 1<br>Line 2<br>Line 3<br>Line 4</p></div>
+            <div class="ghost">Hidden text <span class="peek">Visible text</span></div>
+            <div class="after-ghost">After ghost</div>
+            <div class="fx">Transformed card</div>
+            <ol class="alpha" start="3"><li>Item C</li><li value="5">Item E</li></ol>
+            <ul class="none"><li>Plain</li></ul>
+        "#;
+
+        let layout = layout_html(html, 5).unwrap();
+        assert_eq!(layout.pages.len(), 1);
+        let page = &layout.pages[0];
+        let text = page_text(page);
+
+        // `::before` with counters + `attr()`, and `::after`
+        assert!(text.contains("1. [A] First (end)"), "got:\n{text}");
+        assert!(text.contains("2. [B] Second (end)"), "got:\n{text}");
+
+        // Ordered list with `start="3"`, `lower-alpha`, and `<li value="5">` -> `c.` and `e.`
+        assert!(
+            text.contains("c."),
+            "expected lower-alpha marker c. in:\n{text}"
+        );
+        assert!(
+            text.contains("e."),
+            "expected lower-alpha marker e. in:\n{text}"
+        );
+
+        // `overflow: hidden` + `height: 24pt` emits PushClip/PopClip and clamps box height
+        let clip_push = page
+            .fragments
+            .iter()
+            .filter(|f| matches!(f.kind, FragmentKind::PushClip { .. }))
+            .count();
+        let clip_pop = page
+            .fragments
+            .iter()
+            .filter(|f| matches!(f.kind, FragmentKind::PopClip))
+            .count();
+        assert_eq!(clip_push, clip_pop);
+        assert!(clip_push >= 1);
+
+        // `visibility: hidden` hides parent run while keeping child `visibility: visible` visible
+        let mut saw_hidden = false;
+        let mut saw_visible_child = false;
+        for frag in &page.fragments {
+            if let FragmentKind::TextLine { runs, .. } = &frag.kind {
+                for run in runs {
+                    if run.text.contains("Hidden text") {
+                        assert!(!run.visible, "hidden text must have visible=false");
+                        saw_hidden = true;
+                    }
+                    if run.text.contains("Visible text") {
+                        assert!(run.visible, "visible child must have visible=true");
+                        saw_visible_child = true;
+                    }
+                }
+            }
+        }
+        assert!(saw_hidden && saw_visible_child);
+
+        // Balanced `PushOpacity`/`PopOpacity` and `PushTransform`/`PopTransform`
+        let op_push = page
+            .fragments
+            .iter()
+            .filter(|f| matches!(f.kind, FragmentKind::PushOpacity(_)))
+            .count();
+        let op_pop = page
+            .fragments
+            .iter()
+            .filter(|f| matches!(f.kind, FragmentKind::PopOpacity))
+            .count();
+        assert_eq!(op_push, op_pop);
+        assert_eq!(op_push, 1);
+
+        let tf_push = page
+            .fragments
+            .iter()
+            .filter(|f| matches!(f.kind, FragmentKind::PushTransform(_)))
+            .count();
+        let tf_pop = page
+            .fragments
+            .iter()
+            .filter(|f| matches!(f.kind, FragmentKind::PopTransform))
+            .count();
+        assert_eq!(tf_push, tf_pop);
+        assert_eq!(tf_push, 1);
     }
 }

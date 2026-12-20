@@ -5,6 +5,18 @@ All notable changes to Charta are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **Everyday CSS & Typography (Milestone 11):**
+  - `text-decoration` shorthand and longhands (`text-decoration-line`, `text-decoration-style` including `solid`/`double`/`dashed`/`dotted`/`wavy`, `text-decoration-color`, `text-decoration-thickness`) with CSS ancestor-color propagation and font-metrics positioning (`<u>`/`<ins>`/`<s>`/`<del>` UA defaults).
+  - `white-space` (`normal`, `nowrap`, `pre`, `pre-wrap`, `pre-line`, `break-spaces`), `overflow-wrap`/`word-wrap` (`normal`, `break-word`, `anywhere`), `word-break` (`normal`, `break-all`, `keep-all`), `text-transform: capitalize`, and `text-indent` (lengths, percentages, `calc()`, negative hanging indents) wired natively into `parley`.
+  - `overflow: hidden | clip` rounded-corner padding-box clipping, `opacity` isolated transparency groups (block + inline + pagination-safe), and `visibility: hidden | collapse` (preserving layout space while honoring descendant `visibility: visible` overrides).
+  - `::before` and `::after` pseudo-elements (including legacy `:before`/`:after`, inline and block display modes, `attr()`, `var()`, and scoped CSS document counters via `counter-reset`/`counter-increment`/`counter()`).
+  - Full `list-style` / `list-style-type` (`disc`, `circle`, `square`, `decimal`, `decimal-leading-zero`, `lower-roman`, `upper-roman`, `lower-alpha`, `upper-alpha`, custom strings, `none`), `list-style-position` (`outside` hanging gutter & `inside`), `list-style-image` (`url()`), and HTML `<ol start reversed type>` / `<li value>` attributes with synchronized PDF/UA `ListNumbering`.
+  - Multi-layer `background-image` (`linear-gradient`, `repeating-linear-gradient`, `radial-gradient`, `repeating-radial-gradient`, `conic-gradient`, `url()`), `background-size`, `background-position`, `background-repeat`, and full `background` shorthand rendered via native PDF shadings and clipped image tiling.
+  - Pure-vector outset and inset `box-shadow` (crisp and multi-shell blurred with rounded corners and even-odd cutout clipping) and 2D `transform` (`translate`, `scale`, `rotate`, `skew`, `matrix`) + `transform-origin` across blocks, flex/grid, tables, and replaced media.
+
 ## [0.1.1] - 2026-12-20
 
 ### Documentation & Release Engineering

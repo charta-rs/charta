@@ -15,6 +15,7 @@ use charta_css::{
     GridTrackBreadth as CssGridTrackBreadth, GridTrackEntry as CssGridTrackEntry,
     GridTrackSize as CssGridTrackSize, JustifyContent as CssJustifyContent,
     JustifyItems as CssJustifyItems, JustifySelf as CssJustifySelf, Pt, SizeValue, StyleTree,
+    Visibility,
 };
 use charta_dom::{Document, NodeData, NodeId};
 use parley::{FontContext as ParleyFontContext, LayoutContext};
@@ -29,23 +30,28 @@ use taffy::{
 
 use crate::accessibility::DomTagMap;
 use crate::block::{
-    BlockChild, BlockNode, Paginator, build_block_element, has_visible_box,
-    layout_replaced_unpaginated, measure_replaced_intrinsic_widths,
+    BlockChild, BlockNode, CounterEnv, Paginator, build_block_element, build_pseudo_block,
+    has_active_layer, has_visible_box, layout_replaced_unpaginated,
+    measure_replaced_intrinsic_widths, wrap_unpaginated_box,
 };
-use crate::inline::{InlineItem, TextBrush};
-use crate::media::{ReplacedNode, build_img_node, build_svg_node, resolve_replaced_content_size};
+use crate::inline::{ActiveDecorations, InlineItem, TextBrush};
+use crate::media::{
+    ReplacedNode, build_img_node, build_svg_node, resolve_background_layers,
+    resolve_replaced_content_size,
+};
 use crate::table::{
     TableNode, build_table_node, layout_table_paginated, layout_unpaginated_children,
     layout_unpaginated_table, measure_block_intrinsic_widths, measure_table_intrinsic_widths,
     translate_fragments,
 };
-use crate::{ArtifactKind, Fragment, FragmentKind, FragmentTag, LayoutError, Rect};
+use crate::{Fragment, FragmentKind, FragmentTag, LayoutError, Rect, ResolvedBackgroundLayer};
 
 /// A CSS Flexbox or CSS Grid container node ready for `taffy` layout & fragmentation.
 #[derive(Debug, Clone)]
 pub(crate) struct FlexGridNode {
     pub id: Option<String>,
     pub style: ComputedStyle,
+    pub background_layers: Vec<ResolvedBackgroundLayer>,
     pub children: Vec<FlexGridItem>,
 }
 
@@ -79,6 +85,7 @@ pub(crate) const fn is_flex_or_grid(display: CssDisplay) -> bool {
 }
 
 /// Builds a [`FlexGridNode`] from a DOM element with `display: flex | inline-flex | grid | inline-grid`.
+#[allow(clippy::too_many_lines)]
 pub(crate) fn build_flex_grid_node(
     doc: &Document,
     style_tree: &StyleTree,
@@ -89,6 +96,7 @@ pub(crate) fn build_flex_grid_node(
     tag_map: &DomTagMap,
 ) -> FlexGridNode {
     let style = style_tree.get(elem_id).clone();
+    let background_layers = resolve_background_layers(&style, base_dir);
     let container_tag = tag_map.tag_for(elem_id);
     let el_data = doc.element(elem_id);
     let next_href = if el_data.is_some_and(|e| e.tag.eq_ignore_ascii_case("a")) {
@@ -98,6 +106,20 @@ pub(crate) fn build_flex_grid_node(
     };
     let mut children = Vec::new();
     let mut pending_text: Vec<InlineItem> = Vec::new();
+    let mut pseudo_counters = CounterEnv::default();
+
+    if let Some(before) = style_tree.before_style(elem_id)
+        && let Some(block) = build_pseudo_block(
+            doc,
+            elem_id,
+            before,
+            container_tag,
+            base_dir,
+            &mut pseudo_counters,
+        )
+    {
+        children.push(FlexGridItem::Block(block));
+    }
 
     for child_id in doc.children(elem_id) {
         match &doc.get(child_id).data {
@@ -171,7 +193,13 @@ pub(crate) fn build_flex_grid_node(
                 pending_text.push(InlineItem::Text {
                     text: raw.clone(),
                     style: text_style,
-                    preserve_whitespace: preserve_ws,
+                    preserve_whitespace: preserve_ws || style.white_space.preserves_spaces(),
+                    decorations: ActiveDecorations::default().merge_with(
+                        style.text_decoration,
+                        style.color,
+                        1.0,
+                    ),
+                    inline_opacity: 1.0,
                     link_href: next_href.map(ToString::to_string),
                     struct_node,
                     link_struct_node: tag_map.link_node_for(child_id),
@@ -182,12 +210,26 @@ pub(crate) fn build_flex_grid_node(
     }
     flush_anonymous_text_item(&mut pending_text, &style, container_tag, &mut children);
 
+    if let Some(after) = style_tree.after_style(elem_id)
+        && let Some(block) = build_pseudo_block(
+            doc,
+            elem_id,
+            after,
+            container_tag,
+            base_dir,
+            &mut pseudo_counters,
+        )
+    {
+        children.push(FlexGridItem::Block(block));
+    }
+
     // Stable sort by CSS `order` property (default 0 preserves DOM order).
     children.sort_by_key(|item| item.style().order);
 
     FlexGridNode {
         id: el_data.and_then(|e| e.id()).map(ToString::to_string),
         style,
+        background_layers,
         children,
     }
 }
@@ -229,6 +271,8 @@ fn flush_anonymous_text_item(
             id: None,
             tag: container_tag,
             style: anon_style.clone(),
+            background_layers: Vec::new(),
+            list_marker: None,
             is_hr: false,
             string_sets: Vec::new(),
             bookmark: None,
@@ -718,7 +762,7 @@ pub(crate) fn layout_flex_grid_paginated(
         );
         paginator.current_page_mut().fragments.extend(frags);
         paginator.cursor_y = Pt(paginator.cursor_y.raw() + total_h);
-        if total_h > 0.0 || has_visible_box(style) {
+        if total_h > 0.0 || has_visible_box(style, &node.background_layers) {
             paginator.page_has_content = true;
         }
         paginator.pending_margin_bottom =
@@ -733,10 +777,10 @@ pub(crate) fn layout_flex_grid_paginated(
     let bw = style.borders.widths();
     let top_chrome = bw.top.raw() + style.padding.top.raw();
     let bottom_chrome = bw.bottom.raw() + style.padding.bottom.raw();
-    let has_chrome = has_visible_box(style);
+    let has_chrome = has_active_layer(style, &node.background_layers);
 
     if has_chrome {
-        paginator.open_box_slice(border_box_x, border_box_w, style);
+        paginator.open_box_slice(border_box_x, border_box_w, style, &node.background_layers);
     }
     if top_chrome > 0.0 {
         paginator.cursor_y = Pt(paginator.cursor_y.raw() + top_chrome);
@@ -988,22 +1032,7 @@ fn emit_taffy_node_unsplit_at(
 
     match ctx {
         TaffyItemCtx::Container(fg) => {
-            if has_visible_box(&fg.style) {
-                out.push(Fragment {
-                    rect: Rect {
-                        x: Pt(abs_x),
-                        y: Pt(abs_y),
-                        width: Pt(w),
-                        height: Pt(h),
-                    },
-                    kind: FragmentKind::Box {
-                        background: fg.style.background_color,
-                        borders: fg.style.borders,
-                        border_radius: fg.style.border_radius,
-                    },
-                    tag: FragmentTag::Artifact(ArtifactKind::Layout),
-                });
-            }
+            let mut inner = Vec::new();
             if let Ok(children) = tree.children(node_id) {
                 for child_id in children {
                     if let Ok(cl) = tree.layout(child_id) {
@@ -1014,29 +1043,21 @@ fn emit_taffy_node_unsplit_at(
                             abs_y + cl.location.y,
                             font_cx,
                             layout_cx,
-                            out,
+                            &mut inner,
                         );
                     }
                 }
             }
+            let box_rect = Rect {
+                x: Pt(abs_x),
+                y: Pt(abs_y),
+                width: Pt(w),
+                height: Pt(h),
+            };
+            wrap_unpaginated_box(box_rect, &fg.style, &fg.background_layers, inner, out);
         }
         TaffyItemCtx::Block(block) => {
-            if has_visible_box(&block.style) {
-                out.push(Fragment {
-                    rect: Rect {
-                        x: Pt(abs_x),
-                        y: Pt(abs_y),
-                        width: Pt(w),
-                        height: Pt(h),
-                    },
-                    kind: FragmentKind::Box {
-                        background: block.style.background_color,
-                        borders: block.style.borders,
-                        border_radius: block.style.border_radius,
-                    },
-                    tag: FragmentTag::Artifact(ArtifactKind::Layout),
-                });
-            }
+            let mut inner = Vec::new();
             if !block.is_hr {
                 let bw = block.style.borders.widths();
                 let inner_x = Pt(abs_x + bw.left.raw() + block.style.padding.left.raw());
@@ -1053,8 +1074,15 @@ fn emit_taffy_node_unsplit_at(
                     layout_cx,
                 );
                 translate_fragments(&mut inner_frags, 0.0, inner_y);
-                out.extend(inner_frags);
+                inner = inner_frags;
             }
+            let box_rect = Rect {
+                x: Pt(abs_x),
+                y: Pt(abs_y),
+                width: Pt(w),
+                height: Pt(h),
+            };
+            wrap_unpaginated_box(box_rect, &block.style, &block.background_layers, inner, out);
         }
         TaffyItemCtx::Table(table) => {
             let (_, mut t_frags) =
@@ -1064,47 +1092,48 @@ fn emit_taffy_node_unsplit_at(
         }
         TaffyItemCtx::Replaced(replaced) => {
             let bw = replaced.style.borders.widths();
-            if has_visible_box(&replaced.style) {
-                out.push(Fragment {
-                    rect: Rect {
-                        x: Pt(abs_x),
-                        y: Pt(abs_y),
-                        width: Pt(w),
-                        height: Pt(h),
+            let box_rect = Rect {
+                x: Pt(abs_x),
+                y: Pt(abs_y),
+                width: Pt(w),
+                height: Pt(h),
+            };
+            let mut inner = Vec::new();
+            if replaced.style.visibility == Visibility::Visible {
+                let content_rect = Rect {
+                    x: Pt(abs_x + bw.left.raw() + replaced.style.padding.left.raw()),
+                    y: Pt(abs_y + bw.top.raw() + replaced.style.padding.top.raw()),
+                    width: Pt((w
+                        - bw.horizontal().raw()
+                        - replaced.style.padding.horizontal().raw())
+                    .max(1.0)),
+                    height: Pt(
+                        (h - bw.vertical().raw() - replaced.style.padding.vertical().raw())
+                            .max(1.0),
+                    ),
+                };
+                let (draw_rect, clip_rect) = crate::media::compute_object_fit(
+                    content_rect,
+                    replaced.natural_width,
+                    replaced.natural_height,
+                    replaced.style.object_fit,
+                );
+                inner.push(Fragment {
+                    rect: draw_rect,
+                    kind: FragmentKind::Image {
+                        source: replaced.source.clone(),
+                        clip_rect,
                     },
-                    kind: FragmentKind::Box {
-                        background: replaced.style.background_color,
-                        borders: replaced.style.borders,
-                        border_radius: replaced.style.border_radius,
-                    },
-                    tag: FragmentTag::Artifact(ArtifactKind::Layout),
+                    tag: replaced.tag,
                 });
             }
-            let content_rect = Rect {
-                x: Pt(abs_x + bw.left.raw() + replaced.style.padding.left.raw()),
-                y: Pt(abs_y + bw.top.raw() + replaced.style.padding.top.raw()),
-                width: Pt(
-                    (w - bw.horizontal().raw() - replaced.style.padding.horizontal().raw())
-                        .max(1.0),
-                ),
-                height: Pt(
-                    (h - bw.vertical().raw() - replaced.style.padding.vertical().raw()).max(1.0),
-                ),
-            };
-            let (draw_rect, clip_rect) = crate::media::compute_object_fit(
-                content_rect,
-                replaced.natural_width,
-                replaced.natural_height,
-                replaced.style.object_fit,
+            wrap_unpaginated_box(
+                box_rect,
+                &replaced.style,
+                &replaced.background_layers,
+                inner,
+                out,
             );
-            out.push(Fragment {
-                rect: draw_rect,
-                kind: FragmentKind::Image {
-                    source: replaced.source.clone(),
-                    clip_rect,
-                },
-                tag: replaced.tag,
-            });
             let _ = layout_replaced_unpaginated;
         }
     }

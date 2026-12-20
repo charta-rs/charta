@@ -30,8 +30,7 @@ Pure-Rust, fragmentation-first HTML+CSS Paged Media to PDF engine (`charta-pdf` 
 - **Release preflight:** `python scripts/check_release.py`
 - **Milestone hygiene:** 1 chat = 1 milestone. When finishing a milestone, run tests/clippy/fmt, record shipped changes in `CHANGELOG.md`, remove completed bullets from the roadmap below (keep this file under ~60 lines), and commit.
 
-## Active Roadmap (`v0.2.0` — `v0.1.1` shipped)
-- [ ] **Milestone 11 — Everyday CSS & Typography:** `text-decoration`, `white-space`, `overflow-wrap`/`word-break`, `text-indent`, `overflow: hidden` clipping, `opacity`, `visibility: hidden`, `::before`/`::after`, `list-style-*`, `background-image` (gradients + `url()`), `box-shadow`, 2D `transform`.
+## Active Roadmap (`v0.2.0` — `v0.1.1` shipped; Milestone 11 complete)
 - [ ] **Milestone 12 — Positioning, Floats & Book Paged Media:** `position: relative | absolute | fixed` + `z-index`, `target-counter(attr(href), page)` + `leader()` (ToC), `float`/`clear`, CSS footnotes (`@footnote` / `float: footnote`).
 - [ ] **Milestone 13 — Enterprise PDF & i18n:** PDF/A-2b & PDF/A-3b + embedded file attachments (Factur-X / ZUGFeRD), RTL/BiDi & complex script (`dir="rtl"`, Arabic/Hebrew/CJK) verification, WebP & external `<link rel="stylesheet">`.
 - [ ] **Milestone 14 — Ecosystem & Adoption:** Real-world template test suite, WeasyPrint migration guide + benchmarks, interactive GitHub Pages WASM playground.

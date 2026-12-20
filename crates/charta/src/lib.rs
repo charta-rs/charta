@@ -555,7 +555,7 @@ mod tests {
                         FragmentKind::TextLine { runs, .. } => {
                             Some(runs.iter().map(|r| r.text.as_str()).collect::<String>())
                         }
-                        FragmentKind::Box { .. } | FragmentKind::Image { .. } => None,
+                        _ => None,
                     })
                     .collect();
                 assert!(
@@ -645,7 +645,7 @@ mod tests {
                     FragmentKind::TextLine { runs, .. } => {
                         Some(runs.iter().map(|r| r.text.as_str()).collect::<String>())
                     }
-                    FragmentKind::Box { .. } | FragmentKind::Image { .. } => None,
+                    _ => None,
                 })
                 .collect();
             assert!(
@@ -1158,5 +1158,155 @@ mod tests {
         );
         let lossy = String::from_utf8_lossy(&pdf1);
         assert!(lossy.contains("/FontDescriptor"));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn renders_milestone_11_everyday_css_and_typography_end_to_end() {
+        let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+        let html = format!(
+            r#"<!DOCTYPE html>
+            <html lang="en">
+              <head>
+                <meta charset="utf-8" />
+                <title>Milestone 11 Everyday CSS Showcase</title>
+                <style>
+                  @page {{ size: A4; margin: 18mm; }}
+                  body {{ font-size: 11pt; line-height: 1.45; counter-reset: sec; }}
+                  h2 {{ counter-increment: sec; }}
+                  h2::before {{ content: "Section " counter(sec) ": "; color: #1d4ed8; }}
+                  .tag::after {{ content: " [" attr(data-badge) "]"; color: #059669; font-weight: 700; }}
+                  .bar::before {{ content: ""; display: block; height: 4pt; background: linear-gradient(90deg, #2563eb, #9333ea); margin-bottom: 6pt; }}
+                  .deco-solid {{ text-decoration: underline #1d4ed8; }}
+                  .deco-double {{ text-decoration: underline double #0f172a; }}
+                  .deco-dashed {{ text-decoration: line-through dashed #dc2626 1.5pt; }}
+                  .deco-dotted {{ text-decoration: overline dotted #059669; }}
+                  .deco-wavy {{ text-decoration: underline wavy #d97706; }}
+                  .pre-box {{ white-space: pre; font-family: monospace; background: #f8fafc; padding: 6pt; }}
+                  .nowrap-line {{ white-space: nowrap; }}
+                  .wrap-narrow {{ width: 90pt; overflow-wrap: break-word; border: 1pt solid #cbd5e1; padding: 4pt; }}
+                  .break-narrow {{ width: 90pt; word-break: break-all; border: 1pt solid #cbd5e1; padding: 4pt; }}
+                  .indent-p {{ text-indent: 24pt; }}
+                  .clip-card {{
+                    width: 180pt;
+                    height: 36pt;
+                    overflow: hidden;
+                    border: 1pt solid #94a3b8;
+                    border-radius: 6pt;
+                    padding: 6pt;
+                  }}
+                  .grad-card {{
+                    padding: 12pt;
+                    border-radius: 8pt;
+                    color: #ffffff;
+                    background-image: linear-gradient(135deg, #1d4ed8, #7c3aed 60%, #db2777);
+                    box-shadow: 0 4pt 12pt rgba(15, 23, 42, 0.35), inset 0 1pt 3pt rgba(255, 255, 255, 0.4);
+                    margin: 10pt 0;
+                  }}
+                  .radial-card {{
+                    padding: 10pt;
+                    border-radius: 6pt;
+                    background-image: radial-gradient(circle at top left, #fef08a, #f97316);
+                    box-shadow: 4pt 4pt 0 #0f172a;
+                    margin: 10pt 0;
+                  }}
+                  .conic-card {{
+                    width: 60pt;
+                    height: 60pt;
+                    border-radius: 30pt;
+                    background-image: conic-gradient(from 45deg, #ef4444, #eab308, #22c55e, #3b82f6, #ef4444);
+                    margin: 8pt 0;
+                  }}
+                  .bg-url {{
+                    width: 120pt;
+                    height: 30pt;
+                    background-image: url("data:image/png;base64,{png_b64}");
+                    background-size: 10pt 10pt;
+                    background-repeat: repeat;
+                    border: 1pt solid #64748b;
+                  }}
+                  .fade-box {{ opacity: 0.55; background: #e2e8f0; padding: 8pt; margin: 8pt 0; }}
+                  .ghost-box {{ visibility: hidden; height: 18pt; }}
+                  .ghost-box .revealed {{ visibility: visible; }}
+                  .rot-box {{
+                    width: 140pt;
+                    padding: 8pt;
+                    background: #dbeafe;
+                    border: 1pt solid #1d4ed8;
+                    transform: translate(12pt, 4pt) rotate(3deg) scale(1.02);
+                    transform-origin: left center;
+                    margin: 10pt 0;
+                  }}
+                  ol.roman {{ list-style-type: upper-roman; list-style-position: outside; }}
+                  ul.sq {{ list-style: square inside; }}
+                  ul.img-list {{ list-style-image: url("data:image/png;base64,{png_b64}"); }}
+                </style>
+              </head>
+              <body>
+                <div class="bar">
+                  <h1>Everyday CSS &amp; Typography</h1>
+                </div>
+                <h2>Decorations &amp; Wrapping</h2>
+                <p class="tag" data-badge="v0.2">
+                  <span class="deco-solid">Solid</span>,
+                  <span class="deco-double">Double</span>,
+                  <span class="deco-dashed">Dashed</span>,
+                  <span class="deco-dotted">Dotted</span>,
+                  <span class="deco-wavy">Wavy</span>.
+                </p>
+                <div class="pre-box">fn main() {{
+    println!("hello   charta");
+}}</div>
+                <p class="nowrap-line">Single-line non-wrapping status banner.</p>
+                <div class="wrap-narrow">ExtraordinarilyLongUnbrokenWordInsideBox</div>
+                <div class="break-narrow">BreakAllArbitraryTokenIdentifierHere</div>
+                <p class="indent-p">First line is indented by 24pt while subsequent lines return cleanly to the left margin of the paragraph.</p>
+
+                <h2>Visual Effects &amp; Lists</h2>
+                <div class="clip-card">Line 1<br>Line 2<br>Line 3<br>Clipped Line 4</div>
+                <div class="grad-card">Linear gradient with blurred drop shadow and inset highlight.</div>
+                <div class="radial-card">Radial gradient with crisp offset shadow.</div>
+                <div class="conic-card"></div>
+                <div class="bg-url"></div>
+                <div class="fade-box">Semi-transparent group (<span style="opacity: 0.5">nested inline opacity</span>).</div>
+                <div class="ghost-box">Invisible spacer <span class="revealed">Revealed child</span></div>
+                <div class="rot-box">2D transformed card</div>
+                <ol class="roman" start="2">
+                  <li>Second</li>
+                  <li>Third</li>
+                </ol>
+                <ul class="sq">
+                  <li>Inside square bullet</li>
+                </ul>
+                <ul class="img-list">
+                  <li>Custom image marker</li>
+                </ul>
+              </body>
+            </html>"#
+        );
+
+        let engine = Engine::new();
+        let pdf1 = engine.render_html(&html).unwrap();
+        let pdf2 = engine.render_html(&html).unwrap();
+        assert_valid_pdf(&pdf1, "milestone 11 showcase");
+        assert_eq!(
+            pdf1, pdf2,
+            "Milestone 11 PDF must be byte-for-byte deterministic"
+        );
+        let lossy = String::from_utf8_lossy(&pdf1);
+        assert!(lossy.contains("/Shading"), "expected PDF gradient shading");
+        assert!(
+            lossy.contains("/ExtGState"),
+            "expected PDF transparency / opacity ExtGState"
+        );
+
+        // Also verify strict PDF/UA-1 compliance with all Milestone 11 features active!
+        let ua_opts = RenderOptions {
+            pdf_standard: PdfStandard::PdfUa1,
+            ..RenderOptions::default()
+        };
+        let ua_pdf = engine.render_html_with(&html, &ua_opts).unwrap();
+        assert_valid_pdf(&ua_pdf, "milestone 11 PDF/UA-1");
+        assert!(String::from_utf8_lossy(&ua_pdf).contains("pdfuaid:part>1</pdfuaid:part"));
     }
 }

@@ -12,16 +12,23 @@ use crate::parser::{
     Declaration, FontFaceRule, PageRule, Property, Stylesheet, parse_inline_declarations,
     parse_property_from_str, parse_stylesheet,
 };
-use crate::selector::{DomIndex, Specificity};
+use crate::selector::{DomIndex, PseudoElement, Specificity};
 use crate::values::{
     BorderShorthand, ColorValue, FontSizeValue, Length, LineHeightValue, MarginLength,
     RawGridTrackBreadth, RawGridTrackEntry, RawGridTrackSize, SizeLength, parse_box_shorthand,
     parse_length, parse_page_size,
 };
 use crate::vars::substitute_vars;
+use crate::visual::{
+    BackgroundImage, BackgroundPosition, BackgroundRepeat, BackgroundSize, BoxShadow, GradientStop,
+    LengthOrPercent, ListStyleImage, ListStylePosition, ListStyleType, RadialSize,
+    RawBackgroundImage, RawBackgroundPosition, RawBackgroundSize, RawGradientStop, RawRadialSize,
+    RawTextDecorationThickness, RawTransformOp, TextDecorationStyle, TextDecorationThickness,
+    TextIndent, TransformOp, TransformOrigin,
+};
 use crate::{
     BorderSide, BorderStyle, Borders, CalcSize, Color, ComputedStyle, ContentValue, CornerRadii,
-    Edges, GridTrackBreadth, GridTrackEntry, GridTrackSize, MarginBoxKind, PageStyle, Pt,
+    Display, Edges, GridTrackBreadth, GridTrackEntry, GridTrackSize, MarginBoxKind, PageStyle, Pt,
     SizeValue,
 };
 
@@ -31,6 +38,11 @@ head, style, script, title, meta, link, template { display: none; }
 html, body, div, p, h1, h2, h3, h4, h5, h6, ul, ol, blockquote, pre, hr,
 section, article, header, footer, main, nav, aside, figure, figcaption { display: block; }
 li { display: list-item; }
+ul, ol { margin: 6pt 0; padding-left: 24pt; }
+ul { list-style-type: disc; }
+ul ul { list-style-type: circle; }
+ul ul ul { list-style-type: square; }
+ol { list-style-type: decimal; }
 table { display: table; border-spacing: 2px; }
 thead { display: table-header-group; vertical-align: middle; }
 tbody { display: table-row-group; vertical-align: middle; }
@@ -41,9 +53,11 @@ col { display: table-column; }
 colgroup { display: table-column-group; }
 caption { display: table-caption; text-align: center; }
 img, svg { display: inline-block; }
-span, a, strong, b, em, i, small, code, br, u, s, sub, sup, label { display: inline; }
+span, a, strong, b, em, i, small, code, br, u, s, del, ins, sub, sup, label { display: inline; }
 body { margin: 0; font-size: 12pt; line-height: 1.4; }
 a { color: #1d4ed8; }
+u, ins { text-decoration: underline; }
+s, del { text-decoration: line-through; }
 h1 { font-size: 24pt; font-weight: 700; margin: 12pt 0; break-after: avoid; bookmark-level: 1; }
 h2 { font-size: 18pt; font-weight: 700; margin: 10pt 0; break-after: avoid; bookmark-level: 2; }
 h3 { font-size: 14pt; font-weight: 700; margin: 8pt 0; break-after: avoid; bookmark-level: 3; }
@@ -56,34 +70,63 @@ th { text-align: center; }
 em, i { font-style: italic; }
 small { font-size: 0.833em; }
 code, pre { font-family: monospace; }
+pre { white-space: pre; }
 ";
 
-/// Pre-indexed stylesheet buckets keyed by rightmost selector tag name.
-struct RuleIndex {
+/// Tag-bucketed rule table for either normal elements or a specific pseudo-element.
+#[derive(Default)]
+struct BucketSet {
     /// Rules whose selector has an explicit rightmost tag (lowercased ASCII).
     by_tag: HashMap<String, Vec<(usize, usize)>>,
     /// Rules whose selector has no rightmost tag (universal / class-only / id-only / attr-only).
     universal: Vec<(usize, usize)>,
 }
 
+impl BucketSet {
+    fn is_empty(&self) -> bool {
+        self.by_tag.is_empty() && self.universal.is_empty()
+    }
+
+    fn insert(&mut self, tag: Option<&str>, entry: (usize, usize)) {
+        if let Some(t) = tag {
+            self.by_tag
+                .entry(t.to_ascii_lowercase())
+                .or_default()
+                .push(entry);
+        } else {
+            self.universal.push(entry);
+        }
+    }
+}
+
+/// Pre-indexed stylesheet buckets keyed by rightmost selector tag name and pseudo-element.
+struct RuleIndex {
+    normal: BucketSet,
+    before: BucketSet,
+    after: BucketSet,
+}
+
 impl RuleIndex {
     fn build(sheet: &Stylesheet) -> Self {
-        let mut by_tag: HashMap<String, Vec<(usize, usize)>> = HashMap::new();
-        let mut universal: Vec<(usize, usize)> = Vec::new();
+        let mut normal = BucketSet::default();
+        let mut before = BucketSet::default();
+        let mut after = BucketSet::default();
 
         for (rule_order, rule) in sheet.rules.iter().enumerate() {
             for (sel_idx, selector) in rule.selectors.iter().enumerate() {
-                if let Some(tag) = selector.rightmost_tag() {
-                    by_tag
-                        .entry(tag.to_ascii_lowercase())
-                        .or_default()
-                        .push((rule_order, sel_idx));
-                } else {
-                    universal.push((rule_order, sel_idx));
-                }
+                let target = match selector.pseudo_element {
+                    None => &mut normal,
+                    Some(PseudoElement::Before) => &mut before,
+                    Some(PseudoElement::After) => &mut after,
+                };
+                target.insert(selector.rightmost_tag(), (rule_order, sel_idx));
             }
         }
-        Self { by_tag, universal }
+        Self {
+            normal,
+            before,
+            after,
+        }
     }
 }
 
@@ -137,6 +180,8 @@ pub struct StyleTree {
     page_base_style: ComputedStyle,
     page_custom_vars: Option<Arc<HashMap<String, String>>>,
     styles: Vec<ComputedStyle>,
+    before_styles: HashMap<NodeId, ComputedStyle>,
+    after_styles: HashMap<NodeId, ComputedStyle>,
 }
 
 impl StyleTree {
@@ -144,6 +189,20 @@ impl StyleTree {
     #[must_use]
     pub fn get(&self, node_id: NodeId) -> &ComputedStyle {
         &self.styles[node_id.index()]
+    }
+
+    /// Returns the resolved `::before` pseudo-element style for `node_id`, if generated
+    /// (`content` is neither `normal` nor `none`).
+    #[must_use]
+    pub fn before_style(&self, node_id: NodeId) -> Option<&ComputedStyle> {
+        self.before_styles.get(&node_id)
+    }
+
+    /// Returns the resolved `::after` pseudo-element style for `node_id`, if generated
+    /// (`content` is neither `normal` nor `none`).
+    #[must_use]
+    pub fn after_style(&self, node_id: NodeId) -> Option<&ComputedStyle> {
+        self.after_styles.get(&node_id)
     }
 
     /// Returns the parsed `@font-face` rules collected from the document's stylesheets.
@@ -192,6 +251,7 @@ const PARALLEL_CASCADE_THRESHOLD: usize = 256;
 
 /// Resolves `@page` styles and cascaded [`ComputedStyle`]s for every node in `doc`.
 #[must_use]
+#[allow(clippy::too_many_lines)]
 pub fn resolve_styles(
     doc: &Document,
     author_sheet: &Stylesheet,
@@ -277,6 +337,108 @@ pub fn resolve_styles(
         }
     }
 
+    let has_before = !ua.index.before.is_empty() || !author_index.before.is_empty();
+    let has_after = !ua.index.after.is_empty() || !author_index.after.is_empty();
+    let mut before_styles: HashMap<NodeId, ComputedStyle> = HashMap::new();
+    let mut after_styles: HashMap<NodeId, ComputedStyle> = HashMap::new();
+
+    if has_before || has_after {
+        for node_id in doc.descendants(doc.root()) {
+            let NodeData::Element(el) = &doc.get(node_id).data else {
+                continue;
+            };
+            let parent_style = &styles[node_id.index()];
+            if parent_style.display == Display::None {
+                continue;
+            }
+            let parent_vars = custom_vars[node_id.index()].clone();
+
+            if has_before {
+                let mut decls = Vec::new();
+                collect_sheet(
+                    doc,
+                    node_id,
+                    &el.tag,
+                    &ua.sheet,
+                    &ua.index.before,
+                    &dom_index,
+                    true,
+                    &mut decls,
+                );
+                collect_sheet(
+                    doc,
+                    node_id,
+                    &el.tag,
+                    author_sheet,
+                    &author_index.before,
+                    &dom_index,
+                    false,
+                    &mut decls,
+                );
+                if !decls.is_empty() {
+                    decls.sort_by_key(|d| d.key);
+                    let mut ps = inherit_from(parent_style);
+                    ps.display = Display::Inline;
+                    ps.content = ContentValue::Normal;
+                    let _ = apply_declarations(
+                        &mut ps,
+                        &decls,
+                        parent_style.font_size,
+                        root_font_size,
+                        parent_vars.clone(),
+                    );
+                    if !matches!(ps.content, ContentValue::Normal | ContentValue::None)
+                        && ps.display != Display::None
+                    {
+                        before_styles.insert(node_id, ps);
+                    }
+                }
+            }
+
+            if has_after {
+                let mut decls = Vec::new();
+                collect_sheet(
+                    doc,
+                    node_id,
+                    &el.tag,
+                    &ua.sheet,
+                    &ua.index.after,
+                    &dom_index,
+                    true,
+                    &mut decls,
+                );
+                collect_sheet(
+                    doc,
+                    node_id,
+                    &el.tag,
+                    author_sheet,
+                    &author_index.after,
+                    &dom_index,
+                    false,
+                    &mut decls,
+                );
+                if !decls.is_empty() {
+                    decls.sort_by_key(|d| d.key);
+                    let mut ps = inherit_from(parent_style);
+                    ps.display = Display::Inline;
+                    ps.content = ContentValue::Normal;
+                    let _ = apply_declarations(
+                        &mut ps,
+                        &decls,
+                        parent_style.font_size,
+                        root_font_size,
+                        parent_vars,
+                    );
+                    if !matches!(ps.content, ContentValue::Normal | ContentValue::None)
+                        && ps.display != Display::None
+                    {
+                        after_styles.insert(node_id, ps);
+                    }
+                }
+            }
+        }
+    }
+
     let (page_base_style, page_custom_vars) = if let Some(body_id) = doc.body() {
         (
             styles[body_id.index()].clone(),
@@ -303,6 +465,8 @@ pub fn resolve_styles(
         page_base_style,
         page_custom_vars,
         styles,
+        before_styles,
+        after_styles,
     }
 }
 
@@ -573,6 +737,7 @@ fn apply_page_deferred_vars(
 fn inherit_from(parent: &ComputedStyle) -> ComputedStyle {
     ComputedStyle {
         color: parent.color,
+        visibility: parent.visibility,
         font_family: Arc::clone(&parent.font_family),
         font_size: parent.font_size,
         font_weight: parent.font_weight,
@@ -581,6 +746,13 @@ fn inherit_from(parent: &ComputedStyle) -> ComputedStyle {
         letter_spacing: parent.letter_spacing,
         text_align: parent.text_align,
         text_transform: parent.text_transform,
+        white_space: parent.white_space,
+        overflow_wrap: parent.overflow_wrap,
+        word_break: parent.word_break,
+        text_indent: parent.text_indent.clone(),
+        list_style_type: parent.list_style_type.clone(),
+        list_style_position: parent.list_style_position,
+        list_style_image: parent.list_style_image.clone(),
         border_collapse: parent.border_collapse,
         border_spacing: parent.border_spacing,
         caption_side: parent.caption_side,
@@ -652,7 +824,7 @@ fn collect_matched_declarations<'a>(
         node_id,
         tag,
         ua_sheet,
-        ua_index,
+        &ua_index.normal,
         dom_index,
         true,
         &mut matched,
@@ -662,7 +834,7 @@ fn collect_matched_declarations<'a>(
         node_id,
         tag,
         author_sheet,
-        author_index,
+        &author_index.normal,
         dom_index,
         false,
         &mut matched,
@@ -698,7 +870,7 @@ fn collect_sheet<'a>(
     node_id: NodeId,
     tag: &str,
     sheet: &'a Stylesheet,
-    index: &RuleIndex,
+    index: &BucketSet,
     dom_index: &DomIndex,
     is_ua: bool,
     out: &mut Vec<OrderedDecl<'a>>,
@@ -938,9 +1110,74 @@ fn apply_declarations(
         | Property::Custom { .. }
         | Property::DeferredVar { .. } => {}
         Property::BackgroundColor(c) => {
-            computed.background_color = match *c {
-                ColorValue::Color(col) => col,
-                ColorValue::CurrentColor => current_color,
+            computed.background_color = resolve_color_val(*c, current_color);
+        }
+        Property::BackgroundImage(imgs) => {
+            computed.background_images = imgs
+                .iter()
+                .map(|img| resolve_background_image(img, current_color, em, rem))
+                .filter(|img| !matches!(img, BackgroundImage::None))
+                .collect();
+        }
+        Property::BackgroundSize(sz) => {
+            computed.background_size = resolve_background_size(sz, em, rem);
+        }
+        Property::BackgroundPosition(pos) => {
+            computed.background_position = resolve_background_position(pos, em, rem);
+        }
+        Property::BackgroundRepeat(r) => computed.background_repeat = *r,
+        Property::Background(sh) => {
+            computed.background_color = sh
+                .color
+                .map_or(Color::TRANSPARENT, |c| resolve_color_val(c, current_color));
+            computed.background_images = sh
+                .images
+                .iter()
+                .map(|img| resolve_background_image(img, current_color, em, rem))
+                .filter(|img| !matches!(img, BackgroundImage::None))
+                .collect();
+            computed.background_position = sh
+                .position
+                .as_ref()
+                .map_or_else(BackgroundPosition::default, |p| {
+                    resolve_background_position(p, em, rem)
+                });
+            computed.background_size = sh.size.as_ref().map_or(BackgroundSize::Auto, |s| {
+                resolve_background_size(s, em, rem)
+            });
+            computed.background_repeat = sh.repeat.unwrap_or(BackgroundRepeat::Repeat);
+        }
+        Property::BoxShadow(shadows) => {
+            computed.box_shadows = shadows
+                .iter()
+                .map(|s| BoxShadow {
+                    inset: s.inset,
+                    offset_x: s.offset_x.resolve(em, rem, em),
+                    offset_y: s.offset_y.resolve(em, rem, em),
+                    blur_radius: Pt(s.blur_radius.resolve(em, rem, em).raw().max(0.0)),
+                    spread_radius: s.spread_radius.resolve(em, rem, em),
+                    color: resolve_color_val(s.color, current_color),
+                })
+                .collect();
+        }
+        Property::Opacity(o) => computed.opacity = o.clamp(0.0, 1.0),
+        Property::Visibility(v) => computed.visibility = *v,
+        Property::Overflow(ox, oy) => {
+            computed.overflow_x = *ox;
+            computed.overflow_y = *oy;
+        }
+        Property::OverflowX(ox) => computed.overflow_x = *ox,
+        Property::OverflowY(oy) => computed.overflow_y = *oy,
+        Property::Transform(ops) => {
+            computed.transform = ops
+                .iter()
+                .map(|op| resolve_transform_op(op, em, rem))
+                .collect();
+        }
+        Property::TransformOrigin(orig) => {
+            computed.transform_origin = TransformOrigin {
+                x: resolve_len_or_pct(&orig.x, em, rem),
+                y: resolve_len_or_pct(&orig.y, em, rem),
             };
         }
         Property::FontFamily(f) => computed.font_family = Arc::clone(f),
@@ -963,6 +1200,45 @@ fn apply_declarations(
         Property::LetterSpacing(len) => computed.letter_spacing = len.resolve(em, rem, em),
         Property::TextAlign(a) => computed.text_align = *a,
         Property::TextTransform(t) => computed.text_transform = *t,
+        Property::TextDecoration(raw) => {
+            if let Some(line) = raw.line {
+                computed.text_decoration.line = line;
+            }
+            computed.text_decoration.style = raw.style.unwrap_or(TextDecorationStyle::Solid);
+            computed.text_decoration.color = raw.color.and_then(|c| match c {
+                ColorValue::Color(col) => Some(col),
+                ColorValue::CurrentColor => None,
+            });
+            computed.text_decoration.thickness = raw
+                .thickness
+                .as_ref()
+                .map_or(TextDecorationThickness::Auto, |t| {
+                    resolve_decoration_thickness(t, em, rem)
+                });
+        }
+        Property::TextDecorationLine(line) => computed.text_decoration.line = *line,
+        Property::TextDecorationStyle(st) => computed.text_decoration.style = *st,
+        Property::TextDecorationColor(c) => {
+            computed.text_decoration.color = match *c {
+                ColorValue::Color(col) => Some(col),
+                ColorValue::CurrentColor => None,
+            };
+        }
+        Property::TextDecorationThickness(t) => {
+            computed.text_decoration.thickness = resolve_decoration_thickness(t, em, rem);
+        }
+        Property::WhiteSpace(ws) => computed.white_space = *ws,
+        Property::OverflowWrap(ow) => computed.overflow_wrap = *ow,
+        Property::WordBreak(wb) => computed.word_break = *wb,
+        Property::TextIndent(len) => computed.text_indent = resolve_text_indent(len, em, rem),
+        Property::ListStyle(sh) => {
+            computed.list_style_type = sh.list_type.clone().unwrap_or(ListStyleType::Disc);
+            computed.list_style_position = sh.position.unwrap_or(ListStylePosition::Outside);
+            computed.list_style_image = sh.image.clone().unwrap_or(ListStyleImage::None);
+        }
+        Property::ListStyleType(ty) => computed.list_style_type = ty.clone(),
+        Property::ListStylePosition(pos) => computed.list_style_position = *pos,
+        Property::ListStyleImage(img) => computed.list_style_image = img.clone(),
         Property::VerticalAlign(v) => computed.vertical_align = *v,
         Property::Margin(b) => {
             match &b.top {
@@ -1211,6 +1487,158 @@ fn apply_declarations(
 
     computed.borders = pending_borders.resolve(current_color, em, rem);
     node_vars
+}
+
+fn resolve_color_val(c: ColorValue, current_color: Color) -> Color {
+    match c {
+        ColorValue::Color(col) => col,
+        ColorValue::CurrentColor => current_color,
+    }
+}
+
+fn resolve_len_or_pct(len: &Length, em: Pt, rem: Pt) -> LengthOrPercent {
+    match len {
+        Length::Percent(p) => LengthOrPercent::Percent(*p),
+        other => LengthOrPercent::Length(other.resolve(em, rem, em)),
+    }
+}
+
+fn resolve_text_indent(len: &Length, em: Pt, rem: Pt) -> TextIndent {
+    match len {
+        Length::Percent(p) => TextIndent::Percent(*p),
+        Length::Calc(expr) => match expr.to_calc_size(em, rem) {
+            CalcSize::Linear {
+                percent: 0.0,
+                length,
+            } => TextIndent::Length(length),
+            CalcSize::Linear { percent, length } if length.raw() == 0.0 => {
+                TextIndent::Percent(percent)
+            }
+            other => TextIndent::Calc(Arc::new(other)),
+        },
+        other => TextIndent::Length(other.resolve(em, rem, em)),
+    }
+}
+
+fn resolve_decoration_thickness(
+    raw: &RawTextDecorationThickness,
+    em: Pt,
+    rem: Pt,
+) -> TextDecorationThickness {
+    match raw {
+        RawTextDecorationThickness::Auto => TextDecorationThickness::Auto,
+        RawTextDecorationThickness::FromFont => TextDecorationThickness::FromFont,
+        RawTextDecorationThickness::Length(Length::Percent(p)) => {
+            TextDecorationThickness::Percent(*p)
+        }
+        RawTextDecorationThickness::Length(len) => {
+            TextDecorationThickness::Length(Pt(len.resolve(em, rem, em).raw().max(0.0)))
+        }
+    }
+}
+
+fn resolve_background_position(pos: &RawBackgroundPosition, em: Pt, rem: Pt) -> BackgroundPosition {
+    BackgroundPosition {
+        x: resolve_len_or_pct(&pos.x, em, rem),
+        y: resolve_len_or_pct(&pos.y, em, rem),
+    }
+}
+
+fn resolve_background_size(sz: &RawBackgroundSize, em: Pt, rem: Pt) -> BackgroundSize {
+    match sz {
+        RawBackgroundSize::Auto => BackgroundSize::Auto,
+        RawBackgroundSize::Cover => BackgroundSize::Cover,
+        RawBackgroundSize::Contain => BackgroundSize::Contain,
+        RawBackgroundSize::Explicit(w, h) => BackgroundSize::Explicit(
+            w.as_ref().map(|l| resolve_len_or_pct(l, em, rem)),
+            h.as_ref().map(|l| resolve_len_or_pct(l, em, rem)),
+        ),
+    }
+}
+
+fn resolve_gradient_stops(
+    stops: &[RawGradientStop],
+    current_color: Color,
+    em: Pt,
+    rem: Pt,
+) -> Vec<GradientStop> {
+    stops
+        .iter()
+        .map(|s| GradientStop {
+            color: resolve_color_val(s.color, current_color),
+            position: s.position.as_ref().map(|l| resolve_len_or_pct(l, em, rem)),
+        })
+        .collect()
+}
+
+fn resolve_background_image(
+    raw: &RawBackgroundImage,
+    current_color: Color,
+    em: Pt,
+    rem: Pt,
+) -> BackgroundImage {
+    match raw {
+        RawBackgroundImage::None => BackgroundImage::None,
+        RawBackgroundImage::Url(u) => BackgroundImage::Url(u.clone()),
+        RawBackgroundImage::LinearGradient {
+            direction,
+            stops,
+            repeating,
+        } => BackgroundImage::LinearGradient {
+            direction: *direction,
+            stops: resolve_gradient_stops(stops, current_color, em, rem),
+            repeating: *repeating,
+        },
+        RawBackgroundImage::RadialGradient {
+            shape,
+            size,
+            position,
+            stops,
+            repeating,
+        } => {
+            let resolved_size = match size {
+                RawRadialSize::ClosestSide => RadialSize::ClosestSide,
+                RawRadialSize::FarthestSide => RadialSize::FarthestSide,
+                RawRadialSize::ClosestCorner => RadialSize::ClosestCorner,
+                RawRadialSize::FarthestCorner => RadialSize::FarthestCorner,
+                RawRadialSize::Explicit(a, b) => RadialSize::Explicit(
+                    resolve_len_or_pct(a, em, rem),
+                    b.as_ref().map(|l| resolve_len_or_pct(l, em, rem)),
+                ),
+            };
+            BackgroundImage::RadialGradient {
+                shape: *shape,
+                size: resolved_size,
+                position: resolve_background_position(position, em, rem),
+                stops: resolve_gradient_stops(stops, current_color, em, rem),
+                repeating: *repeating,
+            }
+        }
+        RawBackgroundImage::ConicGradient {
+            from_angle,
+            position,
+            stops,
+            repeating,
+        } => BackgroundImage::ConicGradient {
+            from_angle: *from_angle,
+            position: resolve_background_position(position, em, rem),
+            stops: resolve_gradient_stops(stops, current_color, em, rem),
+            repeating: *repeating,
+        },
+    }
+}
+
+fn resolve_transform_op(op: &RawTransformOp, em: Pt, rem: Pt) -> TransformOp {
+    match op {
+        RawTransformOp::Translate(tx, ty) => TransformOp::Translate(
+            resolve_len_or_pct(tx, em, rem),
+            resolve_len_or_pct(ty, em, rem),
+        ),
+        RawTransformOp::Scale(sx, sy) => TransformOp::Scale(*sx, *sy),
+        RawTransformOp::Rotate(rad) => TransformOp::Rotate(*rad),
+        RawTransformOp::Skew(ax, ay) => TransformOp::Skew(*ax, *ay),
+        RawTransformOp::Matrix(mat) => TransformOp::Matrix(*mat),
+    }
 }
 
 fn resolve_size_len(sz: &SizeLength, em: Pt, rem: Pt) -> SizeValue {
@@ -1688,5 +2116,148 @@ mod tests {
         assert!((chs.margin.top.raw() - 12.0).abs() < 0.01);
         assert_eq!(chs.color, Color::rgb(220, 38, 38));
         assert!((chs.padding.left.raw() - 6.0).abs() < 0.01);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn cascades_everyday_css_typography_lists_backgrounds_shadows_and_transforms() {
+        use crate::visual::{
+            GradientDirection, Overflow, OverflowWrap, RadialShape, Visibility, WhiteSpace,
+            WordBreak, compute_transform_matrix,
+        };
+
+        let html = r#"
+            <html>
+              <head>
+                <style>
+                  :root { --accent: #ef4444; }
+                  .typo {
+                    text-decoration: underline wavy var(--accent) 2px;
+                    white-space: pre-wrap;
+                    overflow-wrap: break-word;
+                    word-break: break-all;
+                    text-indent: 24pt;
+                    text-transform: capitalize;
+                  }
+                  .box {
+                    overflow: hidden;
+                    opacity: 0.65;
+                    visibility: hidden;
+                    background: linear-gradient(45deg, #1d4ed8, #9333ea 50%, #ec4899),
+                                radial-gradient(circle at center, #fff, transparent);
+                    background-size: cover;
+                    background-repeat: no-repeat;
+                    box-shadow: 0 4pt 12pt -2pt rgba(0, 0, 0, 0.25), inset 0 1pt 2pt #ffffff;
+                    transform: translate(10pt, 20%) rotate(90deg) scale(2);
+                    transform-origin: left top;
+                  }
+                  .box .shown { visibility: visible; }
+                  .badge::before { content: "[" attr(data-code) "] "; color: var(--accent); }
+                  .badge:after { content: "!"; display: block; }
+                  .empty-pe::before { content: none; }
+                  ul.custom { list-style: square inside; }
+                  ol.roman { list-style-type: lower-roman; list-style-position: outside; }
+                </style>
+              </head>
+              <body>
+                <p class="typo">hello world</p>
+                <div class="box"><span class="shown">Visible child</span></div>
+                <div class="badge" data-code="OK">Body</div>
+                <div class="empty-pe">No pseudo</div>
+                <ul class="custom"><li>One</li></ul>
+                <ol class="roman"><li>Two</li></ol>
+              </body>
+            </html>
+        "#;
+
+        let doc = Document::parse_html(html).unwrap();
+        let mut sheet = Stylesheet::default();
+        for css in doc.style_sheets() {
+            crate::parser::parse_stylesheet_into(&css, &mut sheet);
+        }
+        let tree = resolve_styles(&doc, &sheet, PageStyle::default());
+
+        let find_class = |cls: &str| {
+            doc.descendants(doc.root())
+                .find(|&id| doc.element(id).is_some_and(|e| e.has_class(cls)))
+                .unwrap()
+        };
+
+        let typo = tree.get(find_class("typo"));
+        assert!(typo.text_decoration.line.underline);
+        assert!(!typo.text_decoration.line.line_through);
+        assert_eq!(typo.text_decoration.style, TextDecorationStyle::Wavy);
+        assert_eq!(typo.text_decoration.color, Some(Color::rgb(239, 68, 68)));
+        assert_eq!(
+            typo.text_decoration.thickness,
+            TextDecorationThickness::Length(Pt::from_px(2.0))
+        );
+        assert_eq!(typo.white_space, WhiteSpace::PreWrap);
+        assert_eq!(typo.overflow_wrap, OverflowWrap::BreakWord);
+        assert_eq!(typo.word_break, WordBreak::BreakAll);
+        assert_eq!(typo.text_indent, TextIndent::Length(Pt(24.0)));
+        assert_eq!(typo.text_transform, crate::TextTransform::Capitalize);
+
+        let box_style = tree.get(find_class("box"));
+        assert_eq!(box_style.overflow_x, Overflow::Hidden);
+        assert_eq!(box_style.overflow_y, Overflow::Hidden);
+        assert!((box_style.opacity - 0.65).abs() < 1e-4);
+        assert_eq!(box_style.visibility, Visibility::Hidden);
+        assert_eq!(box_style.background_images.len(), 2);
+        assert!(matches!(
+            &box_style.background_images[0],
+            BackgroundImage::LinearGradient {
+                direction: GradientDirection::Angle(deg),
+                stops,
+                repeating: false,
+            } if (*deg - 45.0).abs() < 1e-3 && stops.len() == 3
+        ));
+        assert!(matches!(
+            &box_style.background_images[1],
+            BackgroundImage::RadialGradient {
+                shape: RadialShape::Circle,
+                ..
+            }
+        ));
+        assert_eq!(box_style.background_size, BackgroundSize::Cover);
+        assert_eq!(box_style.background_repeat, BackgroundRepeat::NoRepeat);
+        assert_eq!(box_style.box_shadows.len(), 2);
+        assert!(!box_style.box_shadows[0].inset);
+        assert!(box_style.box_shadows[1].inset);
+        assert_eq!(box_style.transform.len(), 3);
+        let mat = compute_transform_matrix(
+            &box_style.transform,
+            box_style.transform_origin,
+            0.0,
+            0.0,
+            100.0,
+            50.0,
+        );
+        // Translate(10, 10) * Rotate(90deg) * Scale(2, 2): maps (1, 0) -> (10, 12), (0, 0) -> (10, 10)
+        assert!((mat[4] - 10.0).abs() < 1e-3);
+        assert!((mat[5] - 10.0).abs() < 1e-3);
+
+        // Descendant overrides inherited `visibility: hidden` back to `visible`.
+        assert_eq!(
+            tree.get(find_class("shown")).visibility,
+            Visibility::Visible
+        );
+
+        // `::before` and `:after` pseudo-elements resolved (with `var(--accent)`!).
+        let badge_id = find_class("badge");
+        let before = tree.before_style(badge_id).expect("expected ::before");
+        assert_eq!(before.display, Display::Inline);
+        assert_eq!(before.color, Color::rgb(239, 68, 68));
+        let after = tree.after_style(badge_id).expect("expected :after");
+        assert_eq!(after.display, Display::Block);
+        assert!(tree.before_style(find_class("empty-pe")).is_none());
+
+        // List styles inherit to `<li>`.
+        let ul_style = tree.get(find_class("custom"));
+        assert_eq!(ul_style.list_style_type, ListStyleType::Square);
+        assert_eq!(ul_style.list_style_position, ListStylePosition::Inside);
+        let ol_style = tree.get(find_class("roman"));
+        assert_eq!(ol_style.list_style_type, ListStyleType::LowerRoman);
+        assert_eq!(ol_style.list_style_position, ListStylePosition::Outside);
     }
 }

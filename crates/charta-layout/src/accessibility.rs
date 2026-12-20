@@ -12,7 +12,7 @@
 
 use std::collections::HashMap;
 
-use charta_css::{Display, Position, StyleTree};
+use charta_css::{Display, ListStyleType, Position, StyleTree};
 use charta_dom::{Document, ElementData, NodeData, NodeId};
 
 use crate::paged::collapse_ws;
@@ -647,10 +647,10 @@ fn classify_element_role(
         "caption" | "figcaption" => Some(StructRole::Caption),
         "figure" => Some(StructRole::Div),
         "ul" => Some(StructRole::List {
-            numbering: parse_ul_numbering(el),
+            numbering: parse_ul_numbering(el, &style_tree.get(node_id).list_style_type),
         }),
         "ol" => Some(StructRole::List {
-            numbering: parse_ol_numbering(el),
+            numbering: parse_ol_numbering(el, &style_tree.get(node_id).list_style_type),
         }),
         "dl" => Some(StructRole::List {
             numbering: ListNumbering::None,
@@ -843,27 +843,43 @@ fn extract_lang(el: &ElementData) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
-fn parse_ul_numbering(el: &ElementData) -> ListNumbering {
-    match el
-        .attr("type")
-        .map(|t| t.trim().to_ascii_lowercase())
-        .as_deref()
-    {
-        Some("circle") => ListNumbering::Circle,
-        Some("square") => ListNumbering::Square,
-        Some("none") => ListNumbering::None,
-        _ => ListNumbering::Disc,
+fn map_css_list_type(ty: &ListStyleType) -> ListNumbering {
+    match ty {
+        ListStyleType::None | ListStyleType::Custom(_) => ListNumbering::None,
+        ListStyleType::Disc => ListNumbering::Disc,
+        ListStyleType::Circle => ListNumbering::Circle,
+        ListStyleType::Square => ListNumbering::Square,
+        ListStyleType::Decimal | ListStyleType::DecimalLeadingZero => ListNumbering::Decimal,
+        ListStyleType::LowerRoman => ListNumbering::LowerRoman,
+        ListStyleType::UpperRoman => ListNumbering::UpperRoman,
+        ListStyleType::LowerAlpha => ListNumbering::LowerAlpha,
+        ListStyleType::UpperAlpha => ListNumbering::UpperAlpha,
     }
 }
 
-fn parse_ol_numbering(el: &ElementData) -> ListNumbering {
-    match el.attr("type").map(str::trim) {
-        Some("a") => ListNumbering::LowerAlpha,
-        Some("A") => ListNumbering::UpperAlpha,
-        Some("i") => ListNumbering::LowerRoman,
-        Some("I") => ListNumbering::UpperRoman,
-        _ => ListNumbering::Decimal,
+fn parse_ul_numbering(el: &ElementData, css_type: &ListStyleType) -> ListNumbering {
+    if let Some(attr_type) = el.attr("type").map(|t| t.trim().to_ascii_lowercase()) {
+        return match attr_type.as_str() {
+            "circle" => ListNumbering::Circle,
+            "square" => ListNumbering::Square,
+            "none" => ListNumbering::None,
+            _ => ListNumbering::Disc,
+        };
     }
+    map_css_list_type(css_type)
+}
+
+fn parse_ol_numbering(el: &ElementData, css_type: &ListStyleType) -> ListNumbering {
+    if let Some(attr_type) = el.attr("type").map(str::trim) {
+        return match attr_type {
+            "a" => ListNumbering::LowerAlpha,
+            "A" => ListNumbering::UpperAlpha,
+            "i" => ListNumbering::LowerRoman,
+            "I" => ListNumbering::UpperRoman,
+            _ => ListNumbering::Decimal,
+        };
+    }
+    map_css_list_type(css_type)
 }
 
 fn infer_th_scope(

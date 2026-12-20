@@ -18,7 +18,8 @@ use rayon::prelude::*;
 
 use crate::accessibility::mark_fragments_as_artifact;
 use crate::block::{BlockChild, BlockNode, has_visible_box};
-use crate::inline::{InlineItem, PreparedInline, TextBrush, shape_inline_items};
+use crate::inline::{ActiveDecorations, InlineItem, PreparedInline, TextBrush, shape_inline_items};
+use crate::media::resolve_background_layers;
 use crate::table::{
     layout_unpaginated_children, measure_block_intrinsic_widths, translate_fragments,
 };
@@ -337,8 +338,10 @@ pub(crate) fn render_all_page_margin_boxes(
                         },
                         kind: FragmentKind::Box {
                             background: resolved.background_color,
+                            background_layers: Vec::new(),
                             borders: charta_css::Borders::default(),
                             border_radius: charta_css::CornerRadii::default(),
+                            box_shadows: Vec::new(),
                         },
                         tag: FragmentTag::Artifact(ArtifactKind::Background),
                     },
@@ -489,8 +492,10 @@ pub(crate) fn render_all_page_margin_boxes(
                         },
                         kind: FragmentKind::Box {
                             background: job.background_color,
+                            background_layers: Vec::new(),
                             borders: charta_css::Borders::default(),
                             border_radius: charta_css::CornerRadii::default(),
+                            box_shadows: Vec::new(),
                         },
                         tag: FragmentTag::Artifact(ArtifactKind::Background),
                     },
@@ -555,6 +560,12 @@ fn prepare_margin_box<'a>(
         text: text.clone(),
         style: mb.style.clone(),
         preserve_whitespace: false,
+        decorations: ActiveDecorations::default().merge_with(
+            mb.style.text_decoration,
+            mb.style.color,
+            1.0,
+        ),
+        inline_opacity: 1.0,
         link_href: None,
         struct_node: None,
         link_struct_node: None,
@@ -978,6 +989,12 @@ fn measure_margin_box_height(
                 text: text.clone(),
                 style: style.clone(),
                 preserve_whitespace: false,
+                decorations: ActiveDecorations::default().merge_with(
+                    style.text_decoration,
+                    style.color,
+                    1.0,
+                ),
+                inline_opacity: 1.0,
                 link_href: None,
                 struct_node: None,
                 link_struct_node: None,
@@ -1042,13 +1059,16 @@ fn render_margin_box_into(
         return;
     }
 
-    if has_visible_box(style) {
+    let bg_layers = resolve_background_layers(style, None);
+    if style.visibility == charta_css::Visibility::Visible && has_visible_box(style, &bg_layers) {
         out.push(Fragment {
             rect: border_rect,
             kind: FragmentKind::Box {
                 background: style.background_color,
+                background_layers: bg_layers,
                 borders: style.borders,
                 border_radius: style.border_radius,
+                box_shadows: style.box_shadows.clone(),
             },
             tag: artifact_tag,
         });
@@ -1072,6 +1092,12 @@ fn render_margin_box_into(
                 text: text.clone(),
                 style: style.clone(),
                 preserve_whitespace: false,
+                decorations: ActiveDecorations::default().merge_with(
+                    style.text_decoration,
+                    style.color,
+                    1.0,
+                ),
+                inline_opacity: 1.0,
                 link_href: None,
                 struct_node: None,
                 link_struct_node: None,
@@ -1139,7 +1165,9 @@ pub(crate) fn extract_page_links_and_resolve(
                 // Merge adjacent runs on the same line that share an identical `(href, link_struct_node)`.
                 let mut current: Option<(String, Option<StructNodeId>, String, f32, f32)> = None;
                 for run in runs {
-                    if let Some(href) = &run.link_href {
+                    if run.visible
+                        && let Some(href) = &run.link_href
+                    {
                         let rx0 = frag.rect.x.raw() + run.x_offset.raw();
                         let rx1 = rx0 + run.advance.raw();
                         match &mut current {

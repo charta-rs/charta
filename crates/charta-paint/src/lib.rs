@@ -3,13 +3,20 @@
 //! Each page produces an independent [`PageDisplayList`] of low-level draw
 //! commands, making page rendering trivially parallelizable in later phases.
 
-use charta_css::{BorderSide, BorderStyle, Borders, Color, CornerRadii, PageSize, Pt};
+use charta_css::{
+    BackgroundPosition, BackgroundRepeat, BackgroundSize, BorderSide, BorderStyle, Borders,
+    BoxShadow, Color, CornerRadii, GradientDirection, GradientStop, HorizontalSide, PageSize, Pt,
+    RadialShape, RadialSize, TextDecorationStyle, VerticalSide,
+};
 use charta_layout::{
-    FragmentKind, FragmentTag, ImageSource, LayoutDocument, LinkAnnotation, PageFragment, Rect,
-    ShapedGlyphRun,
+    ArtifactKind, FragmentKind, FragmentTag, ImageSource, LayoutDocument, LinkAnnotation,
+    PageFragment, Rect, ResolvedBackgroundLayer, RunDecorationLine, ShapedGlyphRun,
 };
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
+
+/// Maximum background image tiles emitted along a single axis (defends against tiny-image abuse).
+const MAX_BG_TILES_PER_AXIS: usize = 256;
 
 /// A backend-agnostic drawing primitive on a single page (top-left origin, PDF points).
 #[derive(Debug, Clone, PartialEq)]
@@ -27,6 +34,50 @@ pub enum DrawCommand {
         color: Color,
         tag: FragmentTag,
     },
+    /// Linear gradient fill clipped to a rectangle or rounded rectangle.
+    FillLinearGradient {
+        rect: Rect,
+        radii: CornerRadii,
+        x1: Pt,
+        y1: Pt,
+        x2: Pt,
+        y2: Pt,
+        stops: Vec<(f32, Color)>,
+        repeating: bool,
+        tag: FragmentTag,
+    },
+    /// Radial (circular or elliptical) gradient fill clipped to a rectangle or rounded rectangle.
+    FillRadialGradient {
+        rect: Rect,
+        radii: CornerRadii,
+        cx: Pt,
+        cy: Pt,
+        rx: Pt,
+        ry: Pt,
+        stops: Vec<(f32, Color)>,
+        repeating: bool,
+        tag: FragmentTag,
+    },
+    /// Conic (sweep) gradient fill clipped to a rectangle or rounded rectangle.
+    FillConicGradient {
+        rect: Rect,
+        radii: CornerRadii,
+        cx: Pt,
+        cy: Pt,
+        start_angle_deg: f32,
+        stops: Vec<(f32, Color)>,
+        repeating: bool,
+        tag: FragmentTag,
+    },
+    /// Even-odd ring between an outer rounded rect and an inner rounded rect (used for inset shadows).
+    FillRoundedRing {
+        outer_rect: Rect,
+        outer_radii: CornerRadii,
+        inner_rect: Rect,
+        inner_radii: CornerRadii,
+        color: Color,
+        tag: FragmentTag,
+    },
     /// Stroked rounded rectangle border (for uniform borders with `border-radius`).
     StrokeRoundedRect {
         rect: Rect,
@@ -36,7 +87,7 @@ pub enum DrawCommand {
         color: Color,
         tag: FragmentTag,
     },
-    /// Stroked straight line segment (used for dashed/dotted borders and rules).
+    /// Stroked straight line segment (used for dashed/dotted borders, rules, and text decorations).
     StrokeLine {
         x1: Pt,
         y1: Pt,
@@ -44,6 +95,15 @@ pub enum DrawCommand {
         y2: Pt,
         width: Pt,
         style: BorderStyle,
+        color: Color,
+        tag: FragmentTag,
+    },
+    /// Stroked wavy horizontal line segment (used for `text-decoration-style: wavy`).
+    StrokeWavyLine {
+        x1: Pt,
+        y1: Pt,
+        x2: Pt,
+        width: Pt,
         color: Color,
         tag: FragmentTag,
     },
@@ -61,6 +121,24 @@ pub enum DrawCommand {
         source: ImageSource,
         tag: FragmentTag,
     },
+    /// Pushes a rectangular or rounded-rectangle clipping region.
+    PushClip { rect: Rect, radii: CornerRadii },
+    /// Pushes an even-odd inverse clip (`bounds` minus `hole_rect`, used for outset `box-shadow`).
+    PushClipOut {
+        bounds: Rect,
+        hole_rect: Rect,
+        hole_radii: CornerRadii,
+    },
+    /// Pops the most recently pushed clipping region.
+    PopClip,
+    /// Pushes an isolated opacity transparency group (`0.0..=1.0`).
+    PushOpacity(f32),
+    /// Pops the most recently pushed opacity group.
+    PopOpacity,
+    /// Pushes a 2D affine transformation matrix `[a, b, c, d, tx, ty]` in PDF points.
+    PushTransform([f32; 6]),
+    /// Pops the most recently pushed transformation matrix.
+    PopTransform,
 }
 
 /// Ordered draw commands and interactive link annotations for one physical page.
@@ -74,6 +152,7 @@ pub struct PageDisplayList {
 
 /// Converts a laid-out [`PageFragment`] into a [`PageDisplayList`].
 #[must_use]
+#[allow(clippy::too_many_lines)]
 pub fn paint_page(page: &PageFragment) -> PageDisplayList {
     let mut commands = Vec::with_capacity(page.fragments.len());
 
@@ -81,28 +160,62 @@ pub fn paint_page(page: &PageFragment) -> PageDisplayList {
         match &fragment.kind {
             FragmentKind::Box {
                 background,
+                background_layers,
                 borders,
                 border_radius,
+                box_shadows,
             } => {
-                if background.a > 0
-                    && fragment.rect.width.raw() > 0.0
-                    && fragment.rect.height.raw() > 0.0
-                {
-                    if border_radius.is_zero() {
-                        commands.push(DrawCommand::FillRect {
-                            rect: fragment.rect,
-                            color: *background,
-                            tag: fragment.tag,
-                        });
-                    } else {
-                        commands.push(DrawCommand::FillRoundedRect {
-                            rect: fragment.rect,
-                            radii: *border_radius,
-                            color: *background,
-                            tag: fragment.tag,
-                        });
+                if fragment.rect.width.raw() > 0.0 && fragment.rect.height.raw() > 0.0 {
+                    // 1. Outset box-shadows (painted behind background, in reverse CSS order).
+                    emit_outset_shadows(
+                        fragment.rect,
+                        *border_radius,
+                        box_shadows,
+                        fragment.tag,
+                        &mut commands,
+                    );
+
+                    // 2. Solid background-color fill.
+                    if background.a > 0 {
+                        if border_radius.is_zero() {
+                            commands.push(DrawCommand::FillRect {
+                                rect: fragment.rect,
+                                color: *background,
+                                tag: fragment.tag,
+                            });
+                        } else {
+                            commands.push(DrawCommand::FillRoundedRect {
+                                rect: fragment.rect,
+                                radii: *border_radius,
+                                color: *background,
+                                tag: fragment.tag,
+                            });
+                        }
                     }
+
+                    // 3. `background-image` layers (CSS paints last-listed layer at the bottom).
+                    for layer in background_layers.iter().rev() {
+                        emit_background_layer(
+                            fragment.rect,
+                            *border_radius,
+                            layer,
+                            fragment.tag,
+                            &mut commands,
+                        );
+                    }
+
+                    // 4. Inset box-shadows (painted above background, below borders, clipped to padding box).
+                    emit_inset_shadows(
+                        fragment.rect,
+                        *borders,
+                        *border_radius,
+                        box_shadows,
+                        fragment.tag,
+                        &mut commands,
+                    );
                 }
+
+                // 5. Borders.
                 emit_box_borders(
                     fragment.rect,
                     *borders,
@@ -113,17 +226,47 @@ pub fn paint_page(page: &PageFragment) -> PageDisplayList {
             }
             FragmentKind::TextLine { runs, .. } => {
                 for run in runs {
+                    if !run.visible {
+                        continue;
+                    }
+                    let run_x = Pt(fragment.rect.x.raw() + run.x_offset.raw());
+                    let base_y = Pt(fragment.rect.y.raw() + run.baseline_offset.raw());
+
                     if run.color.a > 0 && !run.glyphs.is_empty() {
                         let cmd_tag = match fragment.tag {
                             FragmentTag::Artifact(kind) => FragmentTag::Artifact(kind),
                             other => run.struct_node.map_or(other, FragmentTag::Struct),
                         };
                         commands.push(DrawCommand::DrawGlyphRun {
-                            x: Pt(fragment.rect.x.raw() + run.x_offset.raw()),
-                            y: Pt(fragment.rect.y.raw() + run.baseline_offset.raw()),
+                            x: run_x,
+                            y: base_y,
                             run: run.clone(),
                             tag: cmd_tag,
                         });
+                    }
+
+                    if !run.decorations.is_empty() && run.advance.raw() > 0.0 {
+                        let dec_tag = match fragment.tag {
+                            FragmentTag::Artifact(kind) => FragmentTag::Artifact(kind),
+                            _ => FragmentTag::Artifact(ArtifactKind::Layout),
+                        };
+                        for line in [
+                            run.decorations.underline,
+                            run.decorations.overline,
+                            run.decorations.line_through,
+                        ]
+                        .into_iter()
+                        .flatten()
+                        {
+                            emit_text_decoration_line(
+                                run_x,
+                                base_y,
+                                run.advance,
+                                line,
+                                dec_tag,
+                                &mut commands,
+                            );
+                        }
                     }
                 }
             }
@@ -137,6 +280,17 @@ pub fn paint_page(page: &PageFragment) -> PageDisplayList {
                     });
                 }
             }
+            FragmentKind::PushClip { radii } => {
+                commands.push(DrawCommand::PushClip {
+                    rect: fragment.rect,
+                    radii: *radii,
+                });
+            }
+            FragmentKind::PopClip => commands.push(DrawCommand::PopClip),
+            FragmentKind::PushOpacity(o) => commands.push(DrawCommand::PushOpacity(*o)),
+            FragmentKind::PopOpacity => commands.push(DrawCommand::PopOpacity),
+            FragmentKind::PushTransform(m) => commands.push(DrawCommand::PushTransform(*m)),
+            FragmentKind::PopTransform => commands.push(DrawCommand::PopTransform),
         }
     }
 
@@ -163,6 +317,769 @@ pub fn paint_document(layout: &LayoutDocument) -> Vec<PageDisplayList> {
     }
     layout.pages.iter().map(paint_page).collect()
 }
+
+// ---------------------------------------------------------------------------
+// Text Decorations
+// ---------------------------------------------------------------------------
+
+fn emit_text_decoration_line(
+    run_x: Pt,
+    baseline_y: Pt,
+    advance: Pt,
+    dec: RunDecorationLine,
+    tag: FragmentTag,
+    out: &mut Vec<DrawCommand>,
+) {
+    if dec.color.a == 0 || dec.thickness.raw() <= 0.0 || advance.raw() <= 0.0 {
+        return;
+    }
+    let x1 = run_x.raw();
+    let x2 = x1 + advance.raw();
+    let cy = baseline_y.raw() + dec.y_offset.raw();
+    let t = dec.thickness.raw();
+
+    match dec.style {
+        TextDecorationStyle::Solid => {
+            out.push(DrawCommand::FillRect {
+                rect: Rect {
+                    x: Pt(x1),
+                    y: Pt(cy - t * 0.5),
+                    width: advance,
+                    height: Pt(t),
+                },
+                color: dec.color,
+                tag,
+            });
+        }
+        TextDecorationStyle::Double => {
+            let line_t = (t * 0.75).max(0.4);
+            let gap = (line_t * 1.1).max(0.6);
+            out.push(DrawCommand::FillRect {
+                rect: Rect {
+                    x: Pt(x1),
+                    y: Pt(cy - gap * 0.5 - line_t),
+                    width: advance,
+                    height: Pt(line_t),
+                },
+                color: dec.color,
+                tag,
+            });
+            out.push(DrawCommand::FillRect {
+                rect: Rect {
+                    x: Pt(x1),
+                    y: Pt(cy + gap * 0.5),
+                    width: advance,
+                    height: Pt(line_t),
+                },
+                color: dec.color,
+                tag,
+            });
+        }
+        TextDecorationStyle::Dashed => {
+            out.push(DrawCommand::StrokeLine {
+                x1: Pt(x1),
+                y1: Pt(cy),
+                x2: Pt(x2),
+                y2: Pt(cy),
+                width: Pt(t),
+                style: BorderStyle::Dashed,
+                color: dec.color,
+                tag,
+            });
+        }
+        TextDecorationStyle::Dotted => {
+            out.push(DrawCommand::StrokeLine {
+                x1: Pt(x1),
+                y1: Pt(cy),
+                x2: Pt(x2),
+                y2: Pt(cy),
+                width: Pt(t),
+                style: BorderStyle::Dotted,
+                color: dec.color,
+                tag,
+            });
+        }
+        TextDecorationStyle::Wavy => {
+            out.push(DrawCommand::StrokeWavyLine {
+                x1: Pt(x1),
+                y1: Pt(cy),
+                x2: Pt(x2),
+                width: Pt(t),
+                color: dec.color,
+                tag,
+            });
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Box Shadows (Outset & Inset, Crisp & Layered Vector Blur)
+// ---------------------------------------------------------------------------
+
+fn expand_rect(rect: Rect, delta: f32) -> Rect {
+    Rect {
+        x: Pt(rect.x.raw() - delta),
+        y: Pt(rect.y.raw() - delta),
+        width: Pt((rect.width.raw() + 2.0 * delta).max(0.0)),
+        height: Pt((rect.height.raw() + 2.0 * delta).max(0.0)),
+    }
+}
+
+fn adjust_radii(radii: CornerRadii, delta: f32) -> CornerRadii {
+    let adj = |r: Pt| {
+        if delta > 0.0 && r.raw() <= 0.0 {
+            Pt(delta.max(0.0))
+        } else if r.raw() <= 0.0 {
+            Pt::ZERO
+        } else {
+            Pt((r.raw() + delta).max(0.0))
+        }
+    };
+    CornerRadii {
+        top_left: adj(radii.top_left),
+        top_right: adj(radii.top_right),
+        bottom_right: adj(radii.bottom_right),
+        bottom_left: adj(radii.bottom_left),
+    }
+}
+
+fn union_rect(a: Rect, b: Rect) -> Rect {
+    let min_x = a.x.raw().min(b.x.raw());
+    let min_y = a.y.raw().min(b.y.raw());
+    let max_x = (a.x.raw() + a.width.raw()).max(b.x.raw() + b.width.raw());
+    let max_y = (a.y.raw() + a.height.raw()).max(b.y.raw() + b.height.raw());
+    Rect {
+        x: Pt(min_x),
+        y: Pt(min_y),
+        width: Pt((max_x - min_x).max(0.0)),
+        height: Pt((max_y - min_y).max(0.0)),
+    }
+}
+
+fn emit_outset_shadows(
+    rect: Rect,
+    radii: CornerRadii,
+    shadows: &[BoxShadow],
+    tag: FragmentTag,
+    out: &mut Vec<DrawCommand>,
+) {
+    for shadow in shadows.iter().rev() {
+        if shadow.inset || shadow.color.a == 0 {
+            continue;
+        }
+        let spread = shadow.spread_radius.raw();
+        let blur = shadow.blur_radius.raw().max(0.0);
+        let shifted = Rect {
+            x: Pt(rect.x.raw() + shadow.offset_x.raw()),
+            y: Pt(rect.y.raw() + shadow.offset_y.raw()),
+            width: rect.width,
+            height: rect.height,
+        };
+        let base_rect = expand_rect(shifted, spread);
+        if base_rect.width.raw() + blur * 2.0 <= 0.0 || base_rect.height.raw() + blur * 2.0 <= 0.0 {
+            continue;
+        }
+
+        let outer_extent = expand_rect(base_rect, blur + 2.0);
+        let clip_bounds = expand_rect(union_rect(rect, outer_extent), 2.0);
+        out.push(DrawCommand::PushClipOut {
+            bounds: clip_bounds,
+            hole_rect: rect,
+            hole_radii: radii,
+        });
+
+        let base_radii = adjust_radii(radii, spread);
+        if blur <= 0.1 {
+            if base_radii.is_zero() {
+                out.push(DrawCommand::FillRect {
+                    rect: base_rect,
+                    color: shadow.color,
+                    tag,
+                });
+            } else {
+                out.push(DrawCommand::FillRoundedRect {
+                    rect: base_rect,
+                    radii: base_radii,
+                    color: shadow.color,
+                    tag,
+                });
+            }
+        } else {
+            // Layered concentric shells approximating Gaussian blur falloff in pure vector PDF.
+            let steps = (blur * 0.75).ceil().clamp(6.0, 14.0) as usize;
+            let target_alpha = f32::from(shadow.color.a) / 255.0;
+            // Solve 1 - (1 - a)^steps == target_alpha so core opacity matches `shadow.color.a`.
+            let step_alpha = 1.0 - (1.0 - target_alpha).powf(1.0 / (steps as f32));
+            let a_u8 = (step_alpha * 255.0).round().clamp(1.0, 255.0) as u8;
+            let layer_color = Color::rgba(shadow.color.r, shadow.color.g, shadow.color.b, a_u8);
+
+            for i in 0..steps {
+                // `t` goes from 1.0 (outermost soft edge) down to -0.35 (innermost core).
+                let frac = (i as f32) / ((steps - 1).max(1) as f32);
+                let delta = blur * (1.0 - frac * 1.35);
+                let shell_rect = expand_rect(base_rect, delta);
+                if shell_rect.width.raw() <= 0.0 || shell_rect.height.raw() <= 0.0 {
+                    continue;
+                }
+                let shell_radii = adjust_radii(base_radii, delta);
+                if shell_radii.is_zero() {
+                    out.push(DrawCommand::FillRect {
+                        rect: shell_rect,
+                        color: layer_color,
+                        tag,
+                    });
+                } else {
+                    out.push(DrawCommand::FillRoundedRect {
+                        rect: shell_rect,
+                        radii: shell_radii,
+                        color: layer_color,
+                        tag,
+                    });
+                }
+            }
+        }
+
+        out.push(DrawCommand::PopClip);
+    }
+}
+
+fn emit_inset_shadows(
+    rect: Rect,
+    borders: Borders,
+    radii: CornerRadii,
+    shadows: &[BoxShadow],
+    tag: FragmentTag,
+    out: &mut Vec<DrawCommand>,
+) {
+    let has_inset = shadows.iter().any(|s| s.inset && s.color.a > 0);
+    if !has_inset {
+        return;
+    }
+
+    let bw = borders.widths();
+    let pad_rect = Rect {
+        x: Pt(rect.x.raw() + bw.left.raw()),
+        y: Pt(rect.y.raw() + bw.top.raw()),
+        width: Pt((rect.width.raw() - bw.horizontal().raw()).max(0.0)),
+        height: Pt((rect.height.raw() - bw.vertical().raw()).max(0.0)),
+    };
+    if pad_rect.width.raw() <= 0.0 || pad_rect.height.raw() <= 0.0 {
+        return;
+    }
+    let pad_radii = CornerRadii {
+        top_left: Pt((radii.top_left.raw() - bw.left.raw().max(bw.top.raw())).max(0.0)),
+        top_right: Pt((radii.top_right.raw() - bw.right.raw().max(bw.top.raw())).max(0.0)),
+        bottom_right: Pt((radii.bottom_right.raw() - bw.right.raw().max(bw.bottom.raw())).max(0.0)),
+        bottom_left: Pt((radii.bottom_left.raw() - bw.left.raw().max(bw.bottom.raw())).max(0.0)),
+    };
+
+    out.push(DrawCommand::PushClip {
+        rect: pad_rect,
+        radii: pad_radii,
+    });
+
+    for shadow in shadows.iter().rev() {
+        if !shadow.inset || shadow.color.a == 0 {
+            continue;
+        }
+        let spread = shadow.spread_radius.raw();
+        let blur = shadow.blur_radius.raw().max(0.0);
+        let shifted = Rect {
+            x: Pt(pad_rect.x.raw() + shadow.offset_x.raw()),
+            y: Pt(pad_rect.y.raw() + shadow.offset_y.raw()),
+            width: pad_rect.width,
+            height: pad_rect.height,
+        };
+        let outer_bounds = expand_rect(union_rect(pad_rect, shifted), blur + spread.abs() + 4.0);
+
+        if blur <= 0.1 {
+            let inner = expand_rect(shifted, -spread);
+            let inner_radii = adjust_radii(pad_radii, -spread);
+            out.push(DrawCommand::FillRoundedRing {
+                outer_rect: outer_bounds,
+                outer_radii: CornerRadii::default(),
+                inner_rect: inner,
+                inner_radii,
+                color: shadow.color,
+                tag,
+            });
+        } else {
+            let steps = (blur * 0.75).ceil().clamp(6.0, 14.0) as usize;
+            let target_alpha = f32::from(shadow.color.a) / 255.0;
+            let step_alpha = 1.0 - (1.0 - target_alpha).powf(1.0 / (steps as f32));
+            let a_u8 = (step_alpha * 255.0).round().clamp(1.0, 255.0) as u8;
+            let layer_color = Color::rgba(shadow.color.r, shadow.color.g, shadow.color.b, a_u8);
+
+            for i in 0..steps {
+                let frac = (i as f32) / ((steps - 1).max(1) as f32);
+                let shrink = spread + blur * (1.0 - frac * 1.35);
+                let inner = expand_rect(shifted, -shrink);
+                let inner_radii = adjust_radii(pad_radii, -shrink);
+                out.push(DrawCommand::FillRoundedRing {
+                    outer_rect: outer_bounds,
+                    outer_radii: CornerRadii::default(),
+                    inner_rect: inner,
+                    inner_radii,
+                    color: layer_color,
+                    tag,
+                });
+            }
+        }
+    }
+
+    out.push(DrawCommand::PopClip);
+}
+
+// ---------------------------------------------------------------------------
+// Background Images & Gradients
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_lines)]
+fn emit_background_layer(
+    rect: Rect,
+    radii: CornerRadii,
+    layer: &ResolvedBackgroundLayer,
+    tag: FragmentTag,
+    out: &mut Vec<DrawCommand>,
+) {
+    let w = rect.width.raw();
+    let h = rect.height.raw();
+    if w <= 0.0 || h <= 0.0 {
+        return;
+    }
+
+    match layer {
+        ResolvedBackgroundLayer::LinearGradient {
+            direction,
+            stops,
+            repeating,
+        } => {
+            let angle_rad = match *direction {
+                GradientDirection::Angle(deg) => deg.to_radians(),
+                GradientDirection::ToCorner(hs, vs) => {
+                    // CSS Images 3 §3.2.1 magic corner gradient line: perpendicular to corner diagonal.
+                    let dx = match hs {
+                        HorizontalSide::Right => h,
+                        HorizontalSide::Left => -h,
+                    };
+                    let dy = match vs {
+                        VerticalSide::Top => -w,
+                        VerticalSide::Bottom => w,
+                    };
+                    // Convert screen vector (dx, dy) to CSS bearing angle (0 = up, 90 = right).
+                    dx.atan2(-dy)
+                }
+            };
+            // CSS bearing: 0rad = up (0, -1), pi/2 = right (1, 0), pi = down (0, 1).
+            let ux = angle_rad.sin();
+            let uy = -angle_rad.cos();
+            let grad_len = (w * ux.abs() + h * uy.abs()).max(1e-3);
+            let cx = rect.x.raw() + w * 0.5;
+            let cy = rect.y.raw() + h * 0.5;
+            let half = grad_len * 0.5;
+            let x1 = cx - ux * half;
+            let y1 = cy - uy * half;
+            let x2 = cx + ux * half;
+            let y2 = cy + uy * half;
+
+            let (norm_stops, gx1, gy1, gx2, gy2) =
+                normalize_linear_stops(stops, grad_len, x1, y1, x2, y2, *repeating);
+            if norm_stops.len() >= 2 {
+                out.push(DrawCommand::FillLinearGradient {
+                    rect,
+                    radii,
+                    x1: Pt(gx1),
+                    y1: Pt(gy1),
+                    x2: Pt(gx2),
+                    y2: Pt(gy2),
+                    stops: norm_stops,
+                    repeating: *repeating,
+                    tag,
+                });
+            }
+        }
+        ResolvedBackgroundLayer::RadialGradient {
+            shape,
+            size,
+            position,
+            stops,
+            repeating,
+        } => {
+            let cx = rect.x.raw() + position.x.resolve(rect.width).raw();
+            let cy = rect.y.raw() + position.y.resolve(rect.height).raw();
+            let (rx, ry) = resolve_radial_radii(rect, cx, cy, *shape, *size);
+            let ref_len = rx.max(ry).max(1e-3);
+            let norm_stops = normalize_stops(stops, ref_len);
+            if norm_stops.len() >= 2 && rx > 0.0 && ry > 0.0 {
+                out.push(DrawCommand::FillRadialGradient {
+                    rect,
+                    radii,
+                    cx: Pt(cx),
+                    cy: Pt(cy),
+                    rx: Pt(rx),
+                    ry: Pt(ry),
+                    stops: norm_stops,
+                    repeating: *repeating,
+                    tag,
+                });
+            }
+        }
+        ResolvedBackgroundLayer::ConicGradient {
+            from_angle,
+            position,
+            stops,
+            repeating,
+        } => {
+            let cx = rect.x.raw() + position.x.resolve(rect.width).raw();
+            let cy = rect.y.raw() + position.y.resolve(rect.height).raw();
+            let norm_stops = normalize_stops(stops, 100.0);
+            if norm_stops.len() >= 2 {
+                out.push(DrawCommand::FillConicGradient {
+                    rect,
+                    radii,
+                    cx: Pt(cx),
+                    cy: Pt(cy),
+                    start_angle_deg: *from_angle,
+                    stops: norm_stops,
+                    repeating: *repeating,
+                    tag,
+                });
+            }
+        }
+        ResolvedBackgroundLayer::Image {
+            source,
+            natural_width,
+            natural_height,
+            size,
+            position,
+            repeat,
+        } => {
+            emit_background_image(
+                rect,
+                radii,
+                source,
+                *natural_width,
+                *natural_height,
+                *size,
+                *position,
+                *repeat,
+                tag,
+                out,
+            );
+        }
+    }
+}
+
+fn normalize_linear_stops(
+    stops: &[GradientStop],
+    grad_len: f32,
+    x1: f32,
+    y1: f32,
+    x2: f32,
+    y2: f32,
+    repeating: bool,
+) -> (Vec<(f32, Color)>, f32, f32, f32, f32) {
+    let raw = normalize_stops_unclamped(stops, grad_len);
+    if !repeating || raw.len() < 2 {
+        let clamped: Vec<(f32, Color)> = raw
+            .into_iter()
+            .map(|(p, c)| (p.clamp(0.0, 1.0), c))
+            .collect();
+        return (clamped, x1, y1, x2, y2);
+    }
+    let first = raw[0].0;
+    let last = raw[raw.len() - 1].0;
+    let span = last - first;
+    if span <= 1e-4 {
+        let clamped: Vec<(f32, Color)> = raw
+            .into_iter()
+            .map(|(p, c)| (p.clamp(0.0, 1.0), c))
+            .collect();
+        return (clamped, x1, y1, x2, y2);
+    }
+    let dx = x2 - x1;
+    let dy = y2 - y1;
+    let nx1 = x1 + dx * first;
+    let ny1 = y1 + dy * first;
+    let nx2 = x1 + dx * last;
+    let ny2 = y1 + dy * last;
+    let rescaled = raw
+        .into_iter()
+        .map(|(p, c)| (((p - first) / span).clamp(0.0, 1.0), c))
+        .collect();
+    (rescaled, nx1, ny1, nx2, ny2)
+}
+
+fn normalize_stops(stops: &[GradientStop], ref_len: f32) -> Vec<(f32, Color)> {
+    normalize_stops_unclamped(stops, ref_len)
+        .into_iter()
+        .map(|(p, c)| (p.clamp(0.0, 1.0), c))
+        .collect()
+}
+
+fn normalize_stops_unclamped(stops: &[GradientStop], ref_len: f32) -> Vec<(f32, Color)> {
+    if stops.len() < 2 {
+        return Vec::new();
+    }
+    let mut positions: Vec<Option<f32>> = stops
+        .iter()
+        .map(|s| {
+            s.position.map(|lp| match lp {
+                charta_css::LengthOrPercent::Percent(p) => p / 100.0,
+                charta_css::LengthOrPercent::Length(pt) => {
+                    if ref_len > 0.0 {
+                        pt.raw() / ref_len
+                    } else {
+                        0.0
+                    }
+                }
+            })
+        })
+        .collect();
+
+    if positions[0].is_none() {
+        positions[0] = Some(0.0);
+    }
+    let last_idx = positions.len() - 1;
+    if positions[last_idx].is_none() {
+        positions[last_idx] = Some(1.0);
+    }
+
+    // Ensure non-decreasing specified stops per CSS Images 3 §3.4.3.
+    let mut running_max = positions[0].unwrap_or(0.0);
+    for slot in &mut positions {
+        if let Some(p) = *slot {
+            if p < running_max {
+                *slot = Some(running_max);
+            } else {
+                running_max = p;
+            }
+        }
+    }
+
+    // Linearly interpolate any unspecified intermediate stops.
+    let mut i = 0;
+    while i < positions.len() {
+        if positions[i].is_none() {
+            let start_idx = i - 1;
+            let start_val = positions[start_idx].unwrap_or(0.0);
+            let mut end_idx = i + 1;
+            while end_idx < positions.len() && positions[end_idx].is_none() {
+                end_idx += 1;
+            }
+            let end_val = positions[end_idx].unwrap_or(1.0);
+            let count = (end_idx - start_idx) as f32;
+            for (offset, slot) in positions[(start_idx + 1)..end_idx].iter_mut().enumerate() {
+                let t = ((offset + 1) as f32) / count;
+                *slot = Some(start_val + (end_val - start_val) * t);
+            }
+            i = end_idx;
+        } else {
+            i += 1;
+        }
+    }
+
+    positions
+        .into_iter()
+        .zip(stops.iter())
+        .map(|(p, s)| (p.unwrap_or(0.0), s.color))
+        .collect()
+}
+
+fn resolve_radial_radii(
+    rect: Rect,
+    cx: f32,
+    cy: f32,
+    shape: RadialShape,
+    size: RadialSize,
+) -> (f32, f32) {
+    let left = (cx - rect.x.raw()).abs();
+    let right = (rect.x.raw() + rect.width.raw() - cx).abs();
+    let top = (cy - rect.y.raw()).abs();
+    let bottom = (rect.y.raw() + rect.height.raw() - cy).abs();
+
+    let min_x = left.min(right);
+    let max_x = left.max(right);
+    let min_y = top.min(bottom);
+    let max_y = top.max(bottom);
+
+    match size {
+        RadialSize::Explicit(a, b) => {
+            let rx = a.resolve(rect.width).raw().max(0.0);
+            let ry = match b {
+                Some(v) => v.resolve(rect.height).raw().max(0.0),
+                None => rx,
+            };
+            (rx, ry)
+        }
+        RadialSize::ClosestSide => match shape {
+            RadialShape::Circle => {
+                let r = min_x.min(min_y);
+                (r, r)
+            }
+            RadialShape::Ellipse => (min_x, min_y),
+        },
+        RadialSize::FarthestSide => match shape {
+            RadialShape::Circle => {
+                let r = max_x.max(max_y);
+                (r, r)
+            }
+            RadialShape::Ellipse => (max_x, max_y),
+        },
+        RadialSize::ClosestCorner => match shape {
+            RadialShape::Circle => {
+                let r = min_x.hypot(min_y);
+                (r, r)
+            }
+            RadialShape::Ellipse => {
+                let scale = std::f32::consts::SQRT_2;
+                (min_x * scale, min_y * scale)
+            }
+        },
+        RadialSize::FarthestCorner => match shape {
+            RadialShape::Circle => {
+                let r = max_x.hypot(max_y);
+                (r, r)
+            }
+            RadialShape::Ellipse => {
+                let scale = std::f32::consts::SQRT_2;
+                (max_x * scale, max_y * scale)
+            }
+        },
+    }
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn emit_background_image(
+    rect: Rect,
+    radii: CornerRadii,
+    source: &ImageSource,
+    natural_w: Pt,
+    natural_h: Pt,
+    size: BackgroundSize,
+    position: BackgroundPosition,
+    repeat: BackgroundRepeat,
+    tag: FragmentTag,
+    out: &mut Vec<DrawCommand>,
+) {
+    let bw = rect.width.raw();
+    let bh = rect.height.raw();
+    let nw = natural_w.raw().max(1.0);
+    let nh = natural_h.raw().max(1.0);
+    let ratio = nw / nh;
+
+    let (tile_w, tile_h) = match size {
+        BackgroundSize::Auto => (nw, nh),
+        BackgroundSize::Cover => {
+            let s = (bw / nw).max(bh / nh);
+            (nw * s, nh * s)
+        }
+        BackgroundSize::Contain => {
+            let s = (bw / nw).min(bh / nh);
+            (nw * s, nh * s)
+        }
+        BackgroundSize::Explicit(w_opt, h_opt) => match (w_opt, h_opt) {
+            (Some(w_lp), Some(h_lp)) => (
+                w_lp.resolve(rect.width).raw().max(1.0),
+                h_lp.resolve(rect.height).raw().max(1.0),
+            ),
+            (Some(w_lp), None) => {
+                let tw = w_lp.resolve(rect.width).raw().max(1.0);
+                (tw, (tw / ratio).max(1.0))
+            }
+            (None, Some(h_lp)) => {
+                let th = h_lp.resolve(rect.height).raw().max(1.0);
+                ((th * ratio).max(1.0), th)
+            }
+            (None, None) => (nw, nh),
+        },
+    };
+
+    if tile_w <= 0.0 || tile_h <= 0.0 {
+        return;
+    }
+
+    // CSS `background-position` percentage aligns `p%` of image to `p%` of container.
+    let anchor_x = rect.x.raw()
+        + match position.x {
+            charta_css::LengthOrPercent::Percent(p) => (bw - tile_w) * (p / 100.0),
+            charta_css::LengthOrPercent::Length(pt) => pt.raw(),
+        };
+    let anchor_y = rect.y.raw()
+        + match position.y {
+            charta_css::LengthOrPercent::Percent(p) => (bh - tile_h) * (p / 100.0),
+            charta_css::LengthOrPercent::Length(pt) => pt.raw(),
+        };
+
+    let repeat_x = matches!(repeat, BackgroundRepeat::Repeat | BackgroundRepeat::RepeatX);
+    let repeat_y = matches!(repeat, BackgroundRepeat::Repeat | BackgroundRepeat::RepeatY);
+
+    let start_x = if repeat_x {
+        let mut x = anchor_x;
+        while x > rect.x.raw() {
+            x -= tile_w;
+        }
+        x
+    } else {
+        anchor_x
+    };
+    let start_y = if repeat_y {
+        let mut y = anchor_y;
+        while y > rect.y.raw() {
+            y -= tile_h;
+        }
+        y
+    } else {
+        anchor_y
+    };
+
+    let end_x = rect.x.raw() + bw;
+    let end_y = rect.y.raw() + bh;
+
+    out.push(DrawCommand::PushClip { rect, radii });
+
+    let mut y = start_y;
+    let mut rows = 0_usize;
+    while rows < MAX_BG_TILES_PER_AXIS {
+        let mut x = start_x;
+        let mut cols = 0_usize;
+        while cols < MAX_BG_TILES_PER_AXIS {
+            out.push(DrawCommand::DrawImage {
+                rect: Rect {
+                    x: Pt(x),
+                    y: Pt(y),
+                    width: Pt(tile_w),
+                    height: Pt(tile_h),
+                },
+                clip_rect: None,
+                source: source.clone(),
+                tag,
+            });
+            cols += 1;
+            if !repeat_x {
+                break;
+            }
+            x += tile_w;
+            if x >= end_x {
+                break;
+            }
+        }
+        rows += 1;
+        if !repeat_y {
+            break;
+        }
+        y += tile_h;
+        if y >= end_y {
+            break;
+        }
+    }
+
+    out.push(DrawCommand::PopClip);
+}
+
+// ---------------------------------------------------------------------------
+// Borders
+// ---------------------------------------------------------------------------
 
 fn emit_box_borders(
     rect: Rect,
@@ -409,6 +1326,7 @@ mod tests {
                 },
                 kind: FragmentKind::Box {
                     background: Color::rgb(240, 240, 240),
+                    background_layers: Vec::new(),
                     borders: Borders {
                         top: BorderSide {
                             width: Pt(2.0),
@@ -428,6 +1346,7 @@ mod tests {
                         right: BorderSide::default(),
                     },
                     border_radius: CornerRadii::default(),
+                    box_shadows: Vec::new(),
                 },
                 tag: FragmentTag::None,
             }],
@@ -444,5 +1363,125 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn paints_gradients_shadows_decorations_and_state_stack() {
+        use charta_css::{GradientStop, LengthOrPercent};
+        use charta_layout::Fragment;
+
+        let page = PageFragment {
+            page_number: 1,
+            page_name: None,
+            is_blank: false,
+            style: PageStyle::default(),
+            links: Vec::new(),
+            fragments: vec![
+                Fragment {
+                    rect: Rect {
+                        x: Pt(10.0),
+                        y: Pt(10.0),
+                        width: Pt(120.0),
+                        height: Pt(60.0),
+                    },
+                    kind: FragmentKind::PushTransform([1.0, 0.0, 0.0, 1.0, 5.0, 5.0]),
+                    tag: FragmentTag::None,
+                },
+                Fragment {
+                    rect: Rect {
+                        x: Pt(10.0),
+                        y: Pt(10.0),
+                        width: Pt(120.0),
+                        height: Pt(60.0),
+                    },
+                    kind: FragmentKind::PushOpacity(0.5),
+                    tag: FragmentTag::None,
+                },
+                Fragment {
+                    rect: Rect {
+                        x: Pt(10.0),
+                        y: Pt(10.0),
+                        width: Pt(120.0),
+                        height: Pt(60.0),
+                    },
+                    kind: FragmentKind::Box {
+                        background: Color::WHITE,
+                        background_layers: vec![ResolvedBackgroundLayer::LinearGradient {
+                            direction: GradientDirection::Angle(90.0),
+                            stops: vec![
+                                GradientStop {
+                                    color: Color::rgb(255, 0, 0),
+                                    position: None,
+                                },
+                                GradientStop {
+                                    color: Color::rgb(0, 0, 255),
+                                    position: Some(LengthOrPercent::Percent(100.0)),
+                                },
+                            ],
+                            repeating: false,
+                        }],
+                        borders: Borders::default(),
+                        border_radius: CornerRadii::uniform(Pt(6.0)),
+                        box_shadows: vec![
+                            BoxShadow {
+                                inset: false,
+                                offset_x: Pt(0.0),
+                                offset_y: Pt(4.0),
+                                blur_radius: Pt(8.0),
+                                spread_radius: Pt::ZERO,
+                                color: Color::rgba(0, 0, 0, 80),
+                            },
+                            BoxShadow {
+                                inset: true,
+                                offset_x: Pt(0.0),
+                                offset_y: Pt(1.0),
+                                blur_radius: Pt(0.0),
+                                spread_radius: Pt(1.0),
+                                color: Color::rgba(255, 255, 255, 128),
+                            },
+                        ],
+                    },
+                    tag: FragmentTag::None,
+                },
+                Fragment {
+                    rect: Rect::default(),
+                    kind: FragmentKind::PopOpacity,
+                    tag: FragmentTag::None,
+                },
+                Fragment {
+                    rect: Rect::default(),
+                    kind: FragmentKind::PopTransform,
+                    tag: FragmentTag::None,
+                },
+            ],
+        };
+
+        let dl = paint_page(&page);
+        assert!(
+            dl.commands
+                .iter()
+                .any(|c| matches!(c, DrawCommand::FillLinearGradient { .. }))
+        );
+        assert!(
+            dl.commands
+                .iter()
+                .any(|c| matches!(c, DrawCommand::PushClipOut { .. }))
+        );
+        assert!(
+            dl.commands
+                .iter()
+                .any(|c| matches!(c, DrawCommand::FillRoundedRing { .. }))
+        );
+        assert!(
+            dl.commands
+                .iter()
+                .any(|c| matches!(c, DrawCommand::PushOpacity(_)))
+        );
+        assert!(
+            dl.commands
+                .iter()
+                .any(|c| matches!(c, DrawCommand::PushTransform(_)))
+        );
     }
 }

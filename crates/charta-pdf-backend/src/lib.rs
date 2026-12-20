@@ -28,7 +28,10 @@ use krilla::metadata::{Metadata, TextDirection as KrillaTextDirection};
 use krilla::num::NormalizedF32;
 use krilla::outline::{Outline, OutlineNode};
 use krilla::page::PageSettings;
-use krilla::paint::{Fill, FillRule, LineCap, LineJoin, Stroke, StrokeDash};
+use krilla::paint::{
+    Fill, FillRule, LineCap, LineJoin, LinearGradient, RadialGradient, SpreadMethod, Stop, Stroke,
+    StrokeDash, SweepGradient,
+};
 use krilla::surface::Location;
 use krilla::tagging::{
     Artifact, ArtifactType, ContentTag, Identifier, ListNumbering as KrillaListNumbering,
@@ -211,6 +214,9 @@ pub fn emit_pdf_with_metadata(
 
         let mut page = document.start_page_with(page_settings);
         let mut surface = page.surface();
+        let mut clip_stack: Vec<bool> = Vec::new();
+        let mut opacity_stack: Vec<bool> = Vec::new();
+        let mut transform_stack: Vec<bool> = Vec::new();
 
         for cmd in &page_dl.commands {
             match cmd {
@@ -260,6 +266,201 @@ pub fn emit_pdf_with_metadata(
                             surface.start_tagged(make_artifact_content_tag(*tag, krect));
                         }
                         surface.set_fill(Some(make_fill(*color)));
+                        surface.set_stroke(None);
+                        surface.draw_path(&path);
+                        if tagging_enabled {
+                            surface.end_tagged();
+                        }
+                    }
+                }
+                DrawCommand::FillLinearGradient {
+                    rect,
+                    radii,
+                    x1,
+                    y1,
+                    x2,
+                    y2,
+                    stops,
+                    repeating,
+                    tag,
+                } => {
+                    if stops.len() < 2 {
+                        continue;
+                    }
+                    if let Some(path) = build_box_path(*rect, *radii) {
+                        let grad = LinearGradient {
+                            x1: x1.raw(),
+                            y1: y1.raw(),
+                            x2: x2.raw(),
+                            y2: y2.raw(),
+                            transform: Transform::identity(),
+                            spread_method: if *repeating {
+                                SpreadMethod::Repeat
+                            } else {
+                                SpreadMethod::Pad
+                            },
+                            stops: make_gradient_stops(stops),
+                            anti_alias: true,
+                        };
+                        if tagging_enabled {
+                            let krect = KrillaRect::from_xywh(
+                                rect.x.raw(),
+                                rect.y.raw(),
+                                rect.width.raw(),
+                                rect.height.raw(),
+                            );
+                            surface.start_tagged(make_artifact_content_tag(*tag, krect));
+                        }
+                        surface.set_fill(Some(Fill {
+                            paint: grad.into(),
+                            opacity: NormalizedF32::ONE,
+                            rule: FillRule::NonZero,
+                        }));
+                        surface.set_stroke(None);
+                        surface.draw_path(&path);
+                        if tagging_enabled {
+                            surface.end_tagged();
+                        }
+                    }
+                }
+                DrawCommand::FillRadialGradient {
+                    rect,
+                    radii,
+                    cx,
+                    cy,
+                    rx,
+                    ry,
+                    stops,
+                    repeating,
+                    tag,
+                } => {
+                    if stops.len() < 2 || rx.raw() <= 0.0 || ry.raw() <= 0.0 {
+                        continue;
+                    }
+                    if let Some(path) = build_box_path(*rect, *radii) {
+                        let grad = RadialGradient {
+                            fx: 0.0,
+                            fy: 0.0,
+                            fr: 0.0,
+                            cx: 0.0,
+                            cy: 0.0,
+                            cr: 1.0,
+                            transform: Transform::from_row(
+                                rx.raw(),
+                                0.0,
+                                0.0,
+                                ry.raw(),
+                                cx.raw(),
+                                cy.raw(),
+                            ),
+                            spread_method: if *repeating {
+                                SpreadMethod::Repeat
+                            } else {
+                                SpreadMethod::Pad
+                            },
+                            stops: make_gradient_stops(stops),
+                            anti_alias: true,
+                        };
+                        if tagging_enabled {
+                            let krect = KrillaRect::from_xywh(
+                                rect.x.raw(),
+                                rect.y.raw(),
+                                rect.width.raw(),
+                                rect.height.raw(),
+                            );
+                            surface.start_tagged(make_artifact_content_tag(*tag, krect));
+                        }
+                        surface.set_fill(Some(Fill {
+                            paint: grad.into(),
+                            opacity: NormalizedF32::ONE,
+                            rule: FillRule::NonZero,
+                        }));
+                        surface.set_stroke(None);
+                        surface.draw_path(&path);
+                        if tagging_enabled {
+                            surface.end_tagged();
+                        }
+                    }
+                }
+                DrawCommand::FillConicGradient {
+                    rect,
+                    radii,
+                    cx,
+                    cy,
+                    start_angle_deg,
+                    stops,
+                    repeating,
+                    tag,
+                } => {
+                    if stops.len() < 2 {
+                        continue;
+                    }
+                    if let Some(path) = build_box_path(*rect, *radii) {
+                        let grad = SweepGradient {
+                            cx: cx.raw(),
+                            cy: cy.raw(),
+                            start_angle: 0.0,
+                            end_angle: 360.0,
+                            transform: Transform::from_rotate_at(
+                                start_angle_deg - 90.0,
+                                cx.raw(),
+                                cy.raw(),
+                            ),
+                            spread_method: if *repeating {
+                                SpreadMethod::Repeat
+                            } else {
+                                SpreadMethod::Pad
+                            },
+                            stops: make_gradient_stops(stops),
+                            anti_alias: true,
+                        };
+                        if tagging_enabled {
+                            let krect = KrillaRect::from_xywh(
+                                rect.x.raw(),
+                                rect.y.raw(),
+                                rect.width.raw(),
+                                rect.height.raw(),
+                            );
+                            surface.start_tagged(make_artifact_content_tag(*tag, krect));
+                        }
+                        surface.set_fill(Some(Fill {
+                            paint: grad.into(),
+                            opacity: NormalizedF32::ONE,
+                            rule: FillRule::NonZero,
+                        }));
+                        surface.set_stroke(None);
+                        surface.draw_path(&path);
+                        if tagging_enabled {
+                            surface.end_tagged();
+                        }
+                    }
+                }
+                DrawCommand::FillRoundedRing {
+                    outer_rect,
+                    outer_radii,
+                    inner_rect,
+                    inner_radii,
+                    color,
+                    tag,
+                } => {
+                    if color.a == 0 {
+                        continue;
+                    }
+                    if let Some(path) =
+                        build_ring_path(*outer_rect, *outer_radii, *inner_rect, *inner_radii)
+                    {
+                        if tagging_enabled {
+                            let krect = KrillaRect::from_xywh(
+                                outer_rect.x.raw(),
+                                outer_rect.y.raw(),
+                                outer_rect.width.raw(),
+                                outer_rect.height.raw(),
+                            );
+                            surface.start_tagged(make_artifact_content_tag(*tag, krect));
+                        }
+                        let mut fill = make_fill(*color);
+                        fill.rule = FillRule::EvenOdd;
+                        surface.set_fill(Some(fill));
                         surface.set_stroke(None);
                         surface.draw_path(&path);
                         if tagging_enabled {
@@ -324,6 +525,40 @@ pub fn emit_pdf_with_metadata(
                         }
                         surface.set_fill(None);
                         surface.set_stroke(Some(make_stroke(*color, width.raw(), *style)));
+                        surface.draw_path(&path);
+                        if tagging_enabled {
+                            surface.end_tagged();
+                        }
+                    }
+                }
+                DrawCommand::StrokeWavyLine {
+                    x1,
+                    y1,
+                    x2,
+                    width,
+                    color,
+                    tag,
+                } => {
+                    if color.a == 0 || width.raw() <= 0.0 || x2.raw() <= x1.raw() {
+                        continue;
+                    }
+                    if let Some(path) =
+                        build_wavy_line_path(x1.raw(), y1.raw(), x2.raw(), width.raw())
+                    {
+                        if tagging_enabled {
+                            surface.start_tagged(make_artifact_content_tag(*tag, None));
+                        }
+                        surface.set_fill(None);
+                        surface.set_stroke(Some(Stroke {
+                            paint: rgb::Color::new(color.r, color.g, color.b).into(),
+                            width: width.raw(),
+                            miter_limit: 4.0,
+                            line_cap: LineCap::Round,
+                            line_join: LineJoin::Round,
+                            opacity: NormalizedF32::new(f32::from(color.a) / 255.0)
+                                .unwrap_or(NormalizedF32::ONE),
+                            dash: None,
+                        }));
                         surface.draw_path(&path);
                         if tagging_enabled {
                             surface.end_tagged();
@@ -478,6 +713,79 @@ pub fn emit_pdf_with_metadata(
                         surface.end_tagged();
                     }
                 }
+                DrawCommand::PushClip { rect, radii } => {
+                    if let Some(path) = build_box_path(*rect, *radii) {
+                        surface.push_clip_path(&path, &FillRule::NonZero);
+                        clip_stack.push(true);
+                    } else {
+                        clip_stack.push(false);
+                    }
+                }
+                DrawCommand::PushClipOut {
+                    bounds,
+                    hole_rect,
+                    hole_radii,
+                } => {
+                    if let Some(path) =
+                        build_ring_path(*bounds, CornerRadii::default(), *hole_rect, *hole_radii)
+                    {
+                        surface.push_clip_path(&path, &FillRule::EvenOdd);
+                        clip_stack.push(true);
+                    } else {
+                        clip_stack.push(false);
+                    }
+                }
+                DrawCommand::PopClip => {
+                    if clip_stack.pop() == Some(true) {
+                        surface.pop();
+                    }
+                }
+                DrawCommand::PushOpacity(o) => {
+                    let clamped = o.clamp(0.0, 1.0);
+                    if clamped < 1.0 {
+                        let norm = NormalizedF32::new(clamped).unwrap_or(NormalizedF32::ONE);
+                        surface.push_opacity(norm);
+                        opacity_stack.push(true);
+                    } else {
+                        opacity_stack.push(false);
+                    }
+                }
+                DrawCommand::PopOpacity => {
+                    if opacity_stack.pop() == Some(true) {
+                        surface.pop();
+                    }
+                }
+                DrawCommand::PushTransform(m) => {
+                    if m.iter().all(|v| v.is_finite()) {
+                        let tf = Transform::from_row(m[0], m[1], m[2], m[3], m[4], m[5]);
+                        surface.push_transform(&tf);
+                        transform_stack.push(true);
+                    } else {
+                        transform_stack.push(false);
+                    }
+                }
+                DrawCommand::PopTransform => {
+                    if transform_stack.pop() == Some(true) {
+                        surface.pop();
+                    }
+                }
+            }
+        }
+
+        // Defensively unwind any unmatched state pushes before finishing the surface.
+        while let Some(pushed) = clip_stack.pop() {
+            if pushed {
+                surface.pop();
+            }
+        }
+        while let Some(pushed) = opacity_stack.pop() {
+            if pushed {
+                surface.pop();
+            }
+        }
+        while let Some(pushed) = transform_stack.pop() {
+            if pushed {
+                surface.pop();
             }
         }
 
@@ -1210,9 +1518,70 @@ fn resolve_svg_fontdb(
     }))
 }
 
-/// Builds a CSS rounded-rectangle path using cubic Bezier quarter-circle arcs,
-/// clamping corner radii per CSS Backgrounds & Borders Level 3 §5.5.
-fn build_rounded_rect_path(rect: Rect, radii: CornerRadii) -> Option<Path> {
+fn make_gradient_stops(stops: &[(f32, Color)]) -> Vec<Stop> {
+    stops
+        .iter()
+        .map(|&(offset, color)| Stop {
+            offset: NormalizedF32::new(offset.clamp(0.0, 1.0)).unwrap_or(NormalizedF32::ZERO),
+            color: rgb::Color::new(color.r, color.g, color.b).into(),
+            opacity: NormalizedF32::new(f32::from(color.a) / 255.0).unwrap_or(NormalizedF32::ONE),
+        })
+        .collect()
+}
+
+fn build_box_path(rect: Rect, radii: CornerRadii) -> Option<Path> {
+    if radii.is_zero() {
+        let krect = KrillaRect::from_xywh(
+            rect.x.raw(),
+            rect.y.raw(),
+            rect.width.raw(),
+            rect.height.raw(),
+        )?;
+        let mut pb = PathBuilder::new();
+        pb.push_rect(krect);
+        pb.finish()
+    } else {
+        build_rounded_rect_path(rect, radii)
+    }
+}
+
+fn build_ring_path(
+    outer_rect: Rect,
+    outer_radii: CornerRadii,
+    inner_rect: Rect,
+    inner_radii: CornerRadii,
+) -> Option<Path> {
+    let mut pb = PathBuilder::new();
+    if !push_rounded_rect(&mut pb, outer_rect, outer_radii) {
+        return None;
+    }
+    let _ = push_rounded_rect(&mut pb, inner_rect, inner_radii);
+    pb.finish()
+}
+
+fn build_wavy_line_path(x1: f32, y: f32, x2: f32, width: f32) -> Option<Path> {
+    let span = x2 - x1;
+    if span <= 0.0 || width <= 0.0 {
+        return None;
+    }
+    let half_wave = (width * 2.2).max(2.0);
+    let amp = (width * 1.1).max(0.8);
+    let mut pb = PathBuilder::new();
+    pb.move_to(x1, y);
+    let mut x = x1;
+    let mut dir = -1.0_f32;
+    while x < x2 {
+        let next_x = (x + half_wave).min(x2);
+        let mid_x = f32::midpoint(x, next_x);
+        let frac = (next_x - x) / half_wave;
+        pb.quad_to(mid_x, y + dir * amp * frac, next_x, y);
+        x = next_x;
+        dir = -dir;
+    }
+    pb.finish()
+}
+
+fn push_rounded_rect(pb: &mut PathBuilder, rect: Rect, radii: CornerRadii) -> bool {
     const KAPPA: f32 = 0.552_284_8;
 
     let x = rect.x.raw();
@@ -1220,7 +1589,15 @@ fn build_rounded_rect_path(rect: Rect, radii: CornerRadii) -> Option<Path> {
     let w = rect.width.raw();
     let h = rect.height.raw();
     if w <= 0.0 || h <= 0.0 {
-        return None;
+        return false;
+    }
+
+    if radii.is_zero() {
+        if let Some(krect) = KrillaRect::from_xywh(x, y, w, h) {
+            pb.push_rect(krect);
+            return true;
+        }
+        return false;
     }
 
     let mut tl = radii.top_left.raw().max(0.0);
@@ -1247,7 +1624,6 @@ fn build_rounded_rect_path(rect: Rect, radii: CornerRadii) -> Option<Path> {
     br *= scale;
     bl *= scale;
 
-    let mut pb = PathBuilder::new();
     pb.move_to(x + tl, y);
     pb.line_to(x + w - tr, y);
     if tr > 0.0 {
@@ -1277,6 +1653,16 @@ fn build_rounded_rect_path(rect: Rect, radii: CornerRadii) -> Option<Path> {
         pb.cubic_to(x, y + tl - ctrl, x + tl - ctrl, y, x + tl, y);
     }
     pb.close();
+    true
+}
+
+/// Builds a CSS rounded-rectangle path using cubic Bezier quarter-circle arcs,
+/// clamping corner radii per CSS Backgrounds & Borders Level 3 §5.5.
+fn build_rounded_rect_path(rect: Rect, radii: CornerRadii) -> Option<Path> {
+    let mut pb = PathBuilder::new();
+    if !push_rounded_rect(&mut pb, rect, radii) {
+        return None;
+    }
     pb.finish()
 }
 

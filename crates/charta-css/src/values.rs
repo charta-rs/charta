@@ -718,7 +718,7 @@ pub fn parse_caption_side(input: &mut Parser<'_, '_>) -> Result<CaptionSide, Css
     }
 }
 
-/// Parses CSS `text-transform` (`none`, `uppercase`, `lowercase`).
+/// Parses CSS `text-transform` (`none`, `uppercase`, `lowercase`, `capitalize`).
 ///
 /// # Errors
 /// Returns [`CssParseError`] on unrecognized keywords.
@@ -730,6 +730,8 @@ pub fn parse_text_transform(input: &mut Parser<'_, '_>) -> Result<TextTransform,
         Ok(TextTransform::Uppercase)
     } else if ident.eq_ignore_ascii_case("lowercase") {
         Ok(TextTransform::Lowercase)
+    } else if ident.eq_ignore_ascii_case("capitalize") {
+        Ok(TextTransform::Capitalize)
     } else {
         Err(CssParseError)
     }

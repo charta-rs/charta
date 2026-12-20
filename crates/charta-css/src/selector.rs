@@ -27,6 +27,13 @@ pub enum Combinator {
     SubsequentSibling,
 }
 
+/// Supported pseudo-elements (`::before`, `::after`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PseudoElement {
+    Before,
+    After,
+}
+
 /// Supported structural pseudo-classes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PseudoClass {
@@ -201,17 +208,28 @@ impl CompoundSelector {
 
 /// A complex CSS selector consisting of one or more compound selectors joined by combinators.
 ///
-/// Stored left-to-right: `first` followed by zero or more `(combinator, compound)` pairs.
+/// Stored left-to-right: `first` followed by zero or more `(combinator, compound)` pairs,
+/// with an optional trailing `::before` or `::after` [`PseudoElement`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Selector {
     pub first: CompoundSelector,
     pub rest: Vec<(Combinator, CompoundSelector)>,
+    pub pseudo_element: Option<PseudoElement>,
     pub specificity: Specificity,
 }
 
 impl Selector {
     #[must_use]
     pub fn new(first: CompoundSelector, rest: Vec<(Combinator, CompoundSelector)>) -> Self {
+        Self::with_pseudo_element(first, rest, None)
+    }
+
+    #[must_use]
+    pub fn with_pseudo_element(
+        first: CompoundSelector,
+        rest: Vec<(Combinator, CompoundSelector)>,
+        pseudo_element: Option<PseudoElement>,
+    ) -> Self {
         let mut spec = first.specificity();
         for (_, compound) in &rest {
             let s = compound.specificity();
@@ -219,9 +237,13 @@ impl Selector {
             spec.1 = spec.1.saturating_add(s.1);
             spec.2 = spec.2.saturating_add(s.2);
         }
+        if pseudo_element.is_some() {
+            spec.2 = spec.2.saturating_add(1);
+        }
         Self {
             first,
             rest,
+            pseudo_element,
             specificity: spec,
         }
     }
@@ -414,7 +436,7 @@ pub fn parse_selector_list(input: &mut Parser<'_, '_>) -> Result<Vec<Selector>, 
 
 fn parse_complex_selector(input: &mut Parser<'_, '_>) -> Result<Selector, CssParseError> {
     input.skip_whitespace();
-    let first = parse_compound_selector(input)?;
+    let (first, mut trailing_pseudo) = parse_compound_selector(input)?;
     let mut rest = Vec::new();
 
     loop {
@@ -427,7 +449,7 @@ fn parse_complex_selector(input: &mut Parser<'_, '_>) -> Result<Selector, CssPar
                     input.reset(&state);
                     break;
                 }
-                Err(_) => return Ok(Selector::new(first, rest)),
+                Err(_) => return Ok(Selector::with_pseudo_element(first, rest, trailing_pseudo)),
             }
         }
 
@@ -435,7 +457,7 @@ fn parse_complex_selector(input: &mut Parser<'_, '_>) -> Result<Selector, CssPar
         let combinator = match input.next_including_whitespace() {
             Ok(Token::Comma) => {
                 input.reset(&state);
-                return Ok(Selector::new(first, rest));
+                return Ok(Selector::with_pseudo_element(first, rest, trailing_pseudo));
             }
             Ok(Token::Delim('>')) => {
                 input.skip_whitespace();
@@ -456,20 +478,40 @@ fn parse_complex_selector(input: &mut Parser<'_, '_>) -> Result<Selector, CssPar
             _ => return Err(CssParseError),
         };
 
-        let next_compound = parse_compound_selector(input)?;
+        // A pseudo-element is only valid at the very end of a complex selector.
+        if trailing_pseudo.is_some() {
+            return Err(CssParseError);
+        }
+
+        let (next_compound, next_pseudo) = parse_compound_selector(input)?;
+        trailing_pseudo = next_pseudo;
         rest.push((combinator, next_compound));
     }
 }
 
-fn parse_compound_selector(input: &mut Parser<'_, '_>) -> Result<CompoundSelector, CssParseError> {
+#[allow(clippy::too_many_lines)]
+fn parse_compound_selector(
+    input: &mut Parser<'_, '_>,
+) -> Result<(CompoundSelector, Option<PseudoElement>), CssParseError> {
     let mut compound = CompoundSelector::default();
     let mut saw_universal = false;
+    let mut pseudo_element: Option<PseudoElement> = None;
 
     loop {
         let state = input.state();
         let Ok(token) = input.next_including_whitespace() else {
             break;
         };
+
+        if pseudo_element.is_some() {
+            match token {
+                Token::WhiteSpace(_) | Token::Comma => {
+                    input.reset(&state);
+                    break;
+                }
+                _ => return Err(CssParseError),
+            }
+        }
 
         match token {
             Token::WhiteSpace(_) | Token::Comma | Token::Delim('>' | '+' | '~') => {
@@ -525,6 +567,15 @@ fn parse_compound_selector(input: &mut Parser<'_, '_>) -> Result<CompoundSelecto
                 compound.attrs.push(attr);
             }
             Token::Colon => match input.next_including_whitespace() {
+                Ok(Token::Colon) => match input.next_including_whitespace() {
+                    Ok(Token::Ident(pe)) if pe.eq_ignore_ascii_case("before") => {
+                        pseudo_element = Some(PseudoElement::Before);
+                    }
+                    Ok(Token::Ident(pe)) if pe.eq_ignore_ascii_case("after") => {
+                        pseudo_element = Some(PseudoElement::After);
+                    }
+                    _ => return Err(CssParseError),
+                },
                 Ok(Token::Ident(pseudo)) => {
                     if pseudo.eq_ignore_ascii_case("root") {
                         compound.pseudos.push(PseudoClass::Root);
@@ -532,6 +583,10 @@ fn parse_compound_selector(input: &mut Parser<'_, '_>) -> Result<CompoundSelecto
                         compound.pseudos.push(PseudoClass::FirstChild);
                     } else if pseudo.eq_ignore_ascii_case("last-child") {
                         compound.pseudos.push(PseudoClass::LastChild);
+                    } else if pseudo.eq_ignore_ascii_case("before") {
+                        pseudo_element = Some(PseudoElement::Before);
+                    } else if pseudo.eq_ignore_ascii_case("after") {
+                        pseudo_element = Some(PseudoElement::After);
                     } else {
                         return Err(CssParseError);
                     }
@@ -555,10 +610,10 @@ fn parse_compound_selector(input: &mut Parser<'_, '_>) -> Result<CompoundSelecto
         }
     }
 
-    if compound.is_empty(saw_universal) {
+    if compound.is_empty(saw_universal) && pseudo_element.is_none() {
         return Err(CssParseError);
     }
-    Ok(compound)
+    Ok((compound, pseudo_element))
 }
 
 #[cfg(test)]

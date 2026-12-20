@@ -22,10 +22,15 @@ use crate::accessibility::{DomTagMap, mark_fragments_as_artifact};
 use crate::block::{
     BlockChild, BlockNode, Paginator, Stopwatch, build_block_element, collapse_margins,
     has_visible_box, layout_replaced_unpaginated, measure_replaced_intrinsic_widths,
+    resolve_block_target_height, wrap_unpaginated_box,
 };
 use crate::inline::{PreparedInline, TextBrush, shape_inline_items};
+use crate::media::resolve_background_layers;
 use crate::taffy_layout::{layout_unpaginated_flex_grid, measure_flex_grid_intrinsic_widths};
-use crate::{ArtifactKind, Fragment, FragmentKind, FragmentTag, LayoutError, Rect, WorkerFontSync};
+use crate::{
+    ArtifactKind, Fragment, FragmentKind, FragmentTag, LayoutError, Rect, ResolvedBackgroundLayer,
+    WorkerFontSync,
+};
 
 /// Maximum HTML5 `colspan` value per WHATWG table processing model.
 const MAX_COLSPAN: usize = 1000;
@@ -37,6 +42,7 @@ const MAX_ROWSPAN: usize = 65_534;
 pub(crate) struct TableNode {
     pub id: Option<String>,
     pub style: ComputedStyle,
+    pub background_layers: Vec<ResolvedBackgroundLayer>,
     pub top_captions: Vec<BlockNode>,
     pub bottom_captions: Vec<BlockNode>,
     pub cols: Vec<TableCol>,
@@ -259,9 +265,11 @@ pub(crate) fn build_table_node(
         }
     }
 
+    let background_layers = resolve_background_layers(&table_style, base_dir);
     TableNode {
         id,
         style: table_style,
+        background_layers,
         top_captions,
         bottom_captions,
         cols,
@@ -1701,27 +1709,27 @@ pub(crate) fn layout_unpaginated_children(
                         layout_cx,
                     )
                 };
-                let box_h = top_chrome + inner_h + bottom_chrome;
-
-                if has_visible_box(&block.style) {
-                    out.push(Fragment {
-                        rect: Rect {
-                            x: bx,
-                            y: Pt(box_top),
-                            width: bw_box,
-                            height: Pt(box_h),
-                        },
-                        kind: FragmentKind::Box {
-                            background: block.style.background_color,
-                            borders: block.style.borders,
-                            border_radius: block.style.border_radius,
-                        },
-                        tag: FragmentTag::Artifact(ArtifactKind::Layout),
-                    });
-                }
+                let natural_box_h = top_chrome + inner_h + bottom_chrome;
+                let box_h = resolve_block_target_height(
+                    &block.style,
+                    natural_box_h,
+                    top_chrome + bottom_chrome,
+                );
 
                 translate_fragments(&mut inner_frags, 0.0, box_top + top_chrome);
-                out.extend(inner_frags);
+                let box_rect = Rect {
+                    x: bx,
+                    y: Pt(box_top),
+                    width: bw_box,
+                    height: Pt(box_h),
+                };
+                wrap_unpaginated_box(
+                    box_rect,
+                    &block.style,
+                    &block.background_layers,
+                    inner_frags,
+                    &mut out,
+                );
 
                 cursor_y += box_h;
                 pending_margin = block.style.margin.bottom;
@@ -1785,13 +1793,21 @@ pub(crate) fn translate_fragments(fragments: &mut [Fragment], dx: f32, dy: f32) 
     for frag in fragments {
         frag.rect.x = Pt(frag.rect.x.raw() + dx);
         frag.rect.y = Pt(frag.rect.y.raw() + dy);
-        if let FragmentKind::Image {
-            clip_rect: Some(clip),
-            ..
-        } = &mut frag.kind
-        {
-            clip.x = Pt(clip.x.raw() + dx);
-            clip.y = Pt(clip.y.raw() + dy);
+        match &mut frag.kind {
+            FragmentKind::Image {
+                clip_rect: Some(clip),
+                ..
+            } => {
+                clip.x = Pt(clip.x.raw() + dx);
+                clip.y = Pt(clip.y.raw() + dy);
+            }
+            FragmentKind::PushTransform(mat) => {
+                // M_new = T(dx, dy) * M * T(-dx, -dy)
+                let (m00, m10, m01, m11) = (mat[0], mat[1], mat[2], mat[3]);
+                mat[4] = mat[4] + dx - (m00 * dx + m01 * dy);
+                mat[5] = mat[5] + dy - (m10 * dx + m11 * dy);
+            }
+            _ => {}
         }
     }
 }
@@ -2459,13 +2475,17 @@ fn emit_table_slice(
                 },
                 kind: FragmentKind::Box {
                     background: table.style.background_color,
+                    background_layers: table.background_layers.clone(),
                     borders: Borders::default(),
                     border_radius: CornerRadii::default(),
+                    box_shadows: table.style.box_shadows.clone(),
                 },
                 tag: FragmentTag::Artifact(ArtifactKind::Layout),
             });
         }
-    } else if has_visible_box(&table.style) {
+    } else if table.style.visibility == charta_css::Visibility::Visible
+        && has_visible_box(&table.style, &table.background_layers)
+    {
         let borders = Borders {
             top: if is_first_slice {
                 table.style.borders.top
@@ -2489,8 +2509,10 @@ fn emit_table_slice(
             },
             kind: FragmentKind::Box {
                 background: table.style.background_color,
+                background_layers: table.background_layers.clone(),
                 borders,
                 border_radius: table.style.border_radius,
+                box_shadows: table.style.box_shadows.clone(),
             },
             tag: FragmentTag::Artifact(ArtifactKind::Layout),
         });
@@ -2518,8 +2540,10 @@ fn emit_table_slice(
                 },
                 kind: FragmentKind::Box {
                     background: col_def.background_color,
+                    background_layers: Vec::new(),
                     borders: Borders::default(),
                     border_radius: CornerRadii::default(),
+                    box_shadows: Vec::new(),
                 },
                 tag: FragmentTag::Artifact(ArtifactKind::Layout),
             });
@@ -2541,8 +2565,10 @@ fn emit_table_slice(
                 },
                 kind: FragmentKind::Box {
                     background: sec.style.background_color,
+                    background_layers: Vec::new(),
                     borders: Borders::default(),
                     border_radius: CornerRadii::default(),
+                    box_shadows: Vec::new(),
                 },
                 tag: FragmentTag::Artifact(ArtifactKind::Layout),
             });
@@ -2558,8 +2584,10 @@ fn emit_table_slice(
                 },
                 kind: FragmentKind::Box {
                     background: row_bg,
+                    background_layers: Vec::new(),
                     borders: Borders::default(),
                     border_radius: CornerRadii::default(),
+                    box_shadows: Vec::new(),
                 },
                 tag: FragmentTag::Artifact(ArtifactKind::Layout),
             });
@@ -2609,7 +2637,11 @@ fn emit_table_slice(
             let cell_h = (y_rows[last_sr] + row_hs[last_sr] - cell_y).max(0.0);
 
             if is_collapse {
-                if cell.style.background_color.a > 0 {
+                if cell.style.visibility == charta_css::Visibility::Visible
+                    && (cell.style.background_color.a > 0
+                        || !cell.content.background_layers.is_empty()
+                        || !cell.style.box_shadows.is_empty())
+                {
                     out_fragments.push(Fragment {
                         rect: Rect {
                             x: Pt(cell_x),
@@ -2619,13 +2651,17 @@ fn emit_table_slice(
                         },
                         kind: FragmentKind::Box {
                             background: cell.style.background_color,
+                            background_layers: cell.content.background_layers.clone(),
                             borders: Borders::default(),
                             border_radius: CornerRadii::default(),
+                            box_shadows: cell.style.box_shadows.clone(),
                         },
                         tag: FragmentTag::Artifact(ArtifactKind::Layout),
                     });
                 }
-            } else if has_visible_box(&cell.style) {
+            } else if cell.style.visibility == charta_css::Visibility::Visible
+                && has_visible_box(&cell.style, &cell.content.background_layers)
+            {
                 out_fragments.push(Fragment {
                     rect: Rect {
                         x: Pt(cell_x),
@@ -2635,8 +2671,10 @@ fn emit_table_slice(
                     },
                     kind: FragmentKind::Box {
                         background: cell.style.background_color,
+                        background_layers: cell.content.background_layers.clone(),
                         borders: cell.style.borders,
                         border_radius: cell.style.border_radius,
+                        box_shadows: cell.style.box_shadows.clone(),
                     },
                     tag: FragmentTag::Artifact(ArtifactKind::Layout),
                 });
@@ -2752,11 +2790,13 @@ fn emit_collapsed_borders(
                 },
                 kind: FragmentKind::Box {
                     background: Color::TRANSPARENT,
+                    background_layers: Vec::new(),
                     borders: Borders {
                         top: side,
                         ..Borders::default()
                     },
                     border_radius: CornerRadii::default(),
+                    box_shadows: Vec::new(),
                 },
                 tag: FragmentTag::Artifact(ArtifactKind::Layout),
             });
@@ -2792,11 +2832,13 @@ fn emit_collapsed_borders(
                 },
                 kind: FragmentKind::Box {
                     background: Color::TRANSPARENT,
+                    background_layers: Vec::new(),
                     borders: Borders {
                         left: side,
                         ..Borders::default()
                     },
                     border_radius: CornerRadii::default(),
+                    box_shadows: Vec::new(),
                 },
                 tag: FragmentTag::Artifact(ArtifactKind::Layout),
             });

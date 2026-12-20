@@ -11,11 +11,11 @@ use std::sync::Arc;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
-use charta_css::{BoxSizing, ComputedStyle, ObjectFit, Pt, SizeValue, StyleTree};
+use charta_css::{BackgroundImage, BoxSizing, ComputedStyle, ObjectFit, Pt, SizeValue, StyleTree};
 use charta_dom::{Document, NodeId};
 
 use crate::accessibility::DomTagMap;
-use crate::{FragmentTag, Rect, StructNodeId};
+use crate::{FragmentTag, Rect, ResolvedBackgroundLayer, StructNodeId};
 
 /// Defensive maximum size for a single raster/SVG image asset (64 MiB).
 const MAX_IMAGE_BYTES: usize = 64 * 1024 * 1024;
@@ -42,6 +42,7 @@ pub(crate) struct ReplacedNode {
     pub link_struct_node: Option<StructNodeId>,
     pub tag: FragmentTag,
     pub style: ComputedStyle,
+    pub background_layers: Vec<ResolvedBackgroundLayer>,
     pub source: ImageSource,
     pub natural_width: Pt,
     pub natural_height: Pt,
@@ -69,12 +70,16 @@ pub(crate) fn build_img_node(
     let attr_width = el.attr("width").and_then(parse_html_dimension_pt);
     let attr_height = el.attr("height").and_then(parse_html_dimension_pt);
 
+    let style = style_tree.get(img_id).clone();
+    let background_layers = resolve_background_layers(&style, base_dir);
+
     Some(ReplacedNode {
         id: el.id().map(ToString::to_string),
         link_href: active_href.map(ToString::to_string),
         link_struct_node: tag_map.link_node_for(img_id),
         tag: tag_map.tag_for(img_id),
-        style: style_tree.get(img_id).clone(),
+        style,
+        background_layers,
         source,
         natural_width,
         natural_height,
@@ -114,12 +119,15 @@ pub(crate) fn build_svg_node(
         (None, None, None) => (DEFAULT_REPLACED_WIDTH, DEFAULT_REPLACED_HEIGHT),
     };
 
+    let background_layers = resolve_background_layers(&style, None);
+
     Some(ReplacedNode {
         id: el.id().map(ToString::to_string),
         link_href: active_href.map(ToString::to_string),
         link_struct_node: tag_map.link_node_for(svg_id),
         tag: tag_map.tag_for(svg_id),
         style,
+        background_layers,
         source: ImageSource::Svg(Arc::new(xml.into_bytes())),
         natural_width: Pt(natural_width.raw().max(1.0)),
         natural_height: Pt(natural_height.raw().max(1.0)),
@@ -128,7 +136,79 @@ pub(crate) fn build_svg_node(
     })
 }
 
-fn load_image_src(src: &str, base_dir: Option<&Path>) -> Option<(ImageSource, Pt, Pt)> {
+/// Resolves a `style`'s `background-image` layers (gradients + `url(...)` images) into
+/// paint-ready [`ResolvedBackgroundLayer`]s.
+#[must_use]
+pub(crate) fn resolve_background_layers(
+    style: &ComputedStyle,
+    base_dir: Option<&Path>,
+) -> Vec<ResolvedBackgroundLayer> {
+    if style.background_images.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(style.background_images.len());
+    for img in &style.background_images {
+        match img {
+            BackgroundImage::None => {}
+            BackgroundImage::Url(url) => {
+                if let Some((source, natural_width, natural_height)) =
+                    load_image_src(url.trim(), base_dir)
+                {
+                    out.push(ResolvedBackgroundLayer::Image {
+                        source,
+                        natural_width,
+                        natural_height,
+                        size: style.background_size,
+                        position: style.background_position,
+                        repeat: style.background_repeat,
+                    });
+                }
+            }
+            BackgroundImage::LinearGradient {
+                direction,
+                stops,
+                repeating,
+            } => {
+                out.push(ResolvedBackgroundLayer::LinearGradient {
+                    direction: *direction,
+                    stops: stops.clone(),
+                    repeating: *repeating,
+                });
+            }
+            BackgroundImage::RadialGradient {
+                shape,
+                size,
+                position,
+                stops,
+                repeating,
+            } => {
+                out.push(ResolvedBackgroundLayer::RadialGradient {
+                    shape: *shape,
+                    size: *size,
+                    position: *position,
+                    stops: stops.clone(),
+                    repeating: *repeating,
+                });
+            }
+            BackgroundImage::ConicGradient {
+                from_angle,
+                position,
+                stops,
+                repeating,
+            } => {
+                out.push(ResolvedBackgroundLayer::ConicGradient {
+                    from_angle: *from_angle,
+                    position: *position,
+                    stops: stops.clone(),
+                    repeating: *repeating,
+                });
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn load_image_src(src: &str, base_dir: Option<&Path>) -> Option<(ImageSource, Pt, Pt)> {
     if let Some(rest) = src.strip_prefix("data:").or_else(|| {
         src.get(..5)
             .filter(|p| p.eq_ignore_ascii_case("data:"))
