@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import io
+import re
 from pathlib import Path
 
 import pytest
@@ -20,8 +21,15 @@ def assert_valid_pdf(data: bytes) -> None:
     assert data.endswith(b"%%EOF") or data.endswith(b"%%EOF\n")
 
 
+def expected_version() -> str:
+    pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    match = re.search(r'(?m)^version\s*=\s*"([^"]+)"', pyproject)
+    assert match is not None, "version not found in pyproject.toml"
+    return match.group(1)
+
+
 def test_version_and_oneshot_render() -> None:
-    assert __version__ == "0.1.0"
+    assert __version__ == expected_version()
     pdf1 = render("<h1>Hello Charta</h1><p>Pure Rust PDF from Python.</p>")
     pdf2 = render("<h1>Hello Charta</h1><p>Pure Rust PDF from Python.</p>")
     assert_valid_pdf(pdf1)
