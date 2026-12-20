@@ -258,6 +258,7 @@ jobs:
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
           packages-dir: dist
+          skip-existing: true
 
   wasm-npm:
     name: WASM & npm Package
@@ -310,7 +311,15 @@ jobs:
         if: needs.preflight.outputs.is_dry_run == 'false'
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: npm publish ./dist/npm --provenance --access public
+        run: |
+          VERSION="${{ needs.preflight.outputs.version }}"
+          if npm view "charta-pdf@${VERSION}" version >/dev/null 2>&1; then
+            echo "charta-pdf@${VERSION} is already published on npm; skipping."
+          elif [[ "${{ github.event.repository.private }}" == "true" ]]; then
+            npm publish ./dist/npm --access public
+          else
+            npm publish ./dist/npm --provenance --access public
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: wasm-release-assets
@@ -341,9 +350,36 @@ jobs:
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
         run: |
+          VERSION="${{ needs.preflight.outputs.version }}"
           for crate in charta-dom charta-css charta-layout charta-paint charta-pdf-backend charta-pdf charta-cli; do
-            echo "::group::Publishing $crate"
-            cargo publish -p "$crate"
+            echo "::group::Publishing $crate v$VERSION"
+            if curl -sf -A "charta-release-ci" "https://crates.io/api/v1/crates/${crate}/${VERSION}" >/dev/null; then
+              echo "$crate v$VERSION already published on crates.io; skipping."
+              echo "::endgroup::"
+              continue
+            fi
+            attempt=1
+            while true; do
+              set +e
+              output=$(cargo publish -p "$crate" 2>&1)
+              status=$?
+              set -e
+              echo "$output"
+              if [[ $status -eq 0 ]]; then
+                break
+              fi
+              if echo "$output" | grep -qiE "429|Too Many Requests|rate-limits"; then
+                if [[ $attempt -ge 8 ]]; then
+                  echo "Exceeded rate-limit retries for $crate" >&2
+                  exit 1
+                fi
+                echo "crates.io rate limit hit (attempt $attempt/8); sleeping 65s before retry..."
+                sleep 65
+                attempt=$((attempt + 1))
+              else
+                exit $status
+              fi
+            done
             echo "::endgroup::"
             if [[ "$crate" != "charta-cli" ]]; then
               sleep 25
