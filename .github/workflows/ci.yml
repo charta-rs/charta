@@ -45,6 +45,11 @@ jobs:
         os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
       - uses: actions/checkout@v4
+      - name: Install Linux system fontconfig & test fonts
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libfontconfig1-dev pkg-config fonts-dejavu-core
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -109,7 +114,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          - os: ubuntu-24.04
             python: "3.9"
           - os: ubuntu-latest
             python: "3.12"
@@ -121,6 +126,11 @@ jobs:
             python: "3.12"
     steps:
       - uses: actions/checkout@v4
+      - name: Install Linux system fontconfig & test fonts
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libfontconfig1-dev pkg-config fonts-dejavu-core
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -132,7 +142,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip maturin pytest
           maturin build --release --out target/wheels
-          python -m pip install --force-reinstall target/wheels/*.whl
+          python -m pip install --force-reinstall --no-index --find-links target/wheels charta
           pytest -v python/tests
 
   regression:
@@ -140,10 +150,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Install fonts
+      - name: Install system fontconfig & fonts
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends fonts-dejavu-core
+          sudo apt-get install -y --no-install-recommends libfontconfig1-dev pkg-config fonts-dejavu-core
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - uses: actions/setup-python@v5
