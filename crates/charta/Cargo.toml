@@ -1,5 +1,5 @@
 [package]
-name = "charta"
+name = "charta-pdf"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -20,7 +20,7 @@ parallel = [
 ]
 system-fonts = [
     "charta-layout/system-fonts",
-    "charta-pdf/system-fonts",
+    "charta-pdf-backend/system-fonts",
 ]
 
 [dependencies]
@@ -28,7 +28,7 @@ charta-css = { workspace = true, default-features = false }
 charta-dom.workspace = true
 charta-layout = { workspace = true, default-features = false }
 charta-paint = { workspace = true, default-features = false }
-charta-pdf = { workspace = true, default-features = false }
+charta-pdf-backend = { workspace = true, default-features = false }
 rayon = { workspace = true, optional = true }
 thiserror.workspace = true
 

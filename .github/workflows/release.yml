@@ -241,7 +241,7 @@ jobs:
     runs-on: ubuntu-latest
     environment:
       name: pypi
-      url: https://pypi.org/p/charta
+      url: https://pypi.org/p/charta-pdf
     permissions:
       id-token: write
     steps:
@@ -322,7 +322,7 @@ jobs:
     runs-on: ubuntu-latest
     environment:
       name: crates-io
-      url: https://crates.io/crates/charta
+      url: https://crates.io/crates/charta-pdf
     steps:
       - uses: actions/checkout@v4
       - name: Install Linux fontconfig headers
@@ -341,7 +341,7 @@ jobs:
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
         run: |
-          for crate in charta-dom charta-css charta-layout charta-paint charta-pdf charta charta-cli; do
+          for crate in charta-dom charta-css charta-layout charta-paint charta-pdf-backend charta-pdf charta-cli; do
             echo "::group::Publishing $crate"
             cargo publish -p "$crate"
             echo "::endgroup::"

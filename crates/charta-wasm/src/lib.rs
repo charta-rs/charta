@@ -10,8 +10,10 @@
 //! (`.ttf`, `.otf`, `.ttc`, `.woff`, or `.woff2`) via `registerFont` / `registerFontWithFamily`
 //! or embed `@font-face` `data:` URIs directly in CSS.
 
-use charta::{Edges, Engine, PageSize, PdfStandard, RenderOptions, RenderProfile, ResourceLimits};
 use charta_css::Pt;
+use charta_pdf::{
+    Edges, Engine, PageSize, PdfStandard, RenderOptions, RenderProfile, ResourceLimits,
+};
 
 /// Core system-font-free engine state shared by both `js` and `raw-abi` entry points.
 pub struct CoreWasmEngine {

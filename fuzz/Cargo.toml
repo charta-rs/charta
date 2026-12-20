@@ -9,7 +9,7 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
-charta = { path = "../crates/charta" }
+charta-pdf = { path = "../crates/charta" }
 charta-css = { path = "../crates/charta-css" }
 charta-dom = { path = "../crates/charta-dom" }
 

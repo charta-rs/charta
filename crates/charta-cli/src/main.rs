@@ -30,9 +30,9 @@ fn main() -> ExitCode {
     let mut flamegraph_path: Option<PathBuf> = None;
     let mut folded_path: Option<PathBuf> = None;
     let mut runs: usize = 1;
-    let mut pdf_standard = charta::PdfStandard::Standard;
+    let mut pdf_standard = charta_pdf::PdfStandard::Standard;
     let mut xmp_metadata = false;
-    let mut meta_overrides = charta::PdfMetadata::default();
+    let mut meta_overrides = charta_pdf::PdfMetadata::default();
 
     let mut i = 0;
     while i < args.len() {
@@ -44,10 +44,10 @@ fn main() -> ExitCode {
                 }
             }
             "--tagged" => {
-                pdf_standard = charta::PdfStandard::Tagged;
+                pdf_standard = charta_pdf::PdfStandard::Tagged;
             }
             "--pdf-ua" | "--pdf-ua-1" => {
-                pdf_standard = charta::PdfStandard::PdfUa1;
+                pdf_standard = charta_pdf::PdfStandard::PdfUa1;
             }
             "--xmp" => {
                 xmp_metadata = true;
@@ -127,20 +127,20 @@ fn main() -> ExitCode {
         }
     };
 
-    let options = charta::RenderOptions {
+    let options = charta_pdf::RenderOptions {
         base_dir: input.parent().map(Path::to_path_buf),
         pdf_standard,
         xmp_metadata,
         metadata: meta_overrides,
-        ..charta::RenderOptions::default()
+        ..charta_pdf::RenderOptions::default()
     };
 
     let init_start = Instant::now();
-    let engine = charta::Engine::new();
+    let engine = charta_pdf::Engine::new();
     let init_ms = init_start.elapsed().as_secs_f64() * 1000.0;
 
     let mut last_pdf = Vec::new();
-    let mut last_profile = charta::RenderProfile::default();
+    let mut last_profile = charta_pdf::RenderProfile::default();
     let mut render_times_ms = Vec::with_capacity(runs);
 
     for _ in 0..runs {

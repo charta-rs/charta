@@ -15,7 +15,7 @@ name = "charta"
 path = "src/main.rs"
 
 [dependencies]
-charta.workspace = true
+charta-pdf.workspace = true
 
 [lints]
 workspace = true

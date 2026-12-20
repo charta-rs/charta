@@ -43,7 +43,7 @@ def main() -> int:
     parser.add_argument("--bundler", type=Path, required=True, help="wasm-pack --target bundler output dir")
     parser.add_argument("--nodejs", type=Path, required=True, help="wasm-pack --target nodejs output dir")
     parser.add_argument("--out", type=Path, required=True, help="Destination npm package directory")
-    parser.add_argument("--name", default="charta-wasm", help="npm package name")
+    parser.add_argument("--name", default="charta-pdf", help="npm package name")
     args = parser.parse_args()
 
     with (ROOT / "crates" / "charta-wasm" / "Cargo.toml").open("rb") as fh:

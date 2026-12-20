@@ -26,8 +26,8 @@ PUBLISH_ORDER = [
     ("charta-css", "crates/charta-css/Cargo.toml"),
     ("charta-layout", "crates/charta-layout/Cargo.toml"),
     ("charta-paint", "crates/charta-paint/Cargo.toml"),
-    ("charta-pdf", "crates/charta-pdf/Cargo.toml"),
-    ("charta", "crates/charta/Cargo.toml"),
+    ("charta-pdf-backend", "crates/charta-pdf-backend/Cargo.toml"),
+    ("charta-pdf", "crates/charta/Cargo.toml"),
     ("charta-cli", "crates/charta-cli/Cargo.toml"),
 ]
 
@@ -77,7 +77,7 @@ def check_versions(expected_tag: str | None) -> tuple[str, list[str]]:
         errors.append(
             f"crates/charta-wasm/Cargo.toml version {wasm_cargo.get('package', {}).get('version')!r} != {ws_version!r}"
         )
-    for dep_name in ("charta", "charta-css"):
+    for dep_name in ("charta-pdf", "charta-css"):
         dep_spec = wasm_cargo.get("dependencies", {}).get(dep_name, {})
         if not isinstance(dep_spec, dict) or dep_spec.get("version") != ws_version:
             errors.append(

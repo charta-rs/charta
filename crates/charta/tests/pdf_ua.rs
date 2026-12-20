@@ -4,12 +4,12 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
 
-use charta::{
+use charta_layout::FragmentKind;
+use charta_pdf::{
     ArtifactKind, ChartaError, Engine, FragmentTag, PdfMetadata, PdfStandard, RenderOptions,
     StructRole,
 };
-use charta_layout::FragmentKind;
-use charta_pdf::PdfError;
+use charta_pdf_backend::PdfError;
 
 const TINY_PNG_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
 

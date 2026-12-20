@@ -22,20 +22,23 @@ HTML + CSS Input
 4. charta-paint   ──► Rayon-Parallel Per-Page Display List with Semantic & Artifact Tags
        │
        ▼
-5. charta-pdf     ──► Pure-Rust Krilla PDF Backend (subset fonts, SVG/PNG/JPEG, links, outlines, PDF/UA-1, XMP)
+5. charta-pdf-backend ──► Pure-Rust Krilla PDF Backend (subset fonts, SVG/PNG/JPEG, links, outlines, PDF/UA-1, XMP)
        │
        ▼
-charta (Rust crate) + charta-cli (CLI + flamegraphs) + PyO3 Python Wheel + charta-wasm (Browser / Edge / WASM)
+charta-pdf (Rust crate) + charta-cli (CLI + flamegraphs) + PyO3 Python Wheel + charta-wasm (Browser / Edge / WASM)
 ```
 
 ## Quick Start
 
 ### Rust
+```bash
+cargo add charta-pdf
+```
 ```rust
-use charta::{Engine, PdfStandard, RenderOptions};
+use charta_pdf::{Engine, PdfStandard, RenderOptions};
 
 // Fast standard PDF
-let pdf_bytes: Vec<u8> = charta::render("<h1>Invoice #1042</h1><p>Total: $1,250.00</p>")?;
+let pdf_bytes: Vec<u8> = charta_pdf::render("<h1>Invoice #1042</h1><p>Total: $1,250.00</p>")?;
 
 // Accessible PDF/UA-1 (ISO 14289-1) with XMP metadata
 let engine = Engine::new();
@@ -60,7 +63,7 @@ charta invoice.html -o invoice.pdf --pdf-ua --profile --flamegraph flame.svg
 
 ### Python (Drop-In WeasyPrint API via PyO3 `abi3` Wheel)
 ```bash
-pip install charta
+pip install charta-pdf
 # or build locally: uvx maturin build --release --out target/wheels
 ```
 ```python
@@ -77,11 +80,11 @@ HTML("invoice.html").write_pdf(
 
 ### WebAssembly (Browser, Cloudflare Workers, Deno, Node, or Universal WASM)
 ```bash
-npm install charta-wasm
+npm install charta-pdf
 # or build locally: wasm-pack build crates/charta-wasm --target web --release
 ```
 ```js
-import init, { ChartaEngine } from "charta-wasm";
+import init, { ChartaEngine } from "charta-pdf";
 
 await init();
 const engine = new ChartaEngine();
@@ -101,9 +104,9 @@ const pdfBytes = engine.renderHtml("<html lang='en'><head><title>Report</title><
 
 - **CI (`.github/workflows/ci.yml`):** Cross-platform Rust workspace tests & pedantic Clippy, `--no-default-features` verification, `wasm32` build + `wasmtime` VM determinism tests, Python `abi3` wheel matrix (`3.9`–`3.14`), and corpus determinism/PDF/UA-1 regression suite.
 - **Releases (`.github/workflows/release.yml`):** Triggered on `v*` tags (with `workflow_dispatch` dry-run support) to publish:
-  - **crates.io:** All 7 workspace crates in topological order (`charta-dom` → `charta-css` → `charta-layout` → `charta-paint` → `charta-pdf` → `charta` → `charta-cli`).
-  - **PyPI:** `abi3-py39` wheels for manylinux, musllinux, macOS (`x86_64`/`arm64`), and Windows (`x64`) + sdist via Trusted Publishing.
-  - **npm:** Unified `charta-wasm` package (`web`, `bundler`, `nodejs` entrypoints + TypeScript definitions).
+  - **crates.io:** All 7 workspace crates in topological order (`charta-dom` → `charta-css` → `charta-layout` → `charta-paint` → `charta-pdf-backend` → `charta-pdf` → `charta-cli`).
+  - **PyPI:** `charta-pdf` `abi3-py39` wheels for manylinux, musllinux, macOS (`x86_64`/`arm64`), and Windows (`x64`) + sdist via Trusted Publishing.
+  - **npm:** Unified `charta-pdf` WASM package (`web`, `bundler`, `nodejs` entrypoints + TypeScript definitions).
   - **GitHub Releases:** Prebuilt `charta` CLI archives for Linux, macOS, and Windows, standalone zero-import `raw-abi` `.wasm`, and `SHA256SUMS.txt`.
 
 ## Roadmap

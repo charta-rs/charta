@@ -15,7 +15,7 @@ use charta_layout::{
     layout_document_profiled_with_options,
 };
 use charta_paint::paint_document;
-use charta_pdf::{PdfDocumentMetadata, PdfError, emit_pdf_with_metadata};
+use charta_pdf_backend::{PdfDocumentMetadata, PdfError, emit_pdf_with_metadata};
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 use thiserror::Error;
@@ -27,8 +27,8 @@ pub use charta_layout::{
     LayoutTimings, ListNumbering, StructNode, StructNodeId, StructRole, StructTree,
     TableHeaderScope, TextDirection,
 };
-pub use charta_pdf::PdfStandard as Conformance;
-pub use charta_pdf::PdfStandard;
+pub use charta_pdf_backend::PdfStandard as Conformance;
+pub use charta_pdf_backend::PdfStandard;
 pub use profile::RenderProfile;
 
 /// Hard resource budgets protecting multi-tenant servers from untrusted input.

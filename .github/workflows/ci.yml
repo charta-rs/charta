@@ -60,9 +60,9 @@ jobs:
         run: cargo test --workspace
       - name: Feature-gate combinations
         run: |
-          cargo check -p charta --no-default-features
-          cargo check -p charta --no-default-features --features parallel
-          cargo check -p charta --no-default-features --features system-fonts
+          cargo check -p charta-pdf --no-default-features
+          cargo check -p charta-pdf --no-default-features --features parallel
+          cargo check -p charta-pdf --no-default-features --features system-fonts
       - name: Verify crates.io package archives
         if: runner.os == 'Linux'
         run: |
@@ -142,7 +142,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip maturin pytest
           maturin build --release --out target/wheels
-          python -m pip install --force-reinstall --no-index --find-links target/wheels charta
+          python -m pip install --force-reinstall --no-index --find-links target/wheels charta-pdf
           pytest -v python/tests
 
   regression:

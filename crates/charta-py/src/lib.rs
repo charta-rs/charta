@@ -7,7 +7,7 @@
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
-use charta::{PdfMetadata, PdfStandard, RenderOptions, ResourceLimits};
+use charta_pdf::{PdfMetadata, PdfStandard, RenderOptions, ResourceLimits};
 use pyo3::create_exception;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
@@ -15,12 +15,12 @@ use pyo3::types::PyBytes;
 
 create_exception!(_charta, PyChartaError, PyRuntimeError);
 
-fn default_engine() -> &'static Arc<charta::Engine> {
-    static ENGINE: OnceLock<Arc<charta::Engine>> = OnceLock::new();
-    ENGINE.get_or_init(|| Arc::new(charta::Engine::new()))
+fn default_engine() -> &'static Arc<charta_pdf::Engine> {
+    static ENGINE: OnceLock<Arc<charta_pdf::Engine>> = OnceLock::new();
+    ENGINE.get_or_init(|| Arc::new(charta_pdf::Engine::new()))
 }
 
-fn to_py_err(err: charta::ChartaError) -> PyErr {
+fn to_py_err(err: charta_pdf::ChartaError) -> PyErr {
     PyChartaError::new_err(err.to_string())
 }
 
@@ -83,7 +83,7 @@ fn build_options(
 #[pyclass(name = "RenderProfile", frozen, from_py_object)]
 #[derive(Clone)]
 struct PyRenderProfile {
-    inner: charta::RenderProfile,
+    inner: charta_pdf::RenderProfile,
 }
 
 #[pymethods]
@@ -165,7 +165,7 @@ impl PyRenderProfile {
 /// Reusable, thread-safe Charta rendering engine with shared system & custom font caches.
 #[pyclass(name = "Engine", frozen)]
 struct PyEngine {
-    inner: Arc<charta::Engine>,
+    inner: Arc<charta_pdf::Engine>,
     default_limits: ResourceLimits,
 }
 
@@ -193,7 +193,7 @@ impl PyEngine {
             limits,
             ..RenderOptions::default()
         };
-        let inner = py.detach(|| Arc::new(charta::Engine::with_options(opts)));
+        let inner = py.detach(|| Arc::new(charta_pdf::Engine::with_options(opts)));
         Self {
             inner,
             default_limits: limits,

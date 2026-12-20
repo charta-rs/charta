@@ -13,7 +13,7 @@ name = "_charta"
 crate-type = ["cdylib"]
 
 [dependencies]
-charta = { path = "../charta" }
+charta-pdf = { path = "../charta" }
 pyo3 = { version = "0.28", features = ["extension-module", "abi3-py39"] }
 
 [profile.release]

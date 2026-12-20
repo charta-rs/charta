@@ -3,7 +3,7 @@ requires = ["maturin>=1.7,<2.0"]
 build-backend = "maturin"
 
 [project]
-name = "charta"
+name = "charta-pdf"
 version = "0.1.0"
 description = "Pure-Rust, fragmentation-first HTML+CSS Paged Media to PDF engine (drop-in WeasyPrint alternative)"
 readme = "README.md"

@@ -2,7 +2,7 @@
 
 use std::sync::OnceLock;
 
-use charta::{Engine, RenderOptions, ResourceLimits};
+use charta_pdf::{Engine, RenderOptions, ResourceLimits};
 use libfuzzer_sys::fuzz_target;
 
 fn engine() -> &'static Engine {

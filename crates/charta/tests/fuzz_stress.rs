@@ -8,9 +8,9 @@
 
 use std::fmt::Write as _;
 
-use charta::{Engine, RenderOptions, ResourceLimits};
 use charta_css::{parse_inline_declarations, parse_stylesheet};
 use charta_dom::Document;
+use charta_pdf::{Engine, RenderOptions, ResourceLimits};
 
 /// Fast, deterministic `XorShift64*` PRNG for reproducible fuzz test cases.
 struct Rng(u64);

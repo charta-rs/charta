@@ -5,7 +5,7 @@ members = [
     "crates/charta-css",
     "crates/charta-layout",
     "crates/charta-paint",
-    "crates/charta-pdf",
+    "crates/charta-pdf-backend",
     "crates/charta",
     "crates/charta-cli",
 ]
@@ -30,8 +30,8 @@ charta-dom = { version = "0.1.0", path = "crates/charta-dom" }
 charta-css = { version = "0.1.0", path = "crates/charta-css" }
 charta-layout = { version = "0.1.0", path = "crates/charta-layout" }
 charta-paint = { version = "0.1.0", path = "crates/charta-paint" }
-charta-pdf = { version = "0.1.0", path = "crates/charta-pdf" }
-charta = { version = "0.1.0", path = "crates/charta" }
+charta-pdf-backend = { version = "0.1.0", path = "crates/charta-pdf-backend" }
+charta-pdf = { version = "0.1.0", path = "crates/charta" }
 
 # Shared external dependencies
 base64 = "0.22"
