@@ -157,16 +157,6 @@ jobs:
             target: aarch64
             manylinux: auto
             before_linux: "dnf install -y fontconfig-devel || yum install -y fontconfig-devel"
-          - label: musllinux-x86_64
-            os: ubuntu-latest
-            target: x86_64
-            manylinux: musllinux_1_2
-            before_linux: "apk add --no-cache fontconfig-dev"
-          - label: musllinux-aarch64
-            os: ubuntu-24.04-arm
-            target: aarch64
-            manylinux: musllinux_1_2
-            before_linux: "apk add --no-cache fontconfig-dev"
           - label: macos-x86_64
             os: macos-latest
             target: x86_64
@@ -199,6 +189,37 @@ jobs:
           name: wheel-${{ matrix.label }}
           path: dist/*.whl
 
+  python-wheels-musl:
+    name: Python Wheel (musllinux-${{ matrix.arch }})
+    needs: preflight
+    runs-on: ${{ matrix.os }}
+    container:
+      image: quay.io/pypa/musllinux_1_2_${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            os: ubuntu-latest
+          - arch: aarch64
+            os: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Alpine fontconfig & Rust toolchain
+        run: |
+          apk add --no-cache fontconfig-dev pkgconf curl
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Build musllinux_1_2 abi3 wheel
+        run: |
+          PYBIN="$(echo /opt/python/cp312-*/bin | awk '{print $1}')"
+          "$PYBIN/pip" install --no-cache-dir maturin
+          "$PYBIN/maturin" build --release --compatibility musllinux_1_2 -i "$PYBIN/python" --out dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheel-musllinux-${{ matrix.arch }}
+          path: dist/*.whl
+
   python-sdist:
     name: Python sdist
     needs: preflight
@@ -217,7 +238,7 @@ jobs:
 
   publish-pypi:
     name: Publish to PyPI
-    needs: [preflight, python-wheels, python-sdist]
+    needs: [preflight, python-wheels, python-wheels-musl, python-sdist]
     if: needs.preflight.outputs.is_dry_run == 'false'
     runs-on: ubuntu-latest
     environment:
