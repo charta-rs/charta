@@ -8,10 +8,13 @@
 
 pub mod accessibility;
 mod block;
+mod book;
+mod floats;
 mod fonts;
 mod inline;
 mod media;
 mod paged;
+mod positioned;
 mod table;
 mod taffy_layout;
 
@@ -1889,5 +1892,354 @@ Beta</p>
             .count();
         assert_eq!(tf_push, tf_pop);
         assert_eq!(tf_push, 1);
+    }
+
+    #[test]
+    fn positioning_relative_absolute_fixed_and_z_index_stacking() {
+        let html = r#"
+            <style>
+              @page { size: 300pt 200pt; margin: 20pt; }
+              body { margin: 0; font-size: 10pt; line-height: 1.4; }
+              .wm { position: fixed; top: 0; left: 0; z-index: -1; }
+              .rel { position: relative; top: 10pt; left: 12pt; height: 40pt; background: #e2e8f0; }
+              .badge { position: absolute; top: 4pt; right: 6pt; width: 60pt; z-index: 5; background: #fee2e2; }
+              .ctx-low { position: relative; z-index: 1; height: 20pt; }
+              .ctx-low-child { position: absolute; top: 0; left: 0; z-index: 999; }
+              .ctx-high { position: relative; z-index: 2; height: 20pt; }
+              .next-page { break-before: always; }
+            </style>
+            <div class="wm">WATERMARK</div>
+            <div class="rel">RelativeBox<div class="badge">Badge</div></div>
+            <div class="ctx-low"><div class="ctx-low-child">LowChild</div></div>
+            <div class="ctx-high">HighSibling</div>
+            <div class="next-page">PageTwo</div>
+        "#;
+
+        let layout = layout_html(html, 5).unwrap();
+        assert_eq!(layout.pages.len(), 2);
+
+        let p1 = &layout.pages[0];
+        let p2 = &layout.pages[1];
+
+        // Find paint order indices of text lines on Page 1.
+        let find_line = |page: &PageFragment, needle: &str| {
+            page.fragments
+                .iter()
+                .enumerate()
+                .find(|(_, f)| {
+                    matches!(&f.kind, FragmentKind::TextLine { runs, .. } if runs.iter().any(|r| r.text.contains(needle)))
+                })
+                .map(|(i, f)| (i, f.rect))
+        };
+
+        let (wm_idx, _) = find_line(p1, "WATERMARK").expect("watermark on p1");
+        let (rel_idx, rel_rect) = find_line(p1, "RelativeBox").expect("rel text on p1");
+        let (badge_idx, badge_rect) = find_line(p1, "Badge").expect("badge on p1");
+        let (low_idx, _) = find_line(p1, "LowChild").expect("low stacking child on p1");
+        let (high_idx, _) = find_line(p1, "HighSibling").expect("high stacking sibling on p1");
+
+        // Watermark (`z-index: -1`) paints BEFORE normal-flow RelativeBox!
+        assert!(
+            wm_idx < rel_idx,
+            "negative z-index must paint behind normal flow"
+        );
+        // Badge (`position: absolute; z-index: 5`) paints AFTER normal-flow RelativeBox!
+        assert!(
+            badge_idx > rel_idx,
+            "positive z-index must paint above normal flow"
+        );
+        // Stacking context isolation: LowChild (inside z-index: 1, child z: 999) paints BEFORE HighSibling (z-index: 2)!
+        assert!(
+            low_idx < high_idx,
+            "child z-index 999 inside z-index 1 context must stay behind z-index 2 sibling"
+        );
+
+        // RelativeBox shifted by (left: 12pt, top: 10pt) from page margin (20, 20) -> (32, 30).
+        assert!(
+            (rel_rect.x.raw() - 32.0).abs() < 0.5,
+            "rel x={}",
+            rel_rect.x.raw()
+        );
+        assert!(
+            (rel_rect.y.raw() - 30.0).abs() < 0.5,
+            "rel y={}",
+            rel_rect.y.raw()
+        );
+
+        // Badge (`top: 4pt; right: 6pt; width: 60pt`) inside `.rel` (shifted padding box x=32, w=260, y=30):
+        // x = 32 + 260 - 6 - 60 = 226, y = 30 + 4 = 34!
+        assert!(
+            (badge_rect.x.raw() - 226.0).abs() < 1.0,
+            "badge x={}",
+            badge_rect.x.raw()
+        );
+        assert!(
+            (badge_rect.y.raw() - 34.0).abs() < 1.0,
+            "badge y={}",
+            badge_rect.y.raw()
+        );
+
+        // Fixed watermark ALSO repeats on Page 2 behind PageTwo!
+        let (page2_wm_idx, _) = find_line(p2, "WATERMARK").expect("watermark must repeat on p2");
+        let (p2_idx, _) = find_line(p2, "PageTwo").expect("PageTwo on p2");
+        assert!(
+            page2_wm_idx < p2_idx,
+            "fixed z-index:-1 watermark must paint behind p2 text"
+        );
+    }
+
+    #[test]
+    fn floats_left_right_text_wrapping_and_clear() {
+        let html = r#"
+            <style>
+              @page { size: 300pt 400pt; margin: 20pt; }
+              body { margin: 0; font-size: 10pt; line-height: 1.4; }
+              .fl { float: left; width: 90pt; height: 40pt; margin-right: 10pt; background: #dbeafe; }
+              .clr { clear: left; }
+            </style>
+            <div class="fl">FloatBox</div>
+            <p>Alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau upsilon phi chi psi omega extra words to force multiple wrapped lines past the float bottom.</p>
+            <div class="clr">ClearedAfter</div>
+        "#;
+
+        let layout = layout_html(html, 5).unwrap();
+        assert_eq!(layout.pages.len(), 1);
+        let page = &layout.pages[0];
+
+        // Page margin left = 20pt, content width = 260pt.
+        // Float occupies x=[20..120], y=[20..60].
+        // Lines alongside the float must start at x ≈ 120pt with width ≈ 160pt;
+        // lines below y = 60pt must return to x ≈ 20pt with full width ≈ 260pt!
+        let para_lines: Vec<Rect> = page
+            .fragments
+            .iter()
+            .filter_map(|f| match &f.kind {
+                FragmentKind::TextLine { runs, .. }
+                    if runs.iter().any(|r| {
+                        !r.text.contains("FloatBox") && !r.text.contains("ClearedAfter")
+                    }) =>
+                {
+                    Some(f.rect)
+                }
+                _ => None,
+            })
+            .collect();
+
+        assert!(
+            para_lines.len() >= 4,
+            "expected >= 4 wrapped lines, got {}",
+            para_lines.len()
+        );
+        // First line must be narrowed beside the left float.
+        assert!(
+            (para_lines[0].x.raw() - 120.0).abs() < 1.0,
+            "expected first line x ~120pt beside float, got {}",
+            para_lines[0].x.raw()
+        );
+        assert!(
+            (para_lines[0].width.raw() - 160.0).abs() < 1.0,
+            "expected first line width ~160pt beside float, got {}",
+            para_lines[0].width.raw()
+        );
+        // Last line (below float bottom) must expand back to full width at x = 20pt!
+        let last = para_lines.last().unwrap();
+        assert!(
+            (last.x.raw() - 20.0).abs() < 1.0,
+            "expected line below float to return to x=20pt, got {}",
+            last.x.raw()
+        );
+        assert!(
+            (last.width.raw() - 260.0).abs() < 1.0,
+            "expected line below float to expand to full 260pt width, got {}",
+            last.width.raw()
+        );
+
+        // Also test `clear: left` on a short paragraph that ends above the float bottom!
+        let html_clear = r#"
+            <style>
+              @page { size: 300pt 400pt; margin: 20pt; }
+              body { margin: 0; font-size: 10pt; line-height: 1.4; }
+              .fl { float: left; width: 80pt; height: 70pt; background: #dbeafe; }
+              .clr { clear: left; }
+            </style>
+            <div class="fl">TallFloat</div>
+            <p>Short</p>
+            <div class="clr">BelowFloat</div>
+        "#;
+        let layout2 = layout_html(html_clear, 5).unwrap();
+        let below_y = layout2.pages[0]
+            .fragments
+            .iter()
+            .find_map(|f| match &f.kind {
+                FragmentKind::TextLine { runs, .. }
+                    if runs.iter().any(|r| r.text.contains("BelowFloat")) =>
+                {
+                    Some(f.rect.y.raw())
+                }
+                _ => None,
+            })
+            .expect("expected BelowFloat line");
+        // Float starts at y=20pt with height 70pt -> bottom at 90pt.
+        assert!(
+            below_y >= 89.5,
+            "expected clear:left element at y >= 90pt, got {below_y}"
+        );
+    }
+
+    #[test]
+    fn book_toc_target_counter_and_leader() {
+        let html = r##"
+            <style>
+              @page { size: 300pt 200pt; margin: 20pt; }
+              body { margin: 0; font-size: 10pt; line-height: 1.5; }
+              .toc { list-style: none; padding: 0; margin: 0; }
+              .toc a::after { content: leader('.') target-counter(attr(href), page); }
+              .chapter { break-before: always; }
+            </style>
+            <h1>Contents</h1>
+            <ul class="toc">
+              <li><a href="#ch1">Introduction</a></li>
+              <li><a href="#ch2">Architecture</a></li>
+            </ul>
+            <h2 id="ch1" class="chapter">Introduction</h2>
+            <p>Chapter 1 body.</p>
+            <h2 id="ch2" class="chapter">Architecture</h2>
+            <p>Chapter 2 body.</p>
+        "##;
+
+        let layout = layout_html(html, 10).unwrap();
+        assert_eq!(layout.pages.len(), 3);
+
+        let toc_page = &layout.pages[0];
+        let toc_text = page_text(toc_page);
+        assert!(
+            toc_text.contains("Introduction") && toc_text.contains('2'),
+            "expected ToC entry for Introduction on page 2, got:\n{toc_text}"
+        );
+        assert!(
+            toc_text.contains("Architecture") && toc_text.contains('3'),
+            "expected ToC entry for Architecture on page 3, got:\n{toc_text}"
+        );
+        assert!(
+            toc_text.contains("..."),
+            "expected expanded leader dots in ToC, got:\n{toc_text}"
+        );
+
+        // Verify page number run is flush-right near content width (260pt).
+        let intro_line = toc_page
+            .fragments
+            .iter()
+            .find(|f| {
+                matches!(&f.kind, FragmentKind::TextLine { runs, .. } if runs.iter().any(|r| r.text.contains("Introduction")))
+            })
+            .expect("expected Introduction ToC line");
+        if let FragmentKind::TextLine { runs, .. } = &intro_line.kind {
+            let page_num_run = runs
+                .iter()
+                .rev()
+                .find(|r| r.text.trim() == "2")
+                .expect("expected trailing page number run '2'");
+            let right_edge = page_num_run.x_offset.raw() + page_num_run.advance.raw();
+            assert!(
+                (right_edge - intro_line.rect.width.raw()).abs() < 2.0,
+                "expected page number flush-right (~{}pt), got {right_edge}",
+                intro_line.rect.width.raw()
+            );
+        }
+
+        // Verify clickable internal PDF links were extracted for both ToC entries!
+        assert!(
+            toc_page.links.iter().any(|l| matches!(
+                &l.target,
+                LinkTarget::Internal { page_index: 1, anchor: Some(a), .. } if a == "ch1"
+            )),
+            "expected clickable internal link to #ch1 on page 2"
+        );
+        assert!(
+            toc_page.links.iter().any(|l| matches!(
+                &l.target,
+                LinkTarget::Internal { page_index: 2, anchor: Some(a), .. } if a == "ch2"
+            )),
+            "expected clickable internal link to #ch2 on page 3"
+        );
+    }
+
+    #[test]
+    fn book_footnotes_area_reservation_pagination_and_counters() {
+        let html = r#"
+            <style>
+              @page {
+                size: 300pt 180pt;
+                margin: 20pt;
+                counter-reset: footnote;
+                @footnote {
+                  border-top: 1pt solid #333;
+                  padding-top: 4pt;
+                  margin-top: 6pt;
+                }
+              }
+              body { margin: 0; font-size: 10pt; line-height: 1.5; }
+              p { margin: 0; }
+              .fn { float: footnote; }
+            </style>
+            <p>Line one with citation<span class="fn">First footnote body text.</span><br>
+            Line two normal.<br>
+            Line three normal.<br>
+            Line four normal.<br>
+            Line five normal.<br>
+            Line six normal.<br>
+            Line seven with second note<span class="fn">Second footnote pushed to next page if tight.</span></p>
+        "#;
+
+        let layout = layout_html(html, 10).unwrap();
+        assert!(
+            layout.pages.len() >= 2,
+            "expected footnote reservation to paginate into >= 2 pages, got {}",
+            layout.pages.len()
+        );
+
+        // Page 1 must contain BOTH the call "1" AND "1. First footnote body text."
+        let p1 = &layout.pages[0];
+        let p1_text = page_text(p1);
+        assert!(
+            p1_text.contains("Line one with citation"),
+            "p1 missing body text:\n{p1_text}"
+        );
+        assert!(
+            p1_text.contains("1. First footnote body text."),
+            "p1 missing footnote body:\n{p1_text}"
+        );
+
+        // Verify the `@footnote` separator box sits BELOW all body lines on Page 1 (no overlap!).
+        let fn_box = p1
+            .fragments
+            .iter()
+            .find(|f| matches!(f.kind, FragmentKind::Box { borders, .. } if borders.top.width.raw() > 0.0))
+            .expect("expected @footnote area box with top border on p1");
+        let last_body_bottom = p1
+            .fragments
+            .iter()
+            .filter_map(|f| match &f.kind {
+                FragmentKind::TextLine { runs, .. }
+                    if runs.iter().any(|r| r.text.contains("Line ")) =>
+                {
+                    Some(f.rect.y.raw() + f.rect.height.raw())
+                }
+                _ => None,
+            })
+            .fold(0.0_f32, f32::max);
+        assert!(
+            last_body_bottom <= fn_box.rect.y.raw() + 0.5,
+            "body text bottom ({last_body_bottom}) overlapped @footnote box top ({})",
+            fn_box.rect.y.raw()
+        );
+
+        // Page 2 has `@page { counter-reset: footnote }` so the second footnote resets to "1." on Page 2!
+        let p2_text = page_text(&layout.pages[1]);
+        assert!(
+            p2_text.contains("Line seven with second note")
+                && p2_text.contains("1. Second footnote pushed to next page if tight."),
+            "expected line 7 and its reset-to-1 footnote together on page 2, got:\n{p2_text}"
+        );
     }
 }

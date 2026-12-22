@@ -1309,4 +1309,123 @@ mod tests {
         assert_valid_pdf(&ua_pdf, "milestone 11 PDF/UA-1");
         assert!(String::from_utf8_lossy(&ua_pdf).contains("pdfuaid:part>1</pdfuaid:part"));
     }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn renders_milestone_12_book_positioning_floats_toc_and_footnotes_end_to_end() {
+        let html = r##"<!DOCTYPE html>
+            <html lang="en">
+              <head>
+                <title>Milestone 12 Book Showcase</title>
+                <style>
+                  @page {
+                    size: A5;
+                    margin: 18mm 16mm;
+                    @bottom-center {
+                      content: "Page " counter(page) " of " counter(pages);
+                      font-size: 8pt;
+                      color: #64748b;
+                    }
+                    @footnote {
+                      border-top: 0.75pt solid #475569;
+                      padding-top: 5pt;
+                      margin-top: 10pt;
+                    }
+                  }
+                  body { margin: 0; font-size: 10pt; line-height: 1.45; color: #0f172a; }
+                  .watermark {
+                    position: fixed;
+                    top: 42%;
+                    left: 18%;
+                    font-size: 36pt;
+                    font-weight: 700;
+                    color: #e2e8f0;
+                    opacity: 0.45;
+                    transform: rotate(-30deg);
+                    z-index: -1;
+                  }
+                  .hero {
+                    position: relative;
+                    padding: 12pt;
+                    background: #f1f5f9;
+                    border: 1pt solid #cbd5e1;
+                    margin-bottom: 12pt;
+                  }
+                  .stamp {
+                    position: absolute;
+                    top: 6pt;
+                    right: 8pt;
+                    padding: 2pt 6pt;
+                    background: #1d4ed8;
+                    color: #ffffff;
+                    font-size: 8pt;
+                    font-weight: 700;
+                    z-index: 5;
+                  }
+                  .toc { list-style: none; padding: 0; margin: 8pt 0; }
+                  .toc li { margin: 4pt 0; }
+                  .toc a { color: #0f172a; }
+                  .toc a::after {
+                    content: " " leader('.') " " target-counter(attr(href), page);
+                  }
+                  .pullquote {
+                    float: left;
+                    width: 110pt;
+                    padding: 8pt;
+                    margin: 0 10pt 6pt 0;
+                    background: #eff6ff;
+                    border-left: 3pt solid #2563eb;
+                    font-style: italic;
+                  }
+                  .after-quote { clear: both; margin-top: 8pt; }
+                  .chapter { break-before: always; }
+                  .fn { float: footnote; }
+                </style>
+              </head>
+              <body>
+                <div class="watermark">DRAFT</div>
+                <div class="hero">
+                  <div class="stamp">v0.2</div>
+                  <h1>Charta Book Paged Media</h1>
+                  <p>Positioning, floats, ToC leaders, and CSS footnotes.</p>
+                </div>
+                <h2>Table of Contents</h2>
+                <ul class="toc">
+                  <li><a href="#ch1">Chapter 1: Floats &amp; Wrapping</a></li>
+                  <li><a href="#ch2">Chapter 2: Footnotes &amp; Citations</a></li>
+                </ul>
+
+                <h2 id="ch1" class="chapter">Chapter 1: Floats &amp; Wrapping</h2>
+                <div class="pullquote">Pure-Rust fragmentation-first layout without headless Chromium.</div>
+                <p>This paragraph wraps smoothly around the floated pull-quote box on the left and automatically expands back to the full printable width once the line boxes pass below the float's bottom edge. Additional text ensures wrapping spans several lines cleanly.</p>
+                <p class="after-quote">This paragraph uses clear: both to start cleanly below all active floats.</p>
+
+                <h2 id="ch2" class="chapter">Chapter 2: Footnotes &amp; Citations</h2>
+                <p>Academic and legal publications rely on CSS footnotes<span class="fn">W3C CSS Generated Content for Paged Media Module (GCPM) Level 3.</span> anchored neatly to the bottom of the page where they are cited<span class="fn">Footnotes stay on the same page as their call marker.</span> without overlapping body lines.</p>
+              </body>
+            </html>"##;
+
+        let engine = Engine::new();
+        let pdf1 = engine.render_html(html).unwrap();
+        let pdf2 = engine.render_html(html).unwrap();
+        assert_valid_pdf(&pdf1, "milestone 12 book showcase");
+        assert_eq!(
+            pdf1, pdf2,
+            "Milestone 12 PDF must be byte-for-byte deterministic"
+        );
+        let lossy = String::from_utf8_lossy(&pdf1);
+        assert!(
+            lossy.contains("/Subtype /Link") || lossy.contains("/Subtype/Link"),
+            "expected clickable ToC link annotations in PDF"
+        );
+
+        // Verify strict PDF/UA-1 compliance with all Milestone 12 features active!
+        let ua_opts = RenderOptions {
+            pdf_standard: PdfStandard::PdfUa1,
+            ..RenderOptions::default()
+        };
+        let ua_pdf = engine.render_html_with(html, &ua_opts).unwrap();
+        assert_valid_pdf(&ua_pdf, "milestone 12 PDF/UA-1");
+        assert!(String::from_utf8_lossy(&ua_pdf).contains("pdfuaid:part>1</pdfuaid:part"));
+    }
 }

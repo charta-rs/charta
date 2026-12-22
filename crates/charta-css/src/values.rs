@@ -8,10 +8,11 @@ use crate::calc::{CalcExpr, parse_math_length, parse_math_number};
 
 use crate::{
     AlignContent, AlignItems, AlignSelf, BookmarkLevel, BookmarkState, BorderCollapse, BorderStyle,
-    BoxSizing, BreakRule, CaptionSide, Color, ContentItem, ContentValue, CounterStyle,
-    CssParseError, Display, FlexDirection, FlexWrap, FontStyle, GridAutoFlow, GridLinePlacement,
-    GridRepeatCount, JustifyContent, JustifyItems, JustifySelf, ObjectFit, PageSize, Position, Pt,
-    StringPolicy, StringSetEntry, TableLayout, TextAlign, TextTransform, VerticalAlign,
+    BoxSizing, BreakRule, CaptionSide, ClearMode, Color, ContentItem, ContentValue, CounterStyle,
+    CssParseError, Display, FlexDirection, FlexWrap, FloatMode, FontStyle, GridAutoFlow,
+    GridLinePlacement, GridRepeatCount, JustifyContent, JustifyItems, JustifySelf, LeaderPattern,
+    ObjectFit, PageSize, Position, Pt, StringPolicy, StringSetEntry, TableLayout, TargetRef,
+    TextAlign, TextTransform, VerticalAlign, ZIndex,
 };
 
 /// An un-resolved CSS length value (resolved during style cascade).
@@ -684,7 +685,7 @@ pub fn parse_table_layout(input: &mut Parser<'_, '_>) -> Result<TableLayout, Css
     }
 }
 
-/// Parses CSS `vertical-align` (`top`, `middle`, `bottom`, `baseline`).
+/// Parses CSS `vertical-align` (`top`, `middle`, `bottom`, `baseline`, `super`, `sub`).
 ///
 /// # Errors
 /// Returns [`CssParseError`] on unrecognized keywords.
@@ -698,6 +699,10 @@ pub fn parse_vertical_align(input: &mut Parser<'_, '_>) -> Result<VerticalAlign,
         Ok(VerticalAlign::Bottom)
     } else if ident.eq_ignore_ascii_case("baseline") {
         Ok(VerticalAlign::Baseline)
+    } else if ident.eq_ignore_ascii_case("super") {
+        Ok(VerticalAlign::Super)
+    } else if ident.eq_ignore_ascii_case("sub") {
+        Ok(VerticalAlign::Sub)
     } else {
         Err(CssParseError)
     }
@@ -1632,7 +1637,7 @@ pub fn parse_page_property(input: &mut Parser<'_, '_>) -> Result<Option<String>,
     }
 }
 
-/// Parses CSS `position` property (`static` / standard keywords or GCPM `running(<ident>)`).
+/// Parses CSS `position` property (`static`, `relative`, `absolute`, `fixed`, `sticky`, or GCPM `running(<ident>)`).
 ///
 /// # Errors
 /// Returns [`CssParseError`] on unrecognized syntax.
@@ -1655,15 +1660,100 @@ pub fn parse_position(input: &mut Parser<'_, '_>) -> Result<Position, CssParseEr
     }
 
     let ident = input.expect_ident().map_err(|_| CssParseError)?;
-    if ident.eq_ignore_ascii_case("static")
-        || ident.eq_ignore_ascii_case("relative")
-        || ident.eq_ignore_ascii_case("absolute")
-        || ident.eq_ignore_ascii_case("fixed")
-        || ident.eq_ignore_ascii_case("sticky")
-    {
+    if ident.eq_ignore_ascii_case("static") {
         Ok(Position::Static)
+    } else if ident.eq_ignore_ascii_case("relative") || ident.eq_ignore_ascii_case("sticky") {
+        Ok(Position::Relative)
+    } else if ident.eq_ignore_ascii_case("absolute") {
+        Ok(Position::Absolute)
+    } else if ident.eq_ignore_ascii_case("fixed") {
+        Ok(Position::Fixed)
     } else {
         Err(CssParseError)
+    }
+}
+
+/// Parses CSS `z-index` (`auto` or signed integer).
+///
+/// # Errors
+/// Returns [`CssParseError`] on invalid values.
+pub fn parse_z_index(input: &mut Parser<'_, '_>) -> Result<ZIndex, CssParseError> {
+    if input.try_parse(|p| p.expect_ident_matching("auto")).is_ok() {
+        return Ok(ZIndex::Auto);
+    }
+    input
+        .expect_integer()
+        .map(ZIndex::Integer)
+        .map_err(|_| CssParseError)
+}
+
+/// Parses CSS `float` (`none`, `left`, `right`, `footnote`).
+///
+/// # Errors
+/// Returns [`CssParseError`] on unrecognized keywords.
+pub fn parse_float_mode(input: &mut Parser<'_, '_>) -> Result<FloatMode, CssParseError> {
+    let ident = input.expect_ident().map_err(|_| CssParseError)?;
+    if ident.eq_ignore_ascii_case("none") {
+        Ok(FloatMode::None)
+    } else if ident.eq_ignore_ascii_case("left") || ident.eq_ignore_ascii_case("inline-start") {
+        Ok(FloatMode::Left)
+    } else if ident.eq_ignore_ascii_case("right") || ident.eq_ignore_ascii_case("inline-end") {
+        Ok(FloatMode::Right)
+    } else if ident.eq_ignore_ascii_case("footnote") {
+        Ok(FloatMode::Footnote)
+    } else {
+        Err(CssParseError)
+    }
+}
+
+/// Parses CSS `clear` (`none`, `left`, `right`, `both`).
+///
+/// # Errors
+/// Returns [`CssParseError`] on unrecognized keywords.
+pub fn parse_clear_mode(input: &mut Parser<'_, '_>) -> Result<ClearMode, CssParseError> {
+    let ident = input.expect_ident().map_err(|_| CssParseError)?;
+    if ident.eq_ignore_ascii_case("none") {
+        Ok(ClearMode::None)
+    } else if ident.eq_ignore_ascii_case("left") || ident.eq_ignore_ascii_case("inline-start") {
+        Ok(ClearMode::Left)
+    } else if ident.eq_ignore_ascii_case("right") || ident.eq_ignore_ascii_case("inline-end") {
+        Ok(ClearMode::Right)
+    } else if ident.eq_ignore_ascii_case("both") {
+        Ok(ClearMode::Both)
+    } else {
+        Err(CssParseError)
+    }
+}
+
+fn parse_target_ref(input: &mut Parser<'_, '_>) -> Result<TargetRef, CssParseError> {
+    input.skip_whitespace();
+    let token = input.next().map_err(|_| CssParseError)?.clone();
+    match token {
+        Token::QuotedString(s) | Token::UnquotedUrl(s) => Ok(TargetRef::Url(s.to_string())),
+        Token::Function(name) if name.eq_ignore_ascii_case("attr") => input
+            .parse_nested_block(|args| {
+                let attr_name = args.expect_ident_cloned()?.to_string();
+                // Optional CSS Values 4 type (`attr(href url)`): skip trailing ident if present.
+                let _ = args.try_parse(Parser::expect_ident_cloned);
+                args.skip_whitespace();
+                if !args.is_exhausted() {
+                    return Err(args.new_custom_error(()));
+                }
+                Ok(TargetRef::Attr(attr_name))
+            })
+            .map_err(|_: cssparser::ParseError<'_, ()>| CssParseError),
+        Token::Function(name) if name.eq_ignore_ascii_case("url") => input
+            .parse_nested_block(|args| {
+                args.skip_whitespace();
+                let s = args.expect_string_cloned()?.to_string();
+                args.skip_whitespace();
+                if !args.is_exhausted() {
+                    return Err(args.new_custom_error(()));
+                }
+                Ok(TargetRef::Url(s))
+            })
+            .map_err(|_: cssparser::ParseError<'_, ()>| CssParseError),
+        _ => Err(CssParseError),
     }
 }
 
@@ -1701,6 +1791,7 @@ fn parse_string_policy(ident: &str) -> Option<StringPolicy> {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 fn parse_single_content_item(input: &mut Parser<'_, '_>) -> Result<ContentItem, CssParseError> {
     input.skip_whitespace();
     let token = input.next().map_err(|_| CssParseError)?.clone();
@@ -1789,6 +1880,96 @@ fn parse_single_content_item(input: &mut Parser<'_, '_>) -> Result<ContentItem, 
                             return Err(args.new_custom_error(()));
                         }
                         Ok(item)
+                    })
+                    .map_err(|_: cssparser::ParseError<'_, ()>| CssParseError)
+            } else if fn_name.eq_ignore_ascii_case("target-counter") {
+                input
+                    .parse_nested_block(|args| {
+                        let target =
+                            parse_target_ref(args).map_err(|_| args.new_custom_error(()))?;
+                        args.expect_comma()?;
+                        let counter = args.expect_ident_cloned()?.to_string();
+                        let style = if args.try_parse(Parser::expect_comma).is_ok() {
+                            let s = args.expect_ident_cloned()?;
+                            parse_counter_style(&s).ok_or_else(|| args.new_custom_error(()))?
+                        } else {
+                            CounterStyle::Decimal
+                        };
+                        args.skip_whitespace();
+                        if !args.is_exhausted() {
+                            return Err(args.new_custom_error(()));
+                        }
+                        Ok(ContentItem::TargetCounter {
+                            target,
+                            counter,
+                            style,
+                        })
+                    })
+                    .map_err(|_: cssparser::ParseError<'_, ()>| CssParseError)
+            } else if fn_name.eq_ignore_ascii_case("target-counters") {
+                input
+                    .parse_nested_block(|args| {
+                        let target =
+                            parse_target_ref(args).map_err(|_| args.new_custom_error(()))?;
+                        args.expect_comma()?;
+                        let counter = args.expect_ident_cloned()?.to_string();
+                        args.expect_comma()?;
+                        let _sep = args.expect_string_cloned()?;
+                        let style = if args.try_parse(Parser::expect_comma).is_ok() {
+                            let s = args.expect_ident_cloned()?;
+                            parse_counter_style(&s).ok_or_else(|| args.new_custom_error(()))?
+                        } else {
+                            CounterStyle::Decimal
+                        };
+                        args.skip_whitespace();
+                        if !args.is_exhausted() {
+                            return Err(args.new_custom_error(()));
+                        }
+                        Ok(ContentItem::TargetCounter {
+                            target,
+                            counter,
+                            style,
+                        })
+                    })
+                    .map_err(|_: cssparser::ParseError<'_, ()>| CssParseError)
+            } else if fn_name.eq_ignore_ascii_case("target-text") {
+                input
+                    .parse_nested_block(|args| {
+                        let target =
+                            parse_target_ref(args).map_err(|_| args.new_custom_error(()))?;
+                        // Optional content keyword (`content`, `before`, `after`, `first-letter`) ignored gracefully.
+                        if args.try_parse(Parser::expect_comma).is_ok() {
+                            let _ = args.expect_ident_cloned()?;
+                        }
+                        args.skip_whitespace();
+                        if !args.is_exhausted() {
+                            return Err(args.new_custom_error(()));
+                        }
+                        Ok(ContentItem::TargetText { target })
+                    })
+                    .map_err(|_: cssparser::ParseError<'_, ()>| CssParseError)
+            } else if fn_name.eq_ignore_ascii_case("leader") {
+                input
+                    .parse_nested_block(|args| {
+                        args.skip_whitespace();
+                        let pattern = match args.next()? {
+                            Token::QuotedString(s) => LeaderPattern::String(s.to_string()),
+                            Token::Ident(kw) if kw.eq_ignore_ascii_case("dotted") => {
+                                LeaderPattern::Dotted
+                            }
+                            Token::Ident(kw) if kw.eq_ignore_ascii_case("solid") => {
+                                LeaderPattern::Solid
+                            }
+                            Token::Ident(kw) if kw.eq_ignore_ascii_case("space") => {
+                                LeaderPattern::Space
+                            }
+                            _ => return Err(args.new_custom_error(())),
+                        };
+                        args.skip_whitespace();
+                        if !args.is_exhausted() {
+                            return Err(args.new_custom_error(()));
+                        }
+                        Ok(ContentItem::Leader(pattern))
                     })
                     .map_err(|_: cssparser::ParseError<'_, ()>| CssParseError)
             } else {

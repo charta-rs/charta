@@ -128,7 +128,10 @@ pub(crate) fn evaluate_node_content_items(
             }
             ContentItem::Counter { .. }
             | ContentItem::StringRef { .. }
-            | ContentItem::ElementRef { .. } => {}
+            | ContentItem::ElementRef { .. }
+            | ContentItem::TargetCounter { .. }
+            | ContentItem::TargetText { .. }
+            | ContentItem::Leader(_) => {}
         }
     }
     out
@@ -254,7 +257,10 @@ impl PageEvalContext<'_> {
                 ContentItem::ElementRef { .. }
                 | ContentItem::Attr(_)
                 | ContentItem::ContentText
-                | ContentItem::ContentFirstLetter => {}
+                | ContentItem::ContentFirstLetter
+                | ContentItem::TargetCounter { .. }
+                | ContentItem::TargetText { .. }
+                | ContentItem::Leader(_) => {}
             }
         }
         out
@@ -1145,7 +1151,10 @@ fn render_margin_box_into(
 fn vertical_align_offset(align: VerticalAlign, container_h: f32, content_h: f32) -> f32 {
     let slack = (container_h - content_h).max(0.0);
     match align {
-        VerticalAlign::Top | VerticalAlign::Baseline => 0.0,
+        VerticalAlign::Top
+        | VerticalAlign::Baseline
+        | VerticalAlign::Super
+        | VerticalAlign::Sub => 0.0,
         VerticalAlign::Middle => slack * 0.5,
         VerticalAlign::Bottom => slack,
     }

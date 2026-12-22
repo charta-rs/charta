@@ -27,11 +27,13 @@ pub enum Combinator {
     SubsequentSibling,
 }
 
-/// Supported pseudo-elements (`::before`, `::after`).
+/// Supported pseudo-elements (`::before`, `::after`, `::footnote-call`, `::footnote-marker`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PseudoElement {
     Before,
     After,
+    FootnoteCall,
+    FootnoteMarker,
 }
 
 /// Supported structural pseudo-classes.
@@ -574,6 +576,12 @@ fn parse_compound_selector(
                     Ok(Token::Ident(pe)) if pe.eq_ignore_ascii_case("after") => {
                         pseudo_element = Some(PseudoElement::After);
                     }
+                    Ok(Token::Ident(pe)) if pe.eq_ignore_ascii_case("footnote-call") => {
+                        pseudo_element = Some(PseudoElement::FootnoteCall);
+                    }
+                    Ok(Token::Ident(pe)) if pe.eq_ignore_ascii_case("footnote-marker") => {
+                        pseudo_element = Some(PseudoElement::FootnoteMarker);
+                    }
                     _ => return Err(CssParseError),
                 },
                 Ok(Token::Ident(pseudo)) => {
@@ -587,6 +595,10 @@ fn parse_compound_selector(
                         pseudo_element = Some(PseudoElement::Before);
                     } else if pseudo.eq_ignore_ascii_case("after") {
                         pseudo_element = Some(PseudoElement::After);
+                    } else if pseudo.eq_ignore_ascii_case("footnote-call") {
+                        pseudo_element = Some(PseudoElement::FootnoteCall);
+                    } else if pseudo.eq_ignore_ascii_case("footnote-marker") {
+                        pseudo_element = Some(PseudoElement::FootnoteMarker);
                     } else {
                         return Err(CssParseError);
                     }

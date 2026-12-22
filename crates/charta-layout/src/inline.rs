@@ -5,9 +5,10 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use charta_css::{
-    Color, ComputedStyle, FontStyle as CssFontStyle, OverflowWrap as CssOverflowWrap, Pt,
-    TextAlign, TextDecoration, TextDecorationStyle, TextDecorationThickness, TextIndent,
-    TextTransform, Visibility, WhiteSpace, WordBreak as CssWordBreak,
+    Color, ComputedStyle, CounterStyle, FontStyle as CssFontStyle, LeaderPattern,
+    OverflowWrap as CssOverflowWrap, Pt, TextAlign, TextDecoration, TextDecorationStyle,
+    TextDecorationThickness, TextIndent, TextTransform, VerticalAlign, Visibility, WhiteSpace,
+    WordBreak as CssWordBreak,
 };
 use parley::{
     Alignment, AlignmentOptions, FontContext as ParleyFontContext, FontFamily, FontFamilyName,
@@ -16,6 +17,8 @@ use parley::{
     WordBreak as ParleyWordBreak,
 };
 
+use crate::book::{FootnoteItem, eval_footnote_pseudo_text};
+use crate::floats::FloatSpace;
 use crate::{
     FontRef, RunDecorationLine, RunDecorations, ShapedGlyph, ShapedGlyphRun, ShapedLine,
     StructNodeId,
@@ -94,6 +97,10 @@ pub(crate) struct TextBrush {
     pub decorations_id: u32,
     /// Whether this span is visually painted (`false` for `visibility: hidden`).
     pub visible: bool,
+    /// Inline vertical alignment (`super` / `sub` baseline shift).
+    pub vertical_align: VerticalAlign,
+    /// `0` = normal text; `n >= 1` indexes `footnotes_table[n - 1]`.
+    pub footnote_id: u32,
     pub struct_node: Option<StructNodeId>,
     pub link_struct_node: Option<StructNodeId>,
 }
@@ -105,6 +112,8 @@ impl Default for TextBrush {
             link_id: 0,
             decorations_id: 0,
             visible: true,
+            vertical_align: VerticalAlign::Baseline,
+            footnote_id: 0,
             struct_node: None,
             link_struct_node: None,
         }
@@ -127,6 +136,30 @@ pub(crate) enum InlineItem {
     },
     /// An explicit `<br>` hard line break.
     LineBreak { style: ComputedStyle },
+    /// A deferred CSS GCPM `target-counter()` reference resolved in Phase 2.
+    TargetCounter {
+        target_anchor: String,
+        counter: String,
+        counter_style: CounterStyle,
+        style: ComputedStyle,
+        decorations: ActiveDecorations,
+        inline_opacity: f32,
+        link_href: Option<String>,
+        struct_node: Option<StructNodeId>,
+        link_struct_node: Option<StructNodeId>,
+    },
+    /// A deferred CSS GCPM `leader(<pattern>)` expanded in Phase 2.
+    Leader {
+        pattern: LeaderPattern,
+        style: ComputedStyle,
+        decorations: ActiveDecorations,
+        inline_opacity: f32,
+        link_href: Option<String>,
+        struct_node: Option<StructNodeId>,
+        link_struct_node: Option<StructNodeId>,
+    },
+    /// A CSS GCPM `float: footnote` inline call marker + deferred footnote body.
+    FootnoteCall(Box<FootnoteItem>),
 }
 
 /// A shaped (pre-line-break) inline formatting context that can report its
@@ -137,8 +170,26 @@ pub(crate) struct PreparedInline {
     text: String,
     link_table: Vec<String>,
     decorations_table: Vec<ActiveDecorations>,
+    footnotes_table: Vec<FootnoteItem>,
     text_indent: TextIndent,
     empty: bool,
+}
+
+/// A shaped line paired with any `float: footnote` items referenced on that line.
+#[derive(Debug, Clone)]
+pub(crate) struct ShapedLineEntry {
+    pub line: ShapedLine,
+    pub footnotes: Vec<FootnoteItem>,
+}
+
+/// A shaped line broken around active page floats with its resolved horizontal band.
+#[derive(Debug, Clone)]
+pub(crate) struct FloatWrappedLine {
+    pub line: ShapedLine,
+    pub footnotes: Vec<FootnoteItem>,
+    pub band_x: Pt,
+    pub band_w: Pt,
+    pub extra_y_drop: f32,
 }
 
 impl PreparedInline {
@@ -173,6 +224,7 @@ impl PreparedInline {
                 text: String::new(),
                 link_table: Vec::new(),
                 decorations_table: Vec::new(),
+                footnotes_table: Vec::new(),
                 text_indent,
                 empty: true,
             };
@@ -180,13 +232,37 @@ impl PreparedInline {
 
         let root_families = to_parley_families(&block_style.font_family);
         let root_text_style =
-            make_text_style(block_style, &root_families, false, 0, 0, 1.0, None, None);
+            make_text_style(block_style, &root_families, false, 0, 0, 0, 1.0, None, None);
 
         // `scale = 1.0`, `quantize = false`: PDF output is vector-space points, not pixel-snapped.
         let mut builder = layout_cx.tree_builder(font_cx, 1.0, false, &root_text_style);
         let mut link_table: Vec<String> = Vec::new();
         let mut decorations_table: Vec<ActiveDecorations> = Vec::new();
+        let mut footnotes_table: Vec<FootnoteItem> = Vec::new();
         let mut any_preserved = false;
+
+        let mut push_link = |href_opt: &Option<String>| -> u32 {
+            if let Some(href) = href_opt {
+                if let Some(pos) = link_table.iter().position(|h| h == href) {
+                    u32::try_from(pos + 1).unwrap_or(0)
+                } else {
+                    link_table.push(href.clone());
+                    u32::try_from(link_table.len()).unwrap_or(0)
+                }
+            } else {
+                0
+            }
+        };
+        let mut push_dec = |decorations: &ActiveDecorations| -> u32 {
+            if decorations.is_empty() {
+                0
+            } else if let Some(pos) = decorations_table.iter().position(|d| d == decorations) {
+                u32::try_from(pos + 1).unwrap_or(0)
+            } else {
+                decorations_table.push(*decorations);
+                u32::try_from(decorations_table.len()).unwrap_or(0)
+            }
+        };
 
         for item in items {
             match item {
@@ -206,26 +282,8 @@ impl PreparedInline {
                     if *preserve_whitespace || style.white_space.preserves_spaces() {
                         any_preserved = true;
                     }
-                    let link_id = if let Some(href) = link_href {
-                        if let Some(pos) = link_table.iter().position(|h| h == href) {
-                            u32::try_from(pos + 1).unwrap_or(0)
-                        } else {
-                            link_table.push(href.clone());
-                            u32::try_from(link_table.len()).unwrap_or(0)
-                        }
-                    } else {
-                        0
-                    };
-                    let decorations_id = if decorations.is_empty() {
-                        0
-                    } else if let Some(pos) =
-                        decorations_table.iter().position(|d| d == decorations)
-                    {
-                        u32::try_from(pos + 1).unwrap_or(0)
-                    } else {
-                        decorations_table.push(*decorations);
-                        u32::try_from(decorations_table.len()).unwrap_or(0)
-                    };
+                    let link_id = push_link(link_href);
+                    let decorations_id = push_dec(decorations);
                     let families = to_parley_families(&style.font_family);
                     let span_style = make_text_style(
                         style,
@@ -233,6 +291,7 @@ impl PreparedInline {
                         *preserve_whitespace,
                         link_id,
                         decorations_id,
+                        0,
                         *inline_opacity,
                         *struct_node,
                         *link_struct_node,
@@ -245,10 +304,93 @@ impl PreparedInline {
                 InlineItem::LineBreak { style } => {
                     let families = to_parley_families(&style.font_family);
                     let mut span_style =
-                        make_text_style(style, &families, false, 0, 0, 1.0, None, None);
+                        make_text_style(style, &families, false, 0, 0, 0, 1.0, None, None);
                     span_style.white_space_collapse = WhiteSpaceCollapse::PreserveBreaks;
                     builder.push_style_span(span_style);
                     builder.push_text("\n");
+                    builder.pop_style_span();
+                }
+                InlineItem::TargetCounter {
+                    style,
+                    decorations,
+                    inline_opacity,
+                    link_href,
+                    struct_node,
+                    link_struct_node,
+                    ..
+                } => {
+                    any_preserved = true;
+                    let link_id = push_link(link_href);
+                    let decorations_id = push_dec(decorations);
+                    let families = to_parley_families(&style.font_family);
+                    let span_style = make_text_style(
+                        style,
+                        &families,
+                        true,
+                        link_id,
+                        decorations_id,
+                        0,
+                        *inline_opacity,
+                        *struct_node,
+                        *link_struct_node,
+                    );
+                    builder.push_style_span(span_style);
+                    builder.push_text("00");
+                    builder.pop_style_span();
+                }
+                InlineItem::Leader {
+                    style,
+                    decorations,
+                    inline_opacity,
+                    link_href,
+                    struct_node,
+                    link_struct_node,
+                    ..
+                } => {
+                    any_preserved = true;
+                    let link_id = push_link(link_href);
+                    let decorations_id = push_dec(decorations);
+                    let families = to_parley_families(&style.font_family);
+                    let span_style = make_text_style(
+                        style,
+                        &families,
+                        true,
+                        link_id,
+                        decorations_id,
+                        0,
+                        *inline_opacity,
+                        *struct_node,
+                        *link_struct_node,
+                    );
+                    builder.push_style_span(span_style);
+                    builder.push_text(" ");
+                    builder.pop_style_span();
+                }
+                InlineItem::FootnoteCall(fn_item) => {
+                    any_preserved = true;
+                    footnotes_table.push((**fn_item).clone());
+                    let fn_id = u32::try_from(footnotes_table.len()).unwrap_or(0);
+                    let call_text =
+                        eval_footnote_pseudo_text(&fn_item.call_style.content, fn_item.ordinal);
+                    let families = to_parley_families(&fn_item.call_style.font_family);
+                    let span_style = make_text_style(
+                        &fn_item.call_style,
+                        &families,
+                        true,
+                        0,
+                        0,
+                        fn_id,
+                        fn_item.call_style.opacity,
+                        fn_item.struct_node,
+                        None,
+                    );
+                    builder.push_style_span(span_style);
+                    // Always emit at least a zero-width placeholder so the cluster carries `fn_id`.
+                    if call_text.is_empty() {
+                        builder.push_text("\u{200B}");
+                    } else {
+                        builder.push_text(&call_text);
+                    }
                     builder.pop_style_span();
                 }
             }
@@ -261,6 +403,7 @@ impl PreparedInline {
                 text,
                 link_table,
                 decorations_table,
+                footnotes_table,
                 text_indent,
                 empty: true,
             };
@@ -279,6 +422,7 @@ impl PreparedInline {
             text,
             link_table,
             decorations_table,
+            footnotes_table,
             text_indent,
             empty: false,
         }
@@ -300,6 +444,14 @@ impl PreparedInline {
 
     /// Breaks and aligns the already-shaped text within `max_width`.
     pub(crate) fn break_lines(&mut self, max_width: Pt) -> Vec<ShapedLine> {
+        self.break_lines_with_footnotes(max_width)
+            .into_iter()
+            .map(|e| e.line)
+            .collect()
+    }
+
+    /// Breaks and aligns the already-shaped text within `max_width`, preserving per-line footnote calls.
+    pub(crate) fn break_lines_with_footnotes(&mut self, max_width: Pt) -> Vec<ShapedLineEntry> {
         if self.empty {
             return Vec::new();
         }
@@ -308,12 +460,121 @@ impl PreparedInline {
         self.layout
             .set_text_indent(indent, IndentOptions::default());
         self.layout.break_all_lines(Some(wrap_width));
-        extract_shaped_lines(
+        extract_shaped_lines_with_footnotes(
             &self.layout,
             &self.text,
             &self.link_table,
             &self.decorations_table,
+            &self.footnotes_table,
         )
+    }
+
+    /// Breaks lines progressively against variable-width horizontal bands carved out by active floats.
+    pub(crate) fn break_lines_around_floats(
+        &mut self,
+        content_x: Pt,
+        content_width: Pt,
+        start_y: f32,
+        page_content_h: f32,
+        floats: &FloatSpace,
+        block_style: &ComputedStyle,
+    ) -> Vec<FloatWrappedLine> {
+        if self.empty {
+            return Vec::new();
+        }
+        let full_w = content_width.raw().max(1.0);
+        let indent = self.text_indent.resolve(Pt(full_w)).raw();
+        self.layout
+            .set_text_indent(indent, IndentOptions::default());
+        // Keep left-aligned inside parley so we can apply per-line alignment within each line's own band.
+        self.layout
+            .set_alignment(Alignment::Left, AlignmentOptions::default());
+
+        let est_line_h = (block_style.font_size.raw() * block_style.line_height).max(1.0);
+        let min_usable_w = (block_style.font_size.raw() * 1.5).max(12.0).min(full_w);
+
+        let mut y = start_y;
+        let mut line_meta: Vec<(f32, f32, f32)> = Vec::new();
+        let mut breaker = self.layout.break_lines();
+        breaker.state_mut().set_layout_max_advance(full_w);
+
+        loop {
+            let (band_x, band_w, drop_y) =
+                if y < page_content_h - 0.05 && floats.has_active_below(y) {
+                    let mut extra_drop = 0.0_f32;
+                    loop {
+                        let (bx, bw) =
+                            floats.available_band(y, y + est_line_h, content_x.raw(), full_w);
+                        if bw >= min_usable_w || (bw - full_w).abs() < 0.05 {
+                            break (bx, bw.max(1.0), extra_drop);
+                        }
+                        if let Some(next_y) = floats.next_drop_y(y) {
+                            extra_drop += next_y - y;
+                            y = next_y;
+                        } else {
+                            break (content_x.raw(), full_w, extra_drop);
+                        }
+                    }
+                } else {
+                    (content_x.raw(), full_w, 0.0)
+                };
+
+            breaker.state_mut().set_line_max_advance(band_w);
+            match breaker.break_next() {
+                Some(parley::YieldData::LineBreak(data)) => {
+                    let line_h = data.metrics.line_height.max(0.0);
+                    line_meta.push((band_x, band_w, drop_y));
+                    y += line_h;
+                }
+                Some(_) => {}
+                None => break,
+            }
+        }
+        breaker.finish();
+
+        let lines = extract_shaped_lines_with_footnotes(
+            &self.layout,
+            &self.text,
+            &self.link_table,
+            &self.decorations_table,
+            &self.footnotes_table,
+        );
+
+        lines
+            .into_iter()
+            .zip(line_meta)
+            .map(|(mut entry, (band_x, band_w, extra_y_drop))| {
+                let shift = match block_style.text_align {
+                    TextAlign::Right | TextAlign::Center => {
+                        let max_end = entry
+                            .line
+                            .runs
+                            .iter()
+                            .map(|r| r.x_offset.raw() + r.advance.raw())
+                            .fold(0.0_f32, f32::max);
+                        let slack = (band_w - max_end).max(0.0);
+                        if block_style.text_align == TextAlign::Center {
+                            slack * 0.5
+                        } else {
+                            slack
+                        }
+                    }
+                    TextAlign::Left | TextAlign::Justify => 0.0,
+                };
+                if shift > 0.0 {
+                    for run in &mut entry.line.runs {
+                        run.x_offset = Pt(run.x_offset.raw() + shift);
+                    }
+                }
+                FloatWrappedLine {
+                    line: entry.line,
+                    footnotes: entry.footnotes,
+                    band_x: Pt(band_x),
+                    band_w: Pt(band_w),
+                    extra_y_drop,
+                }
+            })
+            .collect()
     }
 }
 
@@ -378,6 +639,26 @@ pub(crate) fn shape_inline_items_with_indent(
     prepared.break_lines(max_width)
 }
 
+/// Shapes a sequence of [`InlineItem`]s into wrapped, aligned [`ShapedLineEntry`]s
+/// (preserving per-line footnote calls) within `max_width`.
+pub(crate) fn shape_inline_entries_with_indent(
+    items: &[InlineItem],
+    block_style: &ComputedStyle,
+    apply_text_indent: bool,
+    max_width: Pt,
+    font_cx: &mut ParleyFontContext,
+    layout_cx: &mut LayoutContext<TextBrush>,
+) -> Vec<ShapedLineEntry> {
+    let mut prepared = PreparedInline::prepare_with_indent(
+        items,
+        block_style,
+        apply_text_indent,
+        font_cx,
+        layout_cx,
+    );
+    prepared.break_lines_with_footnotes(max_width)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn make_text_style<'a>(
     style: &ComputedStyle,
@@ -385,6 +666,7 @@ fn make_text_style<'a>(
     preserve_whitespace: bool,
     link_id: u32,
     decorations_id: u32,
+    footnote_id: u32,
     inline_opacity: f32,
     struct_node: Option<StructNodeId>,
     link_struct_node: Option<StructNodeId>,
@@ -439,6 +721,8 @@ fn make_text_style<'a>(
             link_id,
             decorations_id,
             visible: style.visibility == Visibility::Visible,
+            vertical_align: style.vertical_align,
+            footnote_id,
             struct_node,
             link_struct_node,
         },
@@ -496,6 +780,7 @@ struct AtomEntry {
     link_id: u32,
     decorations_id: u32,
     visible: bool,
+    vertical_align: VerticalAlign,
     struct_node: Option<StructNodeId>,
     link_struct_node: Option<StructNodeId>,
     text_range: Range<usize>,
@@ -503,14 +788,15 @@ struct AtomEntry {
     advance: f32,
 }
 
-/// Converts a laid-out `parley::Layout` into independent [`ShapedLine`]s carrying
-/// zero-copy font references and cluster-accurate UTF-8 text ranges for PDF `/ToUnicode`.
-fn extract_shaped_lines(
+/// Converts a laid-out `parley::Layout` into independent [`ShapedLineEntry`]s carrying
+/// zero-copy font references, cluster-accurate UTF-8 text ranges, and per-line footnote calls.
+fn extract_shaped_lines_with_footnotes(
     layout: &Layout<TextBrush>,
     text: &str,
     link_table: &[String],
     decorations_table: &[ActiveDecorations],
-) -> Vec<ShapedLine> {
+    footnotes_table: &[FootnoteItem],
+) -> Vec<ShapedLineEntry> {
     let mut shaped_lines = Vec::with_capacity(layout.len());
 
     for line in layout.lines() {
@@ -521,8 +807,17 @@ fn extract_shaped_lines(
 
         let mut runs_out = Vec::new();
         let mut cursor_x = metrics.inline_min_coord + metrics.offset;
+        let mut seen_fn_ids: Vec<u32> = Vec::new();
 
         for run in line.runs() {
+            if !footnotes_table.is_empty() {
+                for cluster in run.visual_clusters() {
+                    let fid = cluster.style().brush.footnote_id;
+                    if fid > 0 && !seen_fn_ids.contains(&fid) {
+                        seen_fn_ids.push(fid);
+                    }
+                }
+            }
             extract_run_groups(
                 &run,
                 text,
@@ -534,10 +829,18 @@ fn extract_shaped_lines(
             );
         }
 
-        shaped_lines.push(ShapedLine {
-            height: line_height,
-            baseline,
-            runs: runs_out,
+        let footnotes = seen_fn_ids
+            .into_iter()
+            .filter_map(|fid| footnotes_table.get((fid - 1) as usize).cloned())
+            .collect();
+
+        shaped_lines.push(ShapedLineEntry {
+            line: ShapedLine {
+                height: line_height,
+                baseline,
+                runs: runs_out,
+            },
+            footnotes,
         });
     }
 
@@ -659,6 +962,7 @@ fn extract_run_groups(
         let group_link_id = atom_entries[group_start].link_id;
         let group_dec_id = atom_entries[group_start].decorations_id;
         let group_visible = atom_entries[group_start].visible;
+        let group_valign = atom_entries[group_start].vertical_align;
         let group_struct_node = atom_entries[group_start].struct_node;
         let group_link_struct_node = atom_entries[group_start].link_struct_node;
         let mut group_end = group_start + 1;
@@ -667,6 +971,7 @@ fn extract_run_groups(
             && atom_entries[group_end].link_id == group_link_id
             && atom_entries[group_end].decorations_id == group_dec_id
             && atom_entries[group_end].visible == group_visible
+            && atom_entries[group_end].vertical_align == group_valign
             && atom_entries[group_end].struct_node == group_struct_node
             && atom_entries[group_end].link_struct_node == group_link_struct_node
         {
@@ -746,12 +1051,17 @@ fn extract_run_groups(
                     fm.strikethrough_offset,
                     fm.strikethrough_size,
                 );
+                let effective_baseline = match group_valign {
+                    VerticalAlign::Super => Pt(baseline.raw() - 0.40 * font_size_f32),
+                    VerticalAlign::Sub => Pt(baseline.raw() + 0.25 * font_size_f32),
+                    _ => baseline,
+                };
                 runs_out.push(ShapedGlyphRun {
                     font: font_ref.clone(),
                     font_size,
                     color: group_color,
                     x_offset: Pt(run_x),
-                    baseline_offset: baseline,
+                    baseline_offset: effective_baseline,
                     advance: Pt(group_advance),
                     text: run_text,
                     glyphs: shaped_glyphs,
@@ -784,6 +1094,7 @@ fn merge_visual_atoms(
         let link_id = brush.link_id;
         let decorations_id = brush.decorations_id;
         let visible = brush.visible;
+        let vertical_align = brush.vertical_align;
         let struct_node = brush.struct_node;
         let link_struct_node = brush.link_struct_node;
         let mut byte_start = cluster.text_range().start;
@@ -830,6 +1141,7 @@ fn merge_visual_atoms(
             link_id,
             decorations_id,
             visible,
+            vertical_align,
             struct_node,
             link_struct_node,
             text_range: byte_start..byte_end,

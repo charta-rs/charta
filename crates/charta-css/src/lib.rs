@@ -367,7 +367,7 @@ pub enum TableLayout {
     Fixed,
 }
 
-/// CSS `vertical-align` keyword (used for table cell vertical alignment).
+/// CSS `vertical-align` keyword (table cells, margin boxes, and inline super/sub).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum VerticalAlign {
     Top,
@@ -375,6 +375,8 @@ pub enum VerticalAlign {
     Bottom,
     #[default]
     Baseline,
+    Super,
+    Sub,
 }
 
 /// CSS `caption-side` placement for table `<caption>` elements.
@@ -479,6 +481,63 @@ impl SizeValue {
             Self::Calc(expr) => Some(Pt(expr.evaluate(reference).raw().max(0.0))),
         }
     }
+}
+
+/// Resolved CSS positioning inset (`top`/`right`/`bottom`/`left`): preserves negative lengths and percentages.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub enum InsetValue {
+    #[default]
+    Auto,
+    Length(Pt),
+    Percent(f32),
+    Calc(Arc<CalcSize>),
+}
+
+impl InsetValue {
+    /// Resolves this inset against `reference` containing-block dimension, returning `None` for `auto`.
+    #[must_use]
+    pub fn resolve(&self, reference: Pt) -> Option<Pt> {
+        match self {
+            Self::Auto => None,
+            Self::Length(pt) => Some(*pt),
+            Self::Percent(pct) => Some(Pt((pct / 100.0) * reference.raw())),
+            Self::Calc(expr) => Some(expr.evaluate(reference)),
+        }
+    }
+
+    /// Returns `true` if this inset is `auto`.
+    #[must_use]
+    pub const fn is_auto(&self) -> bool {
+        matches!(self, Self::Auto)
+    }
+}
+
+/// CSS `z-index` property (`auto` or signed integer).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ZIndex {
+    #[default]
+    Auto,
+    Integer(i32),
+}
+
+/// CSS `float` property (including CSS GCPM `float: footnote`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FloatMode {
+    #[default]
+    None,
+    Left,
+    Right,
+    Footnote,
+}
+
+/// CSS `clear` property (`none`, `left`, `right`, `both`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ClearMode {
+    #[default]
+    None,
+    Left,
+    Right,
+    Both,
 }
 
 /// CSS `font-style` value.
@@ -774,12 +833,30 @@ pub enum StringPolicy {
     FirstExcept,
 }
 
+/// Target reference argument for CSS GCPM `target-counter()` / `target-text()`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TargetRef {
+    /// `attr(<name>)` reading the target URL/fragment from an HTML attribute (typically `href`).
+    Attr(String),
+    /// Literal URL or fragment string (e.g. `"#section-1"` or `url(#section-1)`).
+    Url(String),
+}
+
+/// CSS GCPM `leader(<leader-type>)` fill pattern for Tables of Contents and indices.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LeaderPattern {
+    Dotted,
+    Solid,
+    Space,
+    String(String),
+}
+
 /// One component inside a CSS `content`, `string-set`, or `bookmark-label` expression.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ContentItem {
     /// Literal quoted string.
     Literal(String),
-    /// `counter(<name> [, <style>])` (e.g. `counter(page)`, `counter(pages)`).
+    /// `counter(<name> [, <style>])` (e.g. `counter(page)`, `counter(pages)`, `counter(footnote)`).
     Counter { name: String, style: CounterStyle },
     /// `string(<name> [, <policy>])` reading a value assigned via `string-set`.
     StringRef { name: String, policy: StringPolicy },
@@ -791,6 +868,16 @@ pub enum ContentItem {
     ContentText,
     /// `content(first-letter)` extracting the first Unicode scalar of the element's text.
     ContentFirstLetter,
+    /// `target-counter(<target>, <counter> [, <style>])` resolving a cross-reference counter (e.g. page number).
+    TargetCounter {
+        target: TargetRef,
+        counter: String,
+        style: CounterStyle,
+    },
+    /// `target-text(<target>)` extracting the text content of the targeted `#id` element.
+    TargetText { target: TargetRef },
+    /// `leader(<pattern>)` expanding across remaining line width to right-align trailing content.
+    Leader(LeaderPattern),
 }
 
 /// CSS `content` property value.
@@ -814,6 +901,9 @@ pub struct StringSetEntry {
 pub enum Position {
     #[default]
     Static,
+    Relative,
+    Absolute,
+    Fixed,
     Running(String),
 }
 
@@ -1009,6 +1099,13 @@ pub struct ComputedStyle {
     pub object_fit: ObjectFit,
     pub page: Option<String>,
     pub position: Position,
+    pub top: InsetValue,
+    pub right: InsetValue,
+    pub bottom: InsetValue,
+    pub left: InsetValue,
+    pub z_index: ZIndex,
+    pub float_mode: FloatMode,
+    pub clear: ClearMode,
     pub string_set: Vec<StringSetEntry>,
     pub content: ContentValue,
     pub bookmark_level: BookmarkLevel,
@@ -1103,6 +1200,13 @@ impl Default for ComputedStyle {
             object_fit: ObjectFit::Fill,
             page: None,
             position: Position::Static,
+            top: InsetValue::Auto,
+            right: InsetValue::Auto,
+            bottom: InsetValue::Auto,
+            left: InsetValue::Auto,
+            z_index: ZIndex::Auto,
+            float_mode: FloatMode::None,
+            clear: ClearMode::None,
             string_set: Vec::new(),
             content: ContentValue::Normal,
             bookmark_level: BookmarkLevel::None,

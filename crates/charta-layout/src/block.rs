@@ -6,17 +6,25 @@ use std::path::Path;
 
 use charta_css::{
     BookmarkLevel, BookmarkState, BorderSide, BorderStyle, Borders, BoxShadow, BoxSizing,
-    BreakRule, Color, ComputedStyle, ContentItem, ContentValue, CornerRadii, CounterStyle, Display,
-    ListStyleImage, ListStylePosition, ListStyleType, PageStyle, Position, Pt, SizeValue,
-    StyleTree, TransformOp, TransformOrigin, Visibility, compute_transform_matrix,
-    is_identity_affine,
+    BreakRule, ClearMode, Color, ComputedStyle, ContentItem, ContentValue, CornerRadii,
+    CounterStyle, Display, FloatMode, ListStyleImage, ListStylePosition, ListStyleType, PageStyle,
+    Position, Pt, SizeValue, StyleTree, TargetRef, TransformOp, TransformOrigin, Visibility,
+    ZIndex, compute_transform_matrix, is_identity_affine,
 };
 use charta_dom::{Document, ElementData, NodeData, NodeId};
 use parley::{FontContext as ParleyFontContext, LayoutContext};
 
 use crate::accessibility::{DomTagMap, build_struct_tree, extract_document_metadata};
+use crate::book::{
+    CommittedFootnote, DeferredInlineBlock, FootnoteItem, compute_display_page_numbers,
+    default_footnote_call_style, default_footnote_marker_style, emit_footnote_area,
+    eval_footnote_pseudo_text, footnote_area_chrome_height, has_deferred_toc_items,
+    layout_footnote_entry, resolve_deferred_toc_lines,
+};
+use crate::floats::{ActiveFloat, FloatSpace, layout_float_box};
 use crate::inline::{
-    ActiveDecorations, InlineItem, TextBrush, shape_inline_items, shape_inline_items_with_indent,
+    ActiveDecorations, InlineItem, PreparedInline, ShapedLineEntry, TextBrush,
+    shape_inline_entries_with_indent, shape_inline_items, shape_inline_items_with_indent,
 };
 use crate::media::{
     ReplacedNode, build_img_node, build_svg_node, compute_object_fit, load_image_src,
@@ -25,6 +33,11 @@ use crate::media::{
 use crate::paged::{
     PageTrackingState, collapse_ws, evaluate_node_content_items, extract_page_links_and_resolve,
     render_all_page_margin_boxes,
+};
+use crate::positioned::{
+    ContainingBlockScope, FixedElement, LayeredGroup, PendingAbsolute, child_style,
+    composite_page_layers, creates_stacking_context, emit_fixed_elements, layout_out_of_flow_box,
+    resolve_relative_offset,
 };
 use crate::table::{
     TableNode, build_table_node, layout_table_paginated, measure_table_height,
@@ -69,9 +82,14 @@ struct ListContext {
 pub(crate) struct CounterEnv {
     scopes: Vec<HashMap<String, i32>>,
     lists: Vec<ListContext>,
+    footnote_ordinal: i32,
 }
 
 impl CounterEnv {
+    fn next_footnote_ordinal(&mut self) -> i32 {
+        self.footnote_ordinal = self.footnote_ordinal.saturating_add(1);
+        self.footnote_ordinal
+    }
     fn push_scope(&mut self, resets: &[(String, i32)]) {
         let mut map = HashMap::new();
         for (name, val) in resets {
@@ -190,43 +208,132 @@ impl CounterEnv {
     }
 }
 
-/// Evaluates `::before` / `::after` `ContentValue` into text (or `None` if not generated).
-pub(crate) fn evaluate_pseudo_content(
+fn resolve_target_anchor(doc: &Document, elem_id: NodeId, target: &TargetRef) -> String {
+    let raw = match target {
+        TargetRef::Attr(attr_name) => doc
+            .element(elem_id)
+            .and_then(|el| el.attr(attr_name))
+            .unwrap_or(""),
+        TargetRef::Url(u) => u.as_str(),
+    };
+    let trimmed = raw.trim();
+    trimmed.strip_prefix('#').unwrap_or(trimmed).to_owned()
+}
+
+fn find_target_text(doc: &Document, anchor: &str) -> String {
+    if anchor.is_empty() {
+        return String::new();
+    }
+    for id in doc.descendants(doc.root()) {
+        if let Some(el) = doc.element(id)
+            && el.id() == Some(anchor)
+        {
+            return collapse_ws(&doc.text_content(id));
+        }
+    }
+    String::new()
+}
+
+/// Evaluates `::before` / `::after` `ContentValue` into structured [`InlineItem`]s
+/// (supporting literal text, `attr()`, `counter()`, `content()`, `target-text()`,
+/// `target-counter()`, and `leader()`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn evaluate_pseudo_inline_items(
     doc: &Document,
     elem_id: NodeId,
-    content: &ContentValue,
+    pseudo_style: &ComputedStyle,
+    decorations: ActiveDecorations,
+    inline_opacity: f32,
+    active_href: Option<&str>,
+    struct_node: Option<StructNodeId>,
+    link_struct_node: Option<StructNodeId>,
     counters: &CounterEnv,
-) -> Option<String> {
-    let ContentValue::Items(items) = content else {
+) -> Option<Vec<InlineItem>> {
+    let ContentValue::Items(items) = &pseudo_style.content else {
         return None;
     };
-    let mut out = String::new();
+    let mut out_items: Vec<InlineItem> = Vec::new();
+    let mut text_buf = String::new();
+    let preserve_ws = pseudo_style.white_space.preserves_spaces();
+    let href_owned = active_href.map(ToString::to_string);
+
+    let flush_buf = |buf: &mut String, out: &mut Vec<InlineItem>| {
+        if !buf.is_empty() {
+            out.push(InlineItem::Text {
+                text: std::mem::take(buf),
+                style: pseudo_style.clone(),
+                preserve_whitespace: preserve_ws,
+                decorations,
+                inline_opacity,
+                link_href: href_owned.clone(),
+                struct_node,
+                link_struct_node,
+            });
+        }
+    };
+
     for item in items {
         match item {
-            ContentItem::Literal(s) => out.push_str(s),
+            ContentItem::Literal(s) => text_buf.push_str(s),
             ContentItem::Attr(attr_name) => {
                 if let Some(el) = doc.element(elem_id)
                     && let Some(val) = el.attr(attr_name)
                 {
-                    out.push_str(val);
+                    text_buf.push_str(val);
                 }
             }
             ContentItem::Counter { name, style } => {
-                out.push_str(&style.format(counters.get(name)));
+                text_buf.push_str(&style.format(counters.get(name)));
             }
             ContentItem::ContentText => {
-                out.push_str(&collapse_ws(&doc.text_content(elem_id)));
+                text_buf.push_str(&collapse_ws(&doc.text_content(elem_id)));
             }
             ContentItem::ContentFirstLetter => {
                 let raw = doc.text_content(elem_id);
                 if let Some(ch) = raw.trim().chars().next() {
-                    out.push(ch);
+                    text_buf.push(ch);
                 }
+            }
+            ContentItem::TargetText { target } => {
+                let anchor = resolve_target_anchor(doc, elem_id, target);
+                text_buf.push_str(&find_target_text(doc, &anchor));
+            }
+            ContentItem::TargetCounter {
+                target,
+                counter,
+                style,
+            } => {
+                flush_buf(&mut text_buf, &mut out_items);
+                let target_anchor = resolve_target_anchor(doc, elem_id, target);
+                out_items.push(InlineItem::TargetCounter {
+                    target_anchor,
+                    counter: counter.clone(),
+                    counter_style: *style,
+                    style: pseudo_style.clone(),
+                    decorations,
+                    inline_opacity,
+                    link_href: href_owned.clone(),
+                    struct_node,
+                    link_struct_node,
+                });
+            }
+            ContentItem::Leader(pattern) => {
+                flush_buf(&mut text_buf, &mut out_items);
+                out_items.push(InlineItem::Leader {
+                    pattern: pattern.clone(),
+                    style: pseudo_style.clone(),
+                    decorations,
+                    inline_opacity,
+                    link_href: href_owned.clone(),
+                    struct_node,
+                    link_struct_node,
+                });
             }
             ContentItem::StringRef { .. } | ContentItem::ElementRef { .. } => {}
         }
     }
-    Some(out)
+    flush_buf(&mut text_buf, &mut out_items);
+    Some(out_items)
 }
 
 /// Builds a block-level [`BlockNode`] representing a `::before` or `::after` pseudo-element.
@@ -244,34 +351,35 @@ pub(crate) fn build_pseudo_block(
     if !pseudo_style.counter_increment.is_empty() {
         counters.apply_increments(&pseudo_style.counter_increment);
     }
-    let text = evaluate_pseudo_content(doc, elem_id, &pseudo_style.content, counters);
+    let dec = ActiveDecorations::default().merge_with(
+        pseudo_style.text_decoration,
+        pseudo_style.color,
+        1.0,
+    );
+    let struct_node = match elem_tag {
+        FragmentTag::Struct(sid) => Some(sid),
+        _ => None,
+    };
+    let inline_items = evaluate_pseudo_inline_items(
+        doc,
+        elem_id,
+        pseudo_style,
+        dec,
+        1.0,
+        None,
+        struct_node,
+        None,
+        counters,
+    );
     if !pseudo_style.counter_reset.is_empty() {
         counters.pop_scope();
     }
-    let text = text?;
+    let inline_items = inline_items?;
     let background_layers = resolve_background_layers(pseudo_style, base_dir);
     let mut children = Vec::new();
-    if !text.is_empty() {
-        let dec = ActiveDecorations::default().merge_with(
-            pseudo_style.text_decoration,
-            pseudo_style.color,
-            1.0,
-        );
-        let struct_node = match elem_tag {
-            FragmentTag::Struct(sid) => Some(sid),
-            _ => None,
-        };
+    if !inline_items.is_empty() {
         children.push(BlockChild::Inline {
-            items: vec![InlineItem::Text {
-                text,
-                style: pseudo_style.clone(),
-                preserve_whitespace: pseudo_style.white_space.preserves_spaces(),
-                decorations: dec,
-                inline_opacity: 1.0,
-                link_href: None,
-                struct_node,
-                link_struct_node: None,
-            }],
+            items: inline_items,
             style: pseudo_style.clone(),
             tag: elem_tag,
             anchors: Vec::new(),
@@ -421,6 +529,7 @@ pub(crate) fn build_block_tree(
             before,
             &root_style,
             root_tag,
+            tag_map.link_node_for(start),
             root_dec,
             base_dir,
             None,
@@ -460,6 +569,7 @@ pub(crate) fn build_block_tree(
             after,
             &root_style,
             root_tag,
+            tag_map.link_node_for(start),
             root_dec,
             base_dir,
             None,
@@ -503,6 +613,7 @@ fn emit_pseudo_into_block(
     pseudo_style: &ComputedStyle,
     container_style: &ComputedStyle,
     elem_tag: FragmentTag,
+    link_struct_node: Option<StructNodeId>,
     parent_dec: ActiveDecorations,
     base_dir: Option<&Path>,
     active_href: Option<&str>,
@@ -519,32 +630,31 @@ fn emit_pseudo_into_block(
         if !pseudo_style.counter_increment.is_empty() {
             counters.apply_increments(&pseudo_style.counter_increment);
         }
-        let text = evaluate_pseudo_content(doc, elem_id, &pseudo_style.content, counters);
+        let dec = parent_dec.merge_with(
+            pseudo_style.text_decoration,
+            pseudo_style.color,
+            pseudo_style.opacity,
+        );
+        let struct_node = match elem_tag {
+            FragmentTag::Struct(sid) => Some(sid),
+            _ => None,
+        };
+        let items = evaluate_pseudo_inline_items(
+            doc,
+            elem_id,
+            pseudo_style,
+            dec,
+            pseudo_style.opacity,
+            active_href,
+            struct_node,
+            link_struct_node,
+            counters,
+        );
         if !pseudo_style.counter_reset.is_empty() {
             counters.pop_scope();
         }
-        if let Some(text) = text
-            && !text.is_empty()
-        {
-            let dec = parent_dec.merge_with(
-                pseudo_style.text_decoration,
-                pseudo_style.color,
-                pseudo_style.opacity,
-            );
-            let struct_node = match elem_tag {
-                FragmentTag::Struct(sid) => Some(sid),
-                _ => None,
-            };
-            pending_inlines.push(InlineItem::Text {
-                text,
-                style: pseudo_style.clone(),
-                preserve_whitespace: pseudo_style.white_space.preserves_spaces(),
-                decorations: dec,
-                inline_opacity: pseudo_style.opacity,
-                link_href: active_href.map(ToString::to_string),
-                struct_node,
-                link_struct_node: None,
-            });
+        if let Some(items) = items {
+            pending_inlines.extend(items);
         }
     } else if let Some(block) =
         build_pseudo_block(doc, elem_id, pseudo_style, elem_tag, base_dir, counters)
@@ -611,6 +721,44 @@ fn collect_node(
                     name: name.clone(),
                     block,
                 });
+                return;
+            }
+
+            if style.float_mode == FloatMode::Footnote {
+                let mut body = build_block_element_with_ctx(
+                    doc,
+                    style_tree,
+                    node_id,
+                    preserve_ws || style.white_space.preserves_spaces(),
+                    ActiveDecorations::default(),
+                    base_dir,
+                    active_href,
+                    tag_map,
+                    counters,
+                );
+                body.style.float_mode = FloatMode::None;
+                body.style.display = Display::Block;
+                body.style.position = Position::Static;
+                let ordinal = counters.next_footnote_ordinal();
+                let call_style = style_tree
+                    .footnote_call_style(node_id)
+                    .cloned()
+                    .unwrap_or_else(|| default_footnote_call_style(container_style));
+                let marker_style = style_tree
+                    .footnote_marker_style(node_id)
+                    .cloned()
+                    .unwrap_or_else(|| default_footnote_marker_style(&body.style));
+                let struct_node = match tag_map.tag_for(node_id) {
+                    FragmentTag::Struct(sid) => Some(sid),
+                    _ => None,
+                };
+                pending_inlines.push(InlineItem::FootnoteCall(Box::new(FootnoteItem {
+                    ordinal,
+                    call_style,
+                    marker_style,
+                    body,
+                    struct_node,
+                })));
                 return;
             }
 
@@ -695,8 +843,11 @@ fn collect_node(
             }
 
             let child_preserve = preserve_ws || style.white_space.preserves_spaces();
+            let blockified_by_pos_or_float =
+                matches!(style.position, Position::Absolute | Position::Fixed)
+                    || matches!(style.float_mode, FloatMode::Left | FloatMode::Right);
 
-            if style.display == Display::Inline {
+            if style.display == Display::Inline && !blockified_by_pos_or_float {
                 if let Some(id) = el.id() {
                     pending_anchors.push(id.to_owned());
                 }
@@ -868,6 +1019,7 @@ fn collect_inline_subtree(
             before,
             elem_style,
             elem_tag,
+            tag_map.link_node_for(elem_id),
             active_dec,
             base_dir,
             active_href,
@@ -907,6 +1059,7 @@ fn collect_inline_subtree(
             after,
             elem_style,
             elem_tag,
+            tag_map.link_node_for(elem_id),
             active_dec,
             base_dir,
             active_href,
@@ -1052,6 +1205,7 @@ fn build_block_element_with_ctx(
             before,
             &style,
             elem_tag,
+            tag_map.link_node_for(elem_id),
             elem_dec,
             base_dir,
             next_href,
@@ -1092,6 +1246,7 @@ fn build_block_element_with_ctx(
             after,
             &style,
             elem_tag,
+            tag_map.link_node_for(elem_id),
             elem_dec,
             base_dir,
             next_href,
@@ -1147,7 +1302,10 @@ fn flush_inlines(
         return;
     }
     let has_meaningful_content = pending.iter().any(|item| match item {
-        InlineItem::LineBreak { .. } => true,
+        InlineItem::LineBreak { .. }
+        | InlineItem::TargetCounter { .. }
+        | InlineItem::Leader { .. }
+        | InlineItem::FootnoteCall(_) => true,
         InlineItem::Text {
             text,
             preserve_whitespace,
@@ -1404,6 +1562,17 @@ pub(crate) struct Paginator<'a> {
     pub(crate) anchor_map: HashMap<String, (usize, Pt, Pt)>,
     pub(crate) bookmarks: Vec<BookmarkItem>,
     pub(crate) explicit_links: Vec<(usize, Rect, String, Option<StructNodeId>)>,
+    pub(crate) cb_stack: Vec<ContainingBlockScope>,
+    pub(crate) page_layers: Vec<Vec<LayeredGroup>>,
+    pub(crate) fixed_elements: Vec<FixedElement>,
+    pub(crate) floats: FloatSpace,
+    pub(crate) deferred_toc: Vec<DeferredInlineBlock>,
+    pub(crate) page_footnotes: Vec<CommittedFootnote>,
+    pub(crate) footnote_reserved_height: f32,
+    pub(crate) footnote_area_style: ComputedStyle,
+    pub(crate) footnote_counter_reset: Option<i32>,
+    pub(crate) page_footnote_ordinal: i32,
+    pub(crate) next_dom_order: usize,
     pub(crate) timings: LayoutTimings,
 }
 
@@ -1417,7 +1586,8 @@ impl<'a> Paginator<'a> {
         if max_pages == 0 {
             return Err(LayoutError::PageBudgetExceeded { limit: 0 });
         }
-        let page_1_style = style_tree.resolve_page(1, None, false).page;
+        let resolved_p1 = style_tree.resolve_page(1, None, false);
+        let page_1_style = resolved_p1.page;
         Ok(Self {
             pages: vec![PageFragment {
                 page_number: 1,
@@ -1444,8 +1614,52 @@ impl<'a> Paginator<'a> {
             anchor_map: HashMap::new(),
             bookmarks: Vec::new(),
             explicit_links: Vec::new(),
+            cb_stack: Vec::new(),
+            page_layers: vec![Vec::new()],
+            fixed_elements: Vec::new(),
+            floats: FloatSpace::default(),
+            deferred_toc: Vec::new(),
+            page_footnotes: Vec::new(),
+            footnote_reserved_height: 0.0,
+            footnote_area_style: resolved_p1.footnote_area,
+            footnote_counter_reset: resolved_p1.footnote_counter_reset,
+            page_footnote_ordinal: resolved_p1.footnote_counter_reset.unwrap_or(0),
+            next_dom_order: 0,
             timings: LayoutTimings::default(),
         })
+    }
+
+    pub(crate) fn flush_page_footnotes(&mut self) {
+        if self.page_footnotes.is_empty() {
+            return;
+        }
+        let footnotes = std::mem::take(&mut self.page_footnotes);
+        let reserved = self.footnote_reserved_height;
+        let area_style = self.footnote_area_style.clone();
+        self.footnote_reserved_height = 0.0;
+        emit_footnote_area(self.current_page_mut(), &area_style, footnotes, reserved);
+    }
+
+    pub(crate) fn alloc_dom_order(&mut self) -> usize {
+        let ord = self.next_dom_order;
+        self.next_dom_order = self.next_dom_order.saturating_add(1);
+        ord
+    }
+
+    pub(crate) fn push_layer(&mut self, page_idx: usize, group: LayeredGroup) {
+        if let Some(scope) = self
+            .cb_stack
+            .iter_mut()
+            .rev()
+            .find(|s| s.creates_stacking_context)
+        {
+            scope.inner_layers.push((page_idx, group));
+            return;
+        }
+        if self.page_layers.len() <= page_idx {
+            self.page_layers.resize_with(page_idx + 1, Vec::new);
+        }
+        self.page_layers[page_idx].push(group);
     }
 
     pub(crate) fn record_anchor(&mut self, name: &str, x: Pt, y: Pt) {
@@ -1715,12 +1929,15 @@ impl<'a> Paginator<'a> {
     }
 
     pub(crate) fn remaining_height(&self) -> f32 {
-        (self.content_height().raw() - self.cursor_y.raw()).max(0.0)
+        (self.content_height().raw() - self.footnote_reserved_height - self.cursor_y.raw()).max(0.0)
     }
 
     /// Advances to a fresh page (or reuses an already-allocated next page during multi-column flow),
     /// slicing any currently open container boxes cleanly.
     pub(crate) fn new_page(&mut self) -> Result<(), LayoutError> {
+        // Flush any footnotes committed to the outgoing page at the bottom of its content area.
+        self.flush_page_footnotes();
+
         // Finalize open box slices on the outgoing page in reverse (innermost-first) order
         // so clip/opacity/transform stacks unwind strictly LIFO.
         let outgoing_origin_y = self.current_page().style.margin.top;
@@ -1747,10 +1964,17 @@ impl<'a> Paginator<'a> {
             }
 
             let next_page_num = self.pages.len() + 1;
-            let next_style = self
-                .style_tree
-                .resolve_page(next_page_num, self.current_page_name.as_deref(), false)
-                .page;
+            let resolved_next = self.style_tree.resolve_page(
+                next_page_num,
+                self.current_page_name.as_deref(),
+                false,
+            );
+            let next_style = resolved_next.page;
+            self.footnote_area_style = resolved_next.footnote_area;
+            self.footnote_counter_reset = resolved_next.footnote_counter_reset;
+            if let Some(reset_val) = resolved_next.footnote_counter_reset {
+                self.page_footnote_ordinal = reset_val;
+            }
             self.base_page = next_style;
             self.pages.push(PageFragment {
                 page_number: next_page_num,
@@ -1760,6 +1984,7 @@ impl<'a> Paginator<'a> {
                 fragments: Vec::new(),
                 links: Vec::new(),
             });
+            self.page_layers.push(Vec::new());
             self.current_page_idx = self.pages.len() - 1;
         }
 
@@ -1767,6 +1992,7 @@ impl<'a> Paginator<'a> {
         // CSS Fragmentation Level 3: adjoined margins truncate to 0 at an unforced page break.
         self.pending_margin_bottom = Pt::ZERO;
         self.page_has_content = false;
+        self.floats.clear_all();
 
         // Open continuation slices for every enclosing container box on the new page (outermost-first).
         let new_origin_y = self.pages[self.current_page_idx].style.margin.top;
@@ -1824,6 +2050,38 @@ impl<'a> Paginator<'a> {
             if (switched || style.break_before.is_forced()) && matches_page_box {
                 container_x = self.current_page().style.margin.left;
                 container_width = self.current_page().style.content_width();
+            }
+        }
+
+        // Apply CSS `clear` before establishing this block's position.
+        if !is_root && style.clear != ClearMode::None {
+            let cleared_y = self.floats.clear_y(style.clear, self.cursor_y.raw());
+            if cleared_y > self.cursor_y.raw() + 0.01 {
+                self.cursor_y = Pt(cleared_y);
+                self.pending_margin_bottom = Pt::ZERO;
+            }
+        }
+
+        // BFC roots (e.g. `overflow: hidden`) avoid overlapping active floats.
+        let establishes_bfc = !is_root && (style.overflow_x.clips() || style.overflow_y.clips());
+        if establishes_bfc && self.floats.has_active_below(self.cursor_y.raw()) {
+            let (bx, bw) = self.floats.available_band(
+                self.cursor_y.raw(),
+                self.cursor_y.raw() + 10.0,
+                container_x.raw(),
+                container_width.raw(),
+            );
+            let min_needed = style
+                .width
+                .resolve(container_width)
+                .map_or(24.0, |w| w.raw() + style.margin.horizontal().raw());
+            if bw >= min_needed {
+                container_x = Pt(bx);
+                container_width = Pt(bw);
+            } else {
+                let cleared_y = self.floats.clear_y(ClearMode::Both, self.cursor_y.raw());
+                self.cursor_y = Pt(cleared_y);
+                self.pending_margin_bottom = Pt::ZERO;
             }
         }
 
@@ -1922,6 +2180,35 @@ impl<'a> Paginator<'a> {
         let block_start_page = self.current_page_idx;
         let block_start_y = self.cursor_y;
 
+        let is_positioned_cb = !is_root && style.position == Position::Relative;
+        let (offset_x, offset_y) = if is_positioned_cb {
+            resolve_relative_offset(
+                style,
+                container_width,
+                self.current_page().style.content_height(),
+            )
+        } else {
+            (0.0, 0.0)
+        };
+        let block_dom_order = self.alloc_dom_order();
+        let start_frag_idx = self.current_page().fragments.len();
+        let start_link_idx = self.explicit_links.len();
+        if is_positioned_cb {
+            let (_, origin_y) = self.content_origin();
+            let top_y = Pt(origin_y.raw() + block_start_y.raw());
+            self.cb_stack.push(ContainingBlockScope {
+                page_idx: block_start_page,
+                padding_box_x: Pt(border_box_x.raw() + border_widths.left.raw() + offset_x),
+                padding_box_y: Pt(top_y.raw() + border_widths.top.raw() + offset_y),
+                padding_box_w: Pt(
+                    (border_box_width.raw() - border_widths.horizontal().raw()).max(0.0)
+                ),
+                creates_stacking_context: creates_stacking_context(style),
+                pending_absolutes: Vec::new(),
+                inner_layers: Vec::new(),
+            });
+        }
+
         if has_layer {
             self.open_box_slice(
                 border_box_x,
@@ -1958,6 +2245,15 @@ impl<'a> Paginator<'a> {
             self.page_has_content = true;
         }
 
+        // BFC roots (`overflow: hidden` / root block) expand to enclose active floats.
+        if (is_root || establishes_bfc) && self.current_page_idx == block_start_page {
+            let float_bottom = self.floats.max_bottom();
+            if float_bottom > self.cursor_y.raw() {
+                self.cursor_y = Pt(float_bottom);
+                self.page_has_content = true;
+            }
+        }
+
         // Apply explicit CSS `height`, `min-height`, and `max-height` when the block did not split.
         if !is_root && self.current_page_idx == block_start_page {
             let natural_h = (self.cursor_y.raw() - block_start_y.raw()).max(0.0);
@@ -1973,6 +2269,134 @@ impl<'a> Paginator<'a> {
 
         if has_layer {
             self.close_box_slice();
+        }
+
+        if is_positioned_cb {
+            if offset_x != 0.0 || offset_y != 0.0 {
+                if self.current_page_idx == block_start_page {
+                    crate::table::translate_fragments(
+                        &mut self.pages[block_start_page].fragments[start_frag_idx..],
+                        offset_x,
+                        offset_y,
+                    );
+                } else {
+                    crate::table::translate_fragments(
+                        &mut self.pages[block_start_page].fragments[start_frag_idx..],
+                        offset_x,
+                        offset_y,
+                    );
+                    for p in (block_start_page + 1)..=self.current_page_idx {
+                        crate::table::translate_fragments(
+                            &mut self.pages[p].fragments,
+                            offset_x,
+                            offset_y,
+                        );
+                    }
+                }
+                for (_, link_rect, _, _) in &mut self.explicit_links[start_link_idx..] {
+                    link_rect.x = Pt(link_rect.x.raw() + offset_x);
+                    link_rect.y = Pt(link_rect.y.raw() + offset_y);
+                }
+            }
+
+            if let Some(scope) = self.cb_stack.pop() {
+                let border_box_h = if self.current_page_idx == block_start_page {
+                    (self.cursor_y.raw() - block_start_y.raw()).max(0.0)
+                } else {
+                    (self.pages[block_start_page].style.content_height().raw()
+                        - block_start_y.raw())
+                    .max(0.0)
+                };
+                let padding_box = Rect {
+                    x: scope.padding_box_x,
+                    y: scope.padding_box_y,
+                    width: scope.padding_box_w,
+                    height: Pt((border_box_h - border_widths.vertical().raw()).max(0.0)),
+                };
+
+                let mut resolved_layers = scope.inner_layers;
+                for pending in scope.pending_absolutes {
+                    let (z, frags, outputs) = layout_out_of_flow_box(
+                        &pending.child,
+                        padding_box,
+                        Pt(pending.static_x.raw() + offset_x),
+                        Pt(pending.static_y.raw() + offset_y),
+                        self.font_cx,
+                        &mut self.layout_cx,
+                    );
+                    let target_page = scope.page_idx;
+                    for (id, ax, ay) in outputs.anchors {
+                        if !id.is_empty() && !self.anchor_map.contains_key(&id) {
+                            self.anchor_map.insert(id.clone(), (target_page, ax, ay));
+                            self.anchors.push(NamedAnchor {
+                                name: id,
+                                page_index: target_page,
+                                x: ax,
+                                y: ay,
+                            });
+                        }
+                    }
+                    for (rect, href, sn) in outputs.explicit_links {
+                        self.explicit_links.push((target_page, rect, href, sn));
+                    }
+                    resolved_layers.push((
+                        target_page,
+                        LayeredGroup {
+                            z_index: z,
+                            dom_order: pending.dom_order,
+                            fragments: frags,
+                        },
+                    ));
+                }
+
+                if let ZIndex::Integer(z) = style.z_index
+                    && self.current_page_idx == block_start_page
+                {
+                    let own_frags: Vec<Fragment> = self.pages[block_start_page]
+                        .fragments
+                        .drain(start_frag_idx..)
+                        .collect();
+                    let mut neg_inner: Vec<LayeredGroup> = Vec::new();
+                    let mut pos_inner: Vec<LayeredGroup> = Vec::new();
+                    let mut other_pages: Vec<(usize, LayeredGroup)> = Vec::new();
+                    for (p, grp) in resolved_layers {
+                        if p == block_start_page {
+                            if grp.z_index < 0 {
+                                neg_inner.push(grp);
+                            } else {
+                                pos_inner.push(grp);
+                            }
+                        } else {
+                            other_pages.push((p, grp));
+                        }
+                    }
+                    neg_inner.sort_by_key(|g| (g.z_index, g.dom_order));
+                    pos_inner.sort_by_key(|g| (g.z_index, g.dom_order));
+                    let mut combined = Vec::with_capacity(own_frags.len());
+                    for g in neg_inner {
+                        combined.extend(g.fragments);
+                    }
+                    combined.extend(own_frags);
+                    for g in pos_inner {
+                        combined.extend(g.fragments);
+                    }
+                    self.push_layer(
+                        block_start_page,
+                        LayeredGroup {
+                            z_index: z,
+                            dom_order: block_dom_order,
+                            fragments: combined,
+                        },
+                    );
+                    for (p, grp) in other_pages {
+                        self.push_layer(p, grp);
+                    }
+                } else {
+                    for (p, grp) in resolved_layers {
+                        self.push_layer(p, grp);
+                    }
+                }
+            }
         }
 
         if !is_root {
@@ -2146,9 +2570,14 @@ impl<'a> Paginator<'a> {
         self.apply_collapsed_margin(style.margin.top);
         let (_, origin_y) = self.content_origin();
         let top_y = origin_y.raw() + self.cursor_y.raw();
-        crate::table::translate_fragments(&mut frags, 0.0, top_y);
+        let (offset_x, offset_y) = resolve_relative_offset(
+            style,
+            container_width,
+            self.current_page().style.content_height(),
+        );
+        crate::table::translate_fragments(&mut frags, offset_x, top_y + offset_y);
         if let Some(id) = &replaced.id {
-            self.record_anchor(id, container_x, Pt(top_y));
+            self.record_anchor(id, Pt(container_x.raw() + offset_x), Pt(top_y + offset_y));
         }
         if let Some(href) = &replaced.link_href
             && style.visibility == Visibility::Visible
@@ -2166,7 +2595,22 @@ impl<'a> Paginator<'a> {
                 replaced.link_struct_node,
             ));
         }
-        self.current_page_mut().fragments.extend(frags);
+        if style.position == Position::Relative
+            && let ZIndex::Integer(z) = style.z_index
+        {
+            let dom_order = self.alloc_dom_order();
+            let p_idx = self.current_page_idx;
+            self.push_layer(
+                p_idx,
+                LayeredGroup {
+                    z_index: z,
+                    dom_order,
+                    fragments: frags,
+                },
+            );
+        } else {
+            self.current_page_mut().fragments.extend(frags);
+        }
         self.cursor_y = Pt(self.cursor_y.raw() + total_h);
         self.page_has_content = true;
         self.pending_margin_bottom =
@@ -2197,6 +2641,82 @@ impl<'a> Paginator<'a> {
                 (content_x, content_width)
             };
 
+            // Out-of-flow `position: absolute` and `position: fixed` elements do not advance normal flow.
+            if let Some(st) = child_style(child) {
+                match st.position {
+                    Position::Absolute => {
+                        let dom_order = self.alloc_dom_order();
+                        let (_, origin_y) = self.content_origin();
+                        let static_y = Pt(origin_y.raw() + self.cursor_y.raw());
+                        if let Some(scope) = self.cb_stack.last_mut() {
+                            scope.pending_absolutes.push(PendingAbsolute {
+                                child: child.clone(),
+                                static_x: cur_x,
+                                static_y,
+                                dom_order,
+                            });
+                        } else {
+                            let page_style = self.current_page().style;
+                            let cb = Rect {
+                                x: page_style.margin.left,
+                                y: page_style.margin.top,
+                                width: page_style.content_width(),
+                                height: page_style.content_height(),
+                            };
+                            let (z, frags, outputs) = layout_out_of_flow_box(
+                                child,
+                                cb,
+                                cur_x,
+                                static_y,
+                                self.font_cx,
+                                &mut self.layout_cx,
+                            );
+                            let page_idx = self.current_page_idx;
+                            for (id, ax, ay) in outputs.anchors {
+                                self.record_anchor(&id, ax, ay);
+                            }
+                            for (rect, href, sn) in outputs.explicit_links {
+                                self.explicit_links.push((page_idx, rect, href, sn));
+                            }
+                            self.push_layer(
+                                page_idx,
+                                LayeredGroup {
+                                    z_index: z,
+                                    dom_order,
+                                    fragments: frags,
+                                },
+                            );
+                        }
+                        continue;
+                    }
+                    Position::Fixed => {
+                        let dom_order = self.alloc_dom_order();
+                        self.fixed_elements.push(FixedElement {
+                            child: child.clone(),
+                            dom_order,
+                        });
+                        continue;
+                    }
+                    Position::Static | Position::Relative | Position::Running(_) => {}
+                }
+
+                // CSS `clear` before a float or normal-flow element.
+                if st.clear != ClearMode::None {
+                    let cleared_y = self.floats.clear_y(st.clear, self.cursor_y.raw());
+                    if cleared_y > self.cursor_y.raw() + 0.01 {
+                        self.cursor_y = Pt(cleared_y);
+                        self.pending_margin_bottom = Pt::ZERO;
+                    }
+                }
+
+                // CSS `float: left | right`.
+                if matches!(st.float_mode, FloatMode::Left | FloatMode::Right) {
+                    self.layout_float_child(child, cur_x, cur_w, is_root)?;
+                    seen_flow_child = true;
+                    continue;
+                }
+            }
+
             match child {
                 BlockChild::RunningElement { name, block } => {
                     let at_page_start = !self.page_has_content;
@@ -2213,7 +2733,12 @@ impl<'a> Paginator<'a> {
                         && self.page_has_content
                         && child_block.style.page.as_deref() == self.current_page_name.as_deref()
                         && !child_block.style.break_before.is_forced()
-                        && let Some(next_sibling) = children.get(i + 1)
+                        && let Some(next_sibling) = children[i + 1..].iter().find(|c| {
+                            !matches!(c, BlockChild::RunningElement { .. })
+                                && child_style(c).is_none_or(|s| {
+                                    !matches!(s.position, Position::Absolute | Position::Fixed)
+                                })
+                        })
                     {
                         let margin_gap = self.peek_collapsed_margin(child_block.style.margin.top);
                         let this_h = self.measure_block_height(child_block, cur_w);
@@ -2281,11 +2806,73 @@ impl<'a> Paginator<'a> {
                     seen_flow_child = true;
                 }
                 BlockChild::FlexGrid(fg_node) => {
+                    let is_rel = fg_node.style.position == Position::Relative;
+                    let start_p = self.current_page_idx;
+                    let start_f = self.current_page().fragments.len();
+                    let dom_ord = self.alloc_dom_order();
                     layout_flex_grid_paginated(self, fg_node, cur_x, cur_w)?;
+                    if is_rel {
+                        let (dx, dy) = resolve_relative_offset(
+                            &fg_node.style,
+                            cur_w,
+                            self.current_page().style.content_height(),
+                        );
+                        if dx != 0.0 || dy != 0.0 {
+                            crate::table::translate_fragments(
+                                &mut self.pages[start_p].fragments[start_f..],
+                                dx,
+                                dy,
+                            );
+                        }
+                        if let ZIndex::Integer(z) = fg_node.style.z_index
+                            && self.current_page_idx == start_p
+                        {
+                            let frags = self.pages[start_p].fragments.drain(start_f..).collect();
+                            self.push_layer(
+                                start_p,
+                                LayeredGroup {
+                                    z_index: z,
+                                    dom_order: dom_ord,
+                                    fragments: frags,
+                                },
+                            );
+                        }
+                    }
                     seen_flow_child = true;
                 }
                 BlockChild::Table(table_node) => {
+                    let is_rel = table_node.style.position == Position::Relative;
+                    let start_p = self.current_page_idx;
+                    let start_f = self.current_page().fragments.len();
+                    let dom_ord = self.alloc_dom_order();
                     layout_table_paginated(self, table_node, cur_x, cur_w)?;
+                    if is_rel {
+                        let (dx, dy) = resolve_relative_offset(
+                            &table_node.style,
+                            cur_w,
+                            self.current_page().style.content_height(),
+                        );
+                        if dx != 0.0 || dy != 0.0 {
+                            crate::table::translate_fragments(
+                                &mut self.pages[start_p].fragments[start_f..],
+                                dx,
+                                dy,
+                            );
+                        }
+                        if let ZIndex::Integer(z) = table_node.style.z_index
+                            && self.current_page_idx == start_p
+                        {
+                            let frags = self.pages[start_p].fragments.drain(start_f..).collect();
+                            self.push_layer(
+                                start_p,
+                                LayeredGroup {
+                                    z_index: z,
+                                    dom_order: dom_ord,
+                                    fragments: frags,
+                                },
+                            );
+                        }
+                    }
                     seen_flow_child = true;
                 }
                 BlockChild::Replaced(replaced_node) => {
@@ -2317,6 +2904,78 @@ impl<'a> Paginator<'a> {
         Ok(())
     }
 
+    fn layout_float_child(
+        &mut self,
+        child: &BlockChild,
+        mut cur_x: Pt,
+        mut cur_w: Pt,
+        is_root: bool,
+    ) -> Result<(), LayoutError> {
+        let Some(mut laid) = layout_float_box(child, cur_w, self.font_cx, &mut self.layout_cx)
+        else {
+            return Ok(());
+        };
+        let start_y = if self.page_has_content {
+            self.cursor_y.raw() + self.pending_margin_bottom.raw().max(0.0)
+        } else {
+            self.cursor_y.raw()
+        };
+        let (mut placed_x, mut placed_y) = self.floats.find_placement(
+            laid.side,
+            start_y,
+            laid.margin_box_w,
+            laid.margin_box_h,
+            cur_x.raw(),
+            cur_w.raw(),
+        );
+
+        let page_h = self.content_height().raw();
+        if self.page_has_content
+            && placed_y + laid.margin_box_h > page_h + 0.05
+            && laid.margin_box_h <= page_h + 0.05
+        {
+            self.new_page()?;
+            if is_root {
+                cur_x = self.current_page().style.margin.left;
+                cur_w = self.current_page().style.content_width();
+            }
+            let (nx, ny) = self.floats.find_placement(
+                laid.side,
+                0.0,
+                laid.margin_box_w,
+                laid.margin_box_h,
+                cur_x.raw(),
+                cur_w.raw(),
+            );
+            placed_x = nx;
+            placed_y = ny;
+        }
+
+        let (_, origin_y) = self.content_origin();
+        let dx = placed_x + laid.margin_left;
+        let dy = origin_y.raw() + placed_y + laid.margin_top;
+        crate::table::translate_fragments(&mut laid.fragments, dx, dy);
+        for (id, ax, ay) in laid.outputs.anchors {
+            self.record_anchor(&id, Pt(ax.raw() + dx), Pt(ay.raw() + dy));
+        }
+        let page_idx = self.current_page_idx;
+        for (mut rect, href, sn) in laid.outputs.explicit_links {
+            rect.x = Pt(rect.x.raw() + dx);
+            rect.y = Pt(rect.y.raw() + dy);
+            self.explicit_links.push((page_idx, rect, href, sn));
+        }
+        self.current_page_mut().fragments.extend(laid.fragments);
+        self.floats.record(ActiveFloat {
+            side: laid.side,
+            x_left: placed_x,
+            x_right: placed_x + laid.margin_box_w,
+            y_top: placed_y,
+            y_bottom: placed_y + laid.margin_box_h,
+        });
+        self.page_has_content = true;
+        Ok(())
+    }
+
     #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
     fn layout_inline_block(
         &mut self,
@@ -2329,7 +2988,19 @@ impl<'a> Paginator<'a> {
         content_x: Pt,
         content_width: Pt,
     ) -> Result<(), LayoutError> {
-        let lines = shape_inline_items_with_indent(
+        if !self.floats.is_empty() && self.floats.has_active_below(self.cursor_y.raw()) {
+            return self.layout_inline_block_around_floats(
+                items,
+                style,
+                apply_text_indent,
+                inline_tag,
+                anchors,
+                string_sets,
+                content_x,
+                content_width,
+            );
+        }
+        let entries = shape_inline_entries_with_indent(
             items,
             style,
             apply_text_indent,
@@ -2337,7 +3008,7 @@ impl<'a> Paginator<'a> {
             self.font_cx,
             &mut self.layout_cx,
         );
-        if lines.is_empty() {
+        if entries.is_empty() {
             if !anchors.is_empty() || !string_sets.is_empty() {
                 let (_, origin_y) = self.content_origin();
                 let top_y = Pt(origin_y.raw() + self.cursor_y.raw());
@@ -2363,6 +3034,32 @@ impl<'a> Paginator<'a> {
             self.pending_margin_bottom = Pt::ZERO;
         }
 
+        let is_deferred_toc = has_deferred_toc_items(items);
+        let mut toc_placements: Vec<(usize, usize, Pt, Pt)> = Vec::new();
+        let has_footnotes = entries.iter().any(|e| !e.footnotes.is_empty());
+
+        if has_footnotes {
+            self.layout_inline_entries_with_footnotes(
+                entries,
+                inline_tag,
+                anchors,
+                string_sets,
+                content_x,
+                content_width,
+                is_deferred_toc.then_some(&mut toc_placements),
+            )?;
+            if is_deferred_toc && !toc_placements.is_empty() {
+                self.deferred_toc.push(DeferredInlineBlock {
+                    items: items.to_vec(),
+                    block_style: style.clone(),
+                    apply_text_indent,
+                    placements: toc_placements,
+                });
+            }
+            return Ok(());
+        }
+
+        let lines: Vec<ShapedLine> = entries.into_iter().map(|e| e.line).collect();
         let orphans = usize::from(style.orphans.max(1));
         let widows = usize::from(style.widows.max(1));
 
@@ -2390,7 +3087,14 @@ impl<'a> Paginator<'a> {
                         );
                     }
                 }
+                let start_frag = self.current_page().fragments.len();
+                let p_idx = self.current_page_idx;
                 self.place_lines(&lines[idx..], content_x, content_width, inline_tag);
+                if is_deferred_toc {
+                    for offset in 0..remaining_lines {
+                        toc_placements.push((p_idx, start_frag + offset, content_x, content_width));
+                    }
+                }
                 break;
             }
 
@@ -2437,14 +3141,404 @@ impl<'a> Paginator<'a> {
                 recorded_meta = true;
             }
 
+            let start_frag = self.current_page().fragments.len();
+            let p_idx = self.current_page_idx;
             self.place_lines(
                 &lines[idx..idx + take],
                 content_x,
                 content_width,
                 inline_tag,
             );
+            if is_deferred_toc {
+                for offset in 0..take {
+                    toc_placements.push((p_idx, start_frag + offset, content_x, content_width));
+                }
+            }
             idx += take;
             if idx < lines.len() {
+                self.new_page()?;
+            }
+        }
+
+        if is_deferred_toc && !toc_placements.is_empty() {
+            self.deferred_toc.push(DeferredInlineBlock {
+                items: items.to_vec(),
+                block_style: style.clone(),
+                apply_text_indent,
+                placements: toc_placements,
+            });
+        }
+
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+    fn layout_inline_entries_with_footnotes(
+        &mut self,
+        entries: Vec<ShapedLineEntry>,
+        inline_tag: FragmentTag,
+        anchors: &[String],
+        string_sets: &[(String, String)],
+        content_x: Pt,
+        content_width: Pt,
+        mut toc_placements: Option<&mut Vec<(usize, usize, Pt, Pt)>>,
+    ) -> Result<(), LayoutError> {
+        let mut recorded_meta = false;
+        for mut entry in entries {
+            if entry.footnotes.is_empty() {
+                if entry.line.height.raw() > self.remaining_height() + 0.05 && self.page_has_content
+                {
+                    self.new_page()?;
+                }
+                if !recorded_meta {
+                    let (_, origin_y) = self.content_origin();
+                    let top_y = Pt(origin_y.raw() + self.cursor_y.raw());
+                    for id in anchors {
+                        self.record_anchor(id, content_x, top_y);
+                    }
+                    let at_start = !self.page_has_content;
+                    for (name, val) in string_sets {
+                        self.tracking.record_string_set(
+                            self.current_page_idx,
+                            name.clone(),
+                            val.clone(),
+                            at_start,
+                        );
+                    }
+                    recorded_meta = true;
+                }
+                let frag_idx = self.current_page().fragments.len();
+                let p_idx = self.current_page_idx;
+                self.place_lines(
+                    std::slice::from_ref(&entry.line),
+                    content_x,
+                    content_width,
+                    inline_tag,
+                );
+                if let Some(ref mut pl) = toc_placements {
+                    pl.push((p_idx, frag_idx, content_x, content_width));
+                }
+                continue;
+            }
+
+            // Lay out footnotes referenced on this line and reserve bottom-of-page space.
+            let (mut committed, mut delta_h) = self.prepare_line_footnotes(&entry.footnotes, false);
+            if entry.line.height.raw() + delta_h > self.remaining_height() + 0.05
+                && self.page_has_content
+            {
+                self.new_page()?;
+                let (relaid, new_delta) = self.prepare_line_footnotes(&entry.footnotes, false);
+                committed = relaid;
+                delta_h = new_delta;
+            }
+
+            // Commit per-page footnote ordinals and patch superscript call runs if reset per page.
+            if self.footnote_counter_reset.is_some() {
+                let mut re_committed = Vec::with_capacity(entry.footnotes.len());
+                let area_style = self.footnote_area_style.clone();
+                let bw = area_style.borders.widths();
+                let inner_w = Pt((self.current_page().style.content_width().raw()
+                    - area_style.margin.horizontal().raw()
+                    - bw.horizontal().raw()
+                    - area_style.padding.horizontal().raw())
+                .max(1.0));
+                let mut fn_sum = 0.0_f32;
+                for fn_item in &entry.footnotes {
+                    self.page_footnote_ordinal = self.page_footnote_ordinal.saturating_add(1);
+                    let eff_ord = self.page_footnote_ordinal;
+                    if eff_ord != fn_item.ordinal {
+                        let old_text =
+                            eval_footnote_pseudo_text(&fn_item.call_style.content, fn_item.ordinal);
+                        let new_text =
+                            eval_footnote_pseudo_text(&fn_item.call_style.content, eff_ord);
+                        if !old_text.is_empty() && old_text != new_text {
+                            patch_footnote_call_run(
+                                &mut entry.line.runs,
+                                &old_text,
+                                &new_text,
+                                &fn_item.call_style,
+                                self.font_cx,
+                                &mut self.layout_cx,
+                            );
+                        }
+                    }
+                    let c = layout_footnote_entry(
+                        fn_item,
+                        eff_ord,
+                        &area_style,
+                        inner_w,
+                        self.font_cx,
+                        &mut self.layout_cx,
+                    );
+                    fn_sum += c.height;
+                    re_committed.push(c);
+                }
+                let chrome = if self.page_footnotes.is_empty() {
+                    footnote_area_chrome_height(&area_style)
+                } else {
+                    0.0
+                };
+                committed = re_committed;
+                delta_h = chrome + fn_sum;
+            }
+
+            if !recorded_meta {
+                let (_, origin_y) = self.content_origin();
+                let top_y = Pt(origin_y.raw() + self.cursor_y.raw());
+                for id in anchors {
+                    self.record_anchor(id, content_x, top_y);
+                }
+                let at_start = !self.page_has_content;
+                for (name, val) in string_sets {
+                    self.tracking.record_string_set(
+                        self.current_page_idx,
+                        name.clone(),
+                        val.clone(),
+                        at_start,
+                    );
+                }
+                recorded_meta = true;
+            }
+
+            let frag_idx = self.current_page().fragments.len();
+            let p_idx = self.current_page_idx;
+            self.place_lines(
+                std::slice::from_ref(&entry.line),
+                content_x,
+                content_width,
+                inline_tag,
+            );
+            if let Some(ref mut pl) = toc_placements {
+                pl.push((p_idx, frag_idx, content_x, content_width));
+            }
+            self.page_footnotes.extend(committed);
+            self.footnote_reserved_height += delta_h;
+        }
+        Ok(())
+    }
+
+    fn prepare_line_footnotes(
+        &mut self,
+        footnotes: &[FootnoteItem],
+        advance_page_counter: bool,
+    ) -> (Vec<CommittedFootnote>, f32) {
+        let area_style = self.footnote_area_style.clone();
+        let bw = area_style.borders.widths();
+        let inner_w = Pt((self.current_page().style.content_width().raw()
+            - area_style.margin.horizontal().raw()
+            - bw.horizontal().raw()
+            - area_style.padding.horizontal().raw())
+        .max(1.0));
+        let mut preview_ord = self.page_footnote_ordinal;
+        let mut committed = Vec::with_capacity(footnotes.len());
+        let mut total_h = 0.0_f32;
+        for fn_item in footnotes {
+            let ord = if self.footnote_counter_reset.is_some() {
+                preview_ord = preview_ord.saturating_add(1);
+                preview_ord
+            } else {
+                fn_item.ordinal
+            };
+            let entry = layout_footnote_entry(
+                fn_item,
+                ord,
+                &area_style,
+                inner_w,
+                self.font_cx,
+                &mut self.layout_cx,
+            );
+            total_h += entry.height;
+            committed.push(entry);
+        }
+        if advance_page_counter && self.footnote_counter_reset.is_some() {
+            self.page_footnote_ordinal = preview_ord;
+        }
+        let chrome = if self.page_footnotes.is_empty() {
+            footnote_area_chrome_height(&area_style)
+        } else {
+            0.0
+        };
+        (committed, chrome + total_h)
+    }
+
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+    fn layout_inline_block_around_floats(
+        &mut self,
+        items: &[InlineItem],
+        style: &ComputedStyle,
+        apply_text_indent: bool,
+        inline_tag: FragmentTag,
+        anchors: &[String],
+        string_sets: &[(String, String)],
+        content_x: Pt,
+        content_width: Pt,
+    ) -> Result<(), LayoutError> {
+        if self.pending_margin_bottom.raw() > 0.0 && self.page_has_content {
+            self.cursor_y = Pt(self.cursor_y.raw() + self.pending_margin_bottom.raw());
+            self.pending_margin_bottom = Pt::ZERO;
+        }
+
+        let mut prepared = PreparedInline::prepare_with_indent(
+            items,
+            style,
+            apply_text_indent,
+            self.font_cx,
+            &mut self.layout_cx,
+        );
+        let start_y = self.cursor_y.raw();
+        let page_h = self.content_height().raw();
+        let wrapped = prepared.break_lines_around_floats(
+            content_x,
+            content_width,
+            start_y,
+            page_h,
+            &self.floats,
+            style,
+        );
+        if wrapped.is_empty() {
+            return Ok(());
+        }
+
+        let orphans = usize::from(style.orphans.max(1));
+        let widows = usize::from(style.widows.max(1));
+        let mut recorded_meta = false;
+        let mut idx = 0;
+
+        while idx < wrapped.len() {
+            let remaining_lines = wrapped.len() - idx;
+            let remaining_h = self.remaining_height();
+            let mut fit_count = 0;
+            let mut used = 0.0_f32;
+            for wl in &wrapped[idx..] {
+                let need = wl.extra_y_drop + wl.line.height.raw();
+                if used + need <= remaining_h + 0.05 {
+                    used += need;
+                    fit_count += 1;
+                } else {
+                    break;
+                }
+            }
+
+            if fit_count == remaining_lines {
+                if !recorded_meta {
+                    let (_, origin_y) = self.content_origin();
+                    let top_y = Pt(origin_y.raw() + self.cursor_y.raw());
+                    for id in anchors {
+                        self.record_anchor(id, content_x, top_y);
+                    }
+                    let at_start = !self.page_has_content;
+                    for (name, val) in string_sets {
+                        self.tracking.record_string_set(
+                            self.current_page_idx,
+                            name.clone(),
+                            val.clone(),
+                            at_start,
+                        );
+                    }
+                }
+                for wl in &wrapped[idx..] {
+                    if wl.extra_y_drop > 0.0 {
+                        self.cursor_y = Pt(self.cursor_y.raw() + wl.extra_y_drop);
+                    }
+                    self.place_lines(
+                        std::slice::from_ref(&wl.line),
+                        wl.band_x,
+                        wl.band_w,
+                        inline_tag,
+                    );
+                    if !wl.footnotes.is_empty() {
+                        let (committed, delta_h) = self.prepare_line_footnotes(&wl.footnotes, true);
+                        self.page_footnotes.extend(committed);
+                        self.footnote_reserved_height += delta_h;
+                    }
+                }
+                break;
+            }
+
+            let take = if fit_count < orphans {
+                if self.page_has_content {
+                    self.new_page()?;
+                    if idx == 0 {
+                        // Entire paragraph moved to fresh page without floats: re-wrap at full width!
+                        return self.layout_inline_block(
+                            items,
+                            style,
+                            apply_text_indent,
+                            inline_tag,
+                            anchors,
+                            string_sets,
+                            content_x,
+                            content_width,
+                        );
+                    }
+                    continue;
+                }
+                fit_count.max(1)
+            } else {
+                let leftover = remaining_lines - fit_count;
+                if leftover < widows {
+                    let adjusted = remaining_lines.saturating_sub(widows);
+                    if adjusted >= orphans && adjusted > 0 {
+                        adjusted
+                    } else if self.page_has_content {
+                        self.new_page()?;
+                        if idx == 0 {
+                            return self.layout_inline_block(
+                                items,
+                                style,
+                                apply_text_indent,
+                                inline_tag,
+                                anchors,
+                                string_sets,
+                                content_x,
+                                content_width,
+                            );
+                        }
+                        continue;
+                    } else {
+                        fit_count.max(1)
+                    }
+                } else {
+                    fit_count
+                }
+            };
+
+            if !recorded_meta {
+                let (_, origin_y) = self.content_origin();
+                let top_y = Pt(origin_y.raw() + self.cursor_y.raw());
+                for id in anchors {
+                    self.record_anchor(id, content_x, top_y);
+                }
+                let at_start = !self.page_has_content;
+                for (name, val) in string_sets {
+                    self.tracking.record_string_set(
+                        self.current_page_idx,
+                        name.clone(),
+                        val.clone(),
+                        at_start,
+                    );
+                }
+                recorded_meta = true;
+            }
+
+            for wl in &wrapped[idx..idx + take] {
+                if wl.extra_y_drop > 0.0 {
+                    self.cursor_y = Pt(self.cursor_y.raw() + wl.extra_y_drop);
+                }
+                self.place_lines(
+                    std::slice::from_ref(&wl.line),
+                    wl.band_x,
+                    wl.band_w,
+                    inline_tag,
+                );
+                if !wl.footnotes.is_empty() {
+                    let (committed, delta_h) = self.prepare_line_footnotes(&wl.footnotes, true);
+                    self.page_footnotes.extend(committed);
+                    self.footnote_reserved_height += delta_h;
+                }
+            }
+            idx += take;
+            if idx < wrapped.len() {
                 self.new_page()?;
             }
         }
@@ -2498,6 +3592,11 @@ impl<'a> Paginator<'a> {
         let mut prev_margin = Pt::ZERO;
         let mut first = true;
         for child in &block.children {
+            if child_style(child)
+                .is_some_and(|s| matches!(s.position, Position::Absolute | Position::Fixed))
+            {
+                continue;
+            }
             match child {
                 BlockChild::Block(cb) => {
                     if !first {
@@ -2575,11 +3674,11 @@ impl<'a> Paginator<'a> {
             - style.padding.horizontal().raw())
         .max(1.0));
 
-        let first_child_h = match block
-            .children
-            .iter()
-            .find(|c| !matches!(c, BlockChild::RunningElement { .. }))
-        {
+        let first_child_h = match block.children.iter().find(|c| {
+            !matches!(c, BlockChild::RunningElement { .. })
+                && child_style(c)
+                    .is_none_or(|s| !matches!(s.position, Position::Absolute | Position::Fixed))
+        }) {
             Some(BlockChild::Inline { items, style, .. }) => {
                 self.measure_inline_min_height(items, style, content_width)
             }
@@ -2661,11 +3760,39 @@ pub(crate) fn layout_tree(
     let (origin_x, _) = paginator.content_origin();
     let content_w = paginator.current_page().style.content_width();
     paginator.layout_block(&root, origin_x, content_w, true)?;
+    // Flush any footnotes committed to the final page.
+    paginator.flush_page_footnotes();
     let paginate_total_us = t_paginate.elapsed_us();
     let table_total_us = paginator.timings.table_sizing_us
         + paginator.timings.table_cell_layout_us
         + paginator.timings.table_emit_us;
     paginator.timings.paginate_other_us = paginate_total_us.saturating_sub(table_total_us);
+
+    // Resolve Phase 2 `target-counter()` and `leader()` ToC lines before layer compositing.
+    if !paginator.deferred_toc.is_empty() {
+        let display_page_numbers =
+            compute_display_page_numbers(&paginator.pages, style_tree, &paginator.tracking);
+        resolve_deferred_toc_lines(
+            &mut paginator.pages,
+            &paginator.deferred_toc,
+            &paginator.anchor_map,
+            &display_page_numbers,
+            paginator.font_cx,
+            &mut paginator.layout_cx,
+        );
+    }
+
+    // Emit `position: fixed` elements onto every non-blank page and composite `z-index` layers.
+    emit_fixed_elements(
+        &paginator.pages,
+        &paginator.fixed_elements,
+        &mut paginator.page_layers,
+        &mut paginator.explicit_links,
+        paginator.font_cx,
+        &mut paginator.layout_cx,
+    );
+    let page_layers = std::mem::take(&mut paginator.page_layers);
+    composite_page_layers(&mut paginator.pages, page_layers);
 
     // Phase 2: render all 16 `@page` margin boxes with exact `counter(pages)`,
     // `string-set`, and `running()` state, then extract & resolve PDF link annotations.
@@ -3079,4 +4206,47 @@ fn count_fitting_lines(lines: &[ShapedLine], remaining_h: f32) -> usize {
         }
     }
     count
+}
+
+fn patch_footnote_call_run(
+    runs: &mut [crate::ShapedGlyphRun],
+    old_text: &str,
+    new_text: &str,
+    call_style: &ComputedStyle,
+    font_cx: &mut ParleyFontContext,
+    layout_cx: &mut LayoutContext<TextBrush>,
+) {
+    let Some(pos) = runs.iter().position(|r| r.text == old_text) else {
+        return;
+    };
+    let orig_x = runs[pos].x_offset;
+    let orig_baseline = runs[pos].baseline_offset;
+    let orig_sn = runs[pos].struct_node;
+    let item = InlineItem::Text {
+        text: new_text.to_owned(),
+        style: call_style.clone(),
+        preserve_whitespace: true,
+        decorations: ActiveDecorations::default(),
+        inline_opacity: call_style.opacity,
+        link_href: None,
+        struct_node: orig_sn,
+        link_struct_node: None,
+    };
+    let shaped =
+        shape_inline_items_with_indent(&[item], call_style, false, Pt(1000.0), font_cx, layout_cx);
+    if let Some(mut new_run) = shaped
+        .into_iter()
+        .next()
+        .and_then(|l| l.runs.into_iter().next())
+    {
+        let delta_adv = new_run.advance.raw() - runs[pos].advance.raw();
+        new_run.x_offset = orig_x;
+        new_run.baseline_offset = orig_baseline;
+        runs[pos] = new_run;
+        if delta_adv.abs() > 0.01 {
+            for r in &mut runs[pos + 1..] {
+                r.x_offset = Pt(r.x_offset.raw() + delta_adv);
+            }
+        }
+    }
 }

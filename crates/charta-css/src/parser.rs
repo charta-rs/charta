@@ -16,16 +16,17 @@ use crate::values::{
     parse_aspect_ratio, parse_bookmark_label, parse_bookmark_level, parse_bookmark_state,
     parse_border_collapse, parse_border_radius, parse_border_shorthand, parse_border_spacing,
     parse_border_style, parse_border_width, parse_box_shorthand, parse_box_sizing,
-    parse_break_rule, parse_caption_side, parse_color, parse_content_value, parse_counter_ops,
-    parse_display, parse_flex_direction, parse_flex_flow, parse_flex_shorthand, parse_flex_wrap,
-    parse_font_family, parse_font_size, parse_font_style, parse_font_weight, parse_gap,
-    parse_gap_single, parse_grid_auto_flow, parse_grid_auto_tracks, parse_grid_line_placement,
-    parse_grid_line_shorthand, parse_grid_template_tracks, parse_i32, parse_justify_content,
-    parse_justify_items, parse_justify_self, parse_length, parse_letter_spacing, parse_line_height,
-    parse_margin_box_shorthand, parse_margin_length, parse_non_negative_f32, parse_object_fit,
-    parse_page_property, parse_page_size, parse_position, parse_positive_u16, parse_size_length,
-    parse_size_length_or_none, parse_string_set, parse_table_layout, parse_text_align,
-    parse_text_transform, parse_vertical_align,
+    parse_break_rule, parse_caption_side, parse_clear_mode, parse_color, parse_content_value,
+    parse_counter_ops, parse_display, parse_flex_direction, parse_flex_flow, parse_flex_shorthand,
+    parse_flex_wrap, parse_float_mode, parse_font_family, parse_font_size, parse_font_style,
+    parse_font_weight, parse_gap, parse_gap_single, parse_grid_auto_flow, parse_grid_auto_tracks,
+    parse_grid_line_placement, parse_grid_line_shorthand, parse_grid_template_tracks, parse_i32,
+    parse_justify_content, parse_justify_items, parse_justify_self, parse_length,
+    parse_letter_spacing, parse_line_height, parse_margin_box_shorthand, parse_margin_length,
+    parse_non_negative_f32, parse_object_fit, parse_page_property, parse_page_size, parse_position,
+    parse_positive_u16, parse_size_length, parse_size_length_or_none, parse_string_set,
+    parse_table_layout, parse_text_align, parse_text_transform, parse_vertical_align,
+    parse_z_index,
 };
 use crate::vars::{consume_raw_value_with_important, parser_contains_var};
 use crate::visual::{
@@ -42,10 +43,10 @@ use crate::visual::{
 };
 use crate::{
     AlignContent, AlignItems, AlignSelf, BookmarkLevel, BookmarkState, BorderCollapse, BorderStyle,
-    BoxSizing, BreakRule, CaptionSide, ContentItem, ContentValue, Display, FlexDirection, FlexWrap,
-    FontStyle, GridAutoFlow, GridLinePlacement, JustifyContent, JustifyItems, JustifySelf,
-    MarginBoxKind, ObjectFit, PageSize, Position, StringSetEntry, TableLayout, TextAlign,
-    TextTransform, VerticalAlign,
+    BoxSizing, BreakRule, CaptionSide, ClearMode, ContentItem, ContentValue, Display,
+    FlexDirection, FlexWrap, FloatMode, FontStyle, GridAutoFlow, GridLinePlacement, JustifyContent,
+    JustifyItems, JustifySelf, MarginBoxKind, ObjectFit, PageSize, Position, StringSetEntry,
+    TableLayout, TextAlign, TextTransform, VerticalAlign, ZIndex,
 };
 
 /// One `src` entry inside an `@font-face` rule.
@@ -148,7 +149,8 @@ pub struct MarginBoxRule {
     pub declarations: Vec<Declaration>,
 }
 
-/// A parsed `@page` rule with selectors, page geometry, page-context declarations, and margin boxes.
+/// A parsed `@page` rule with selectors, page geometry, page-context declarations, margin boxes,
+/// and optional `@footnote` area declarations.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct PageRule {
     pub selectors: Vec<PageSelector>,
@@ -159,6 +161,7 @@ pub struct PageRule {
     pub margin_left: Option<Length>,
     pub declarations: Vec<Declaration>,
     pub margin_boxes: Vec<MarginBoxRule>,
+    pub footnote_area: Vec<Declaration>,
 }
 
 /// A parsed CSS property declaration with its `!important` flag.
@@ -287,6 +290,14 @@ pub enum Property {
     ObjectFit(ObjectFit),
     Page(Option<String>),
     Position(Position),
+    Top(SizeLength),
+    Right(SizeLength),
+    Bottom(SizeLength),
+    Left(SizeLength),
+    Inset(MarginBoxLengths),
+    ZIndex(ZIndex),
+    Float(FloatMode),
+    Clear(ClearMode),
     StringSet(Vec<StringSetEntry>),
     Content(ContentValue),
     BookmarkLevel(BookmarkLevel),
@@ -453,6 +464,9 @@ impl<'i> AtRuleParser<'i> for TopLevelRuleParser {
                         PageDescriptor::MarginLeft(v) => page_rule.margin_left = Some(v),
                         PageDescriptor::StyleDecl(decl) => page_rule.declarations.push(decl),
                         PageDescriptor::MarginBox(mbox) => page_rule.margin_boxes.push(mbox),
+                        PageDescriptor::FootnoteArea(decls) => {
+                            page_rule.footnote_area.extend(decls);
+                        }
                         PageDescriptor::IgnoredMarginBox => {}
                     }
                 }
@@ -561,7 +575,14 @@ enum PageDescriptor {
     MarginLeft(Length),
     StyleDecl(Declaration),
     MarginBox(MarginBoxRule),
+    FootnoteArea(Vec<Declaration>),
     IgnoredMarginBox,
+}
+
+enum PageNestedAtRule {
+    MarginBox(MarginBoxKind),
+    Footnote,
+    Ignored,
 }
 
 struct PageBodyParser;
@@ -633,7 +654,7 @@ impl<'i> DeclarationParser<'i> for PageBodyParser {
 }
 
 impl<'i> AtRuleParser<'i> for PageBodyParser {
-    type Prelude = Option<MarginBoxKind>;
+    type Prelude = PageNestedAtRule;
     type AtRule = PageDescriptor;
     type Error = ();
 
@@ -643,7 +664,13 @@ impl<'i> AtRuleParser<'i> for PageBodyParser {
         input: &mut Parser<'i, 't>,
     ) -> Result<Self::Prelude, ParseError<'i, Self::Error>> {
         input.skip_whitespace();
-        Ok(MarginBoxKind::from_name(&name))
+        if name.eq_ignore_ascii_case("footnote") {
+            Ok(PageNestedAtRule::Footnote)
+        } else if let Some(kind) = MarginBoxKind::from_name(&name) {
+            Ok(PageNestedAtRule::MarginBox(kind))
+        } else {
+            Ok(PageNestedAtRule::Ignored)
+        }
     }
 
     fn parse_block<'t>(
@@ -652,14 +679,19 @@ impl<'i> AtRuleParser<'i> for PageBodyParser {
         _start: &ParserState,
         input: &mut Parser<'i, 't>,
     ) -> Result<Self::AtRule, ParseError<'i, Self::Error>> {
-        if let Some(kind) = prelude {
-            let declarations = parse_declaration_block(input);
-            Ok(PageDescriptor::MarginBox(MarginBoxRule {
-                kind,
-                declarations,
-            }))
-        } else {
-            Ok(PageDescriptor::IgnoredMarginBox)
+        match prelude {
+            PageNestedAtRule::MarginBox(kind) => {
+                let declarations = parse_declaration_block(input);
+                Ok(PageDescriptor::MarginBox(MarginBoxRule {
+                    kind,
+                    declarations,
+                }))
+            }
+            PageNestedAtRule::Footnote => {
+                let declarations = parse_declaration_block(input);
+                Ok(PageDescriptor::FootnoteArea(declarations))
+            }
+            PageNestedAtRule::Ignored => Ok(PageDescriptor::IgnoredMarginBox),
         }
     }
 }
@@ -1093,6 +1125,14 @@ pub(crate) fn parse_property(
         "object-fit" => parse_object_fit(input).map(Property::ObjectFit),
         "page" => parse_page_property(input).map(Property::Page),
         "position" => parse_position(input).map(Property::Position),
+        "top" => parse_size_length(input).map(Property::Top),
+        "right" => parse_size_length(input).map(Property::Right),
+        "bottom" => parse_size_length(input).map(Property::Bottom),
+        "left" => parse_size_length(input).map(Property::Left),
+        "inset" => parse_margin_box_shorthand(input).map(Property::Inset),
+        "z-index" => parse_z_index(input).map(Property::ZIndex),
+        "float" => parse_float_mode(input).map(Property::Float),
+        "clear" => parse_clear_mode(input).map(Property::Clear),
         "string-set" => parse_string_set(input).map(Property::StringSet),
         "content" => parse_content_value(input).map(Property::Content),
         "bookmark-level" => parse_bookmark_level(input).map(Property::BookmarkLevel),

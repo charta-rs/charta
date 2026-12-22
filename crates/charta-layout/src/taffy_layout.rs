@@ -244,7 +244,10 @@ fn flush_anonymous_text_item(
         return;
     }
     let has_content = pending.iter().any(|item| match item {
-        InlineItem::LineBreak { .. } => true,
+        InlineItem::LineBreak { .. }
+        | InlineItem::TargetCounter { .. }
+        | InlineItem::Leader { .. }
+        | InlineItem::FootnoteCall(_) => true,
         InlineItem::Text {
             text,
             preserve_whitespace,

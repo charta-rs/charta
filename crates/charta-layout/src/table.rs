@@ -1680,6 +1680,12 @@ pub(crate) fn layout_unpaginated_children(
                 has_prev = true;
             }
             BlockChild::Block(block) => {
+                if matches!(
+                    block.style.position,
+                    charta_css::Position::Absolute | charta_css::Position::Fixed
+                ) {
+                    continue;
+                }
                 if has_prev {
                     cursor_y += collapse_margins(pending_margin, block.style.margin.top).raw();
                 } else {
@@ -1717,19 +1723,83 @@ pub(crate) fn layout_unpaginated_children(
                 );
 
                 translate_fragments(&mut inner_frags, 0.0, box_top + top_chrome);
+
+                // Resolve `position: absolute` children if this unpaginated block is `position: relative`.
+                if block.style.position == charta_css::Position::Relative {
+                    let abs_children: Vec<(usize, &BlockChild)> = block
+                        .children
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, c)| {
+                            crate::positioned::child_style(c)
+                                .is_some_and(|s| s.position == charta_css::Position::Absolute)
+                        })
+                        .collect();
+                    if !abs_children.is_empty() {
+                        let pad_box = Rect {
+                            x: Pt(bx.raw() + b_edges.left.raw()),
+                            y: Pt(box_top + b_edges.top.raw()),
+                            width: Pt((bw_box.raw() - b_edges.horizontal().raw()).max(0.0)),
+                            height: Pt((box_h - b_edges.vertical().raw()).max(0.0)),
+                        };
+                        let mut neg_g = Vec::new();
+                        let mut pos_g = Vec::new();
+                        for (ord, abs_ch) in abs_children {
+                            let (z, frags, _) = crate::positioned::layout_out_of_flow_box(
+                                abs_ch,
+                                pad_box,
+                                inner_x,
+                                Pt(box_top + top_chrome),
+                                font_cx,
+                                layout_cx,
+                            );
+                            let grp = crate::positioned::LayeredGroup {
+                                z_index: z,
+                                dom_order: ord,
+                                fragments: frags,
+                            };
+                            if z < 0 {
+                                neg_g.push(grp);
+                            } else {
+                                pos_g.push(grp);
+                            }
+                        }
+                        neg_g.sort_by_key(|g| (g.z_index, g.dom_order));
+                        pos_g.sort_by_key(|g| (g.z_index, g.dom_order));
+                        let mut combined = Vec::new();
+                        for g in neg_g {
+                            combined.extend(g.fragments);
+                        }
+                        combined.extend(inner_frags);
+                        for g in pos_g {
+                            combined.extend(g.fragments);
+                        }
+                        inner_frags = combined;
+                    }
+                }
+
                 let box_rect = Rect {
                     x: bx,
                     y: Pt(box_top),
                     width: bw_box,
                     height: Pt(box_h),
                 };
+                let mut box_frags = Vec::new();
                 wrap_unpaginated_box(
                     box_rect,
                     &block.style,
                     &block.background_layers,
                     inner_frags,
-                    &mut out,
+                    &mut box_frags,
                 );
+                if block.style.position == charta_css::Position::Relative {
+                    let (dx, dy) =
+                        crate::positioned::resolve_relative_offset(&block.style, width, Pt(box_h));
+                    if dx != 0.0 || dy != 0.0 {
+                        translate_fragments(&mut box_frags, dx, dy);
+                    }
+                }
+                out.extend(box_frags);
 
                 cursor_y += box_h;
                 pending_margin = block.style.margin.bottom;
@@ -2700,7 +2770,10 @@ fn emit_table_slice(
             let avail_inner_h = (cell_h - inset_top - inset_bottom).max(0.0);
             let extra_y = (avail_inner_h - laid_cell.content_height).max(0.0);
             let v_offset = match cell.style.vertical_align {
-                VerticalAlign::Top | VerticalAlign::Baseline => 0.0,
+                VerticalAlign::Top
+                | VerticalAlign::Baseline
+                | VerticalAlign::Super
+                | VerticalAlign::Sub => 0.0,
                 VerticalAlign::Middle => extra_y * 0.5,
                 VerticalAlign::Bottom => extra_y,
             };

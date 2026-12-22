@@ -28,12 +28,12 @@ use crate::visual::{
 };
 use crate::{
     BorderSide, BorderStyle, Borders, CalcSize, Color, ComputedStyle, ContentValue, CornerRadii,
-    Display, Edges, GridTrackBreadth, GridTrackEntry, GridTrackSize, MarginBoxKind, PageStyle, Pt,
-    SizeValue,
+    Display, Edges, FloatMode, GridTrackBreadth, GridTrackEntry, GridTrackSize, InsetValue,
+    MarginBoxKind, PageStyle, Pt, SizeValue,
 };
 
 /// Minimal built-in User-Agent stylesheet providing print-sane HTML defaults.
-const UA_STYLESHEET_CSS: &str = r"
+const UA_STYLESHEET_CSS: &str = r#"
 head, style, script, title, meta, link, template { display: none; }
 html, body, div, p, h1, h2, h3, h4, h5, h6, ul, ol, blockquote, pre, hr,
 section, article, header, footer, main, nav, aside, figure, figcaption { display: block; }
@@ -69,9 +69,13 @@ strong, b, th { font-weight: 700; }
 th { text-align: center; }
 em, i { font-style: italic; }
 small { font-size: 0.833em; }
+sup { font-size: 0.75em; vertical-align: super; }
+sub { font-size: 0.75em; vertical-align: sub; }
 code, pre { font-family: monospace; }
 pre { white-space: pre; }
-";
+::footnote-call { content: counter(footnote); font-size: 0.75em; vertical-align: super; }
+::footnote-marker { content: counter(footnote) ". "; }
+"#;
 
 /// Tag-bucketed rule table for either normal elements or a specific pseudo-element.
 #[derive(Default)]
@@ -104,6 +108,8 @@ struct RuleIndex {
     normal: BucketSet,
     before: BucketSet,
     after: BucketSet,
+    footnote_call: BucketSet,
+    footnote_marker: BucketSet,
 }
 
 impl RuleIndex {
@@ -111,6 +117,8 @@ impl RuleIndex {
         let mut normal = BucketSet::default();
         let mut before = BucketSet::default();
         let mut after = BucketSet::default();
+        let mut footnote_call = BucketSet::default();
+        let mut footnote_marker = BucketSet::default();
 
         for (rule_order, rule) in sheet.rules.iter().enumerate() {
             for (sel_idx, selector) in rule.selectors.iter().enumerate() {
@@ -118,6 +126,8 @@ impl RuleIndex {
                     None => &mut normal,
                     Some(PseudoElement::Before) => &mut before,
                     Some(PseudoElement::After) => &mut after,
+                    Some(PseudoElement::FootnoteCall) => &mut footnote_call,
+                    Some(PseudoElement::FootnoteMarker) => &mut footnote_marker,
                 };
                 target.insert(selector.rightmost_tag(), (rule_order, sel_idx));
             }
@@ -126,6 +136,8 @@ impl RuleIndex {
             normal,
             before,
             after,
+            footnote_call,
+            footnote_marker,
         }
     }
 }
@@ -151,13 +163,16 @@ pub struct MarginBoxStyle {
     pub style: ComputedStyle,
 }
 
-/// Fully cascaded `@page` properties for one physical page, including active margin boxes.
+/// Fully cascaded `@page` properties for one physical page, including active margin boxes
+/// and `@footnote` area styling.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedPageStyle {
     pub page: PageStyle,
     pub background_color: Color,
     pub page_counter_reset: Option<i32>,
+    pub footnote_counter_reset: Option<i32>,
     pub margin_boxes: Vec<MarginBoxStyle>,
+    pub footnote_area: ComputedStyle,
 }
 
 impl ResolvedPageStyle {
@@ -182,6 +197,8 @@ pub struct StyleTree {
     styles: Vec<ComputedStyle>,
     before_styles: HashMap<NodeId, ComputedStyle>,
     after_styles: HashMap<NodeId, ComputedStyle>,
+    footnote_call_styles: HashMap<NodeId, ComputedStyle>,
+    footnote_marker_styles: HashMap<NodeId, ComputedStyle>,
 }
 
 impl StyleTree {
@@ -203,6 +220,18 @@ impl StyleTree {
     #[must_use]
     pub fn after_style(&self, node_id: NodeId) -> Option<&ComputedStyle> {
         self.after_styles.get(&node_id)
+    }
+
+    /// Returns the resolved `::footnote-call` pseudo-element style for a `float: footnote` element.
+    #[must_use]
+    pub fn footnote_call_style(&self, node_id: NodeId) -> Option<&ComputedStyle> {
+        self.footnote_call_styles.get(&node_id)
+    }
+
+    /// Returns the resolved `::footnote-marker` pseudo-element style for a `float: footnote` element.
+    #[must_use]
+    pub fn footnote_marker_style(&self, node_id: NodeId) -> Option<&ComputedStyle> {
+        self.footnote_marker_styles.get(&node_id)
     }
 
     /// Returns the parsed `@font-face` rules collected from the document's stylesheets.
@@ -341,99 +370,186 @@ pub fn resolve_styles(
     let has_after = !ua.index.after.is_empty() || !author_index.after.is_empty();
     let mut before_styles: HashMap<NodeId, ComputedStyle> = HashMap::new();
     let mut after_styles: HashMap<NodeId, ComputedStyle> = HashMap::new();
+    let mut footnote_call_styles: HashMap<NodeId, ComputedStyle> = HashMap::new();
+    let mut footnote_marker_styles: HashMap<NodeId, ComputedStyle> = HashMap::new();
 
-    if has_before || has_after {
-        for node_id in doc.descendants(doc.root()) {
-            let NodeData::Element(el) = &doc.get(node_id).data else {
-                continue;
-            };
-            let parent_style = &styles[node_id.index()];
-            if parent_style.display == Display::None {
-                continue;
+    for node_id in doc.descendants(doc.root()) {
+        let NodeData::Element(el) = &doc.get(node_id).data else {
+            continue;
+        };
+        let parent_style = &styles[node_id.index()];
+        if parent_style.display == Display::None {
+            continue;
+        }
+        let is_footnote = parent_style.float_mode == FloatMode::Footnote;
+        if !has_before && !has_after && !is_footnote {
+            continue;
+        }
+        let parent_vars = custom_vars[node_id.index()].clone();
+
+        if has_before {
+            let mut decls = Vec::new();
+            collect_sheet(
+                doc,
+                node_id,
+                &el.tag,
+                &ua.sheet,
+                &ua.index.before,
+                &dom_index,
+                true,
+                &mut decls,
+            );
+            collect_sheet(
+                doc,
+                node_id,
+                &el.tag,
+                author_sheet,
+                &author_index.before,
+                &dom_index,
+                false,
+                &mut decls,
+            );
+            if !decls.is_empty() {
+                decls.sort_by_key(|d| d.key);
+                let mut ps = inherit_from(parent_style);
+                ps.display = Display::Inline;
+                ps.content = ContentValue::Normal;
+                let _ = apply_declarations(
+                    &mut ps,
+                    &decls,
+                    parent_style.font_size,
+                    root_font_size,
+                    parent_vars.clone(),
+                );
+                if !matches!(ps.content, ContentValue::Normal | ContentValue::None)
+                    && ps.display != Display::None
+                {
+                    before_styles.insert(node_id, ps);
+                }
             }
-            let parent_vars = custom_vars[node_id.index()].clone();
+        }
 
-            if has_before {
-                let mut decls = Vec::new();
-                collect_sheet(
-                    doc,
-                    node_id,
-                    &el.tag,
-                    &ua.sheet,
-                    &ua.index.before,
-                    &dom_index,
-                    true,
-                    &mut decls,
+        if has_after {
+            let mut decls = Vec::new();
+            collect_sheet(
+                doc,
+                node_id,
+                &el.tag,
+                &ua.sheet,
+                &ua.index.after,
+                &dom_index,
+                true,
+                &mut decls,
+            );
+            collect_sheet(
+                doc,
+                node_id,
+                &el.tag,
+                author_sheet,
+                &author_index.after,
+                &dom_index,
+                false,
+                &mut decls,
+            );
+            if !decls.is_empty() {
+                decls.sort_by_key(|d| d.key);
+                let mut ps = inherit_from(parent_style);
+                ps.display = Display::Inline;
+                ps.content = ContentValue::Normal;
+                let _ = apply_declarations(
+                    &mut ps,
+                    &decls,
+                    parent_style.font_size,
+                    root_font_size,
+                    parent_vars.clone(),
                 );
-                collect_sheet(
-                    doc,
-                    node_id,
-                    &el.tag,
-                    author_sheet,
-                    &author_index.before,
-                    &dom_index,
-                    false,
-                    &mut decls,
+                if !matches!(ps.content, ContentValue::Normal | ContentValue::None)
+                    && ps.display != Display::None
+                {
+                    after_styles.insert(node_id, ps);
+                }
+            }
+        }
+
+        if is_footnote {
+            // `::footnote-call` inherits from the footnote's parent (the call site in the body text).
+            let call_base_style = doc
+                .get(node_id)
+                .parent
+                .map_or(parent_style, |p| &styles[p.index()]);
+            let mut call_decls = Vec::new();
+            collect_sheet(
+                doc,
+                node_id,
+                &el.tag,
+                &ua.sheet,
+                &ua.index.footnote_call,
+                &dom_index,
+                true,
+                &mut call_decls,
+            );
+            collect_sheet(
+                doc,
+                node_id,
+                &el.tag,
+                author_sheet,
+                &author_index.footnote_call,
+                &dom_index,
+                false,
+                &mut call_decls,
+            );
+            if !call_decls.is_empty() {
+                call_decls.sort_by_key(|d| d.key);
+                let mut ps = inherit_from(call_base_style);
+                ps.display = Display::Inline;
+                ps.content = ContentValue::Normal;
+                let _ = apply_declarations(
+                    &mut ps,
+                    &call_decls,
+                    call_base_style.font_size,
+                    root_font_size,
+                    parent_vars.clone(),
                 );
-                if !decls.is_empty() {
-                    decls.sort_by_key(|d| d.key);
-                    let mut ps = inherit_from(parent_style);
-                    ps.display = Display::Inline;
-                    ps.content = ContentValue::Normal;
-                    let _ = apply_declarations(
-                        &mut ps,
-                        &decls,
-                        parent_style.font_size,
-                        root_font_size,
-                        parent_vars.clone(),
-                    );
-                    if !matches!(ps.content, ContentValue::Normal | ContentValue::None)
-                        && ps.display != Display::None
-                    {
-                        before_styles.insert(node_id, ps);
-                    }
+                if !matches!(ps.content, ContentValue::None) && ps.display != Display::None {
+                    footnote_call_styles.insert(node_id, ps);
                 }
             }
 
-            if has_after {
-                let mut decls = Vec::new();
-                collect_sheet(
-                    doc,
-                    node_id,
-                    &el.tag,
-                    &ua.sheet,
-                    &ua.index.after,
-                    &dom_index,
-                    true,
-                    &mut decls,
+            let mut marker_decls = Vec::new();
+            collect_sheet(
+                doc,
+                node_id,
+                &el.tag,
+                &ua.sheet,
+                &ua.index.footnote_marker,
+                &dom_index,
+                true,
+                &mut marker_decls,
+            );
+            collect_sheet(
+                doc,
+                node_id,
+                &el.tag,
+                author_sheet,
+                &author_index.footnote_marker,
+                &dom_index,
+                false,
+                &mut marker_decls,
+            );
+            if !marker_decls.is_empty() {
+                marker_decls.sort_by_key(|d| d.key);
+                let mut ps = inherit_from(parent_style);
+                ps.display = Display::Inline;
+                ps.content = ContentValue::Normal;
+                let _ = apply_declarations(
+                    &mut ps,
+                    &marker_decls,
+                    parent_style.font_size,
+                    root_font_size,
+                    parent_vars,
                 );
-                collect_sheet(
-                    doc,
-                    node_id,
-                    &el.tag,
-                    author_sheet,
-                    &author_index.after,
-                    &dom_index,
-                    false,
-                    &mut decls,
-                );
-                if !decls.is_empty() {
-                    decls.sort_by_key(|d| d.key);
-                    let mut ps = inherit_from(parent_style);
-                    ps.display = Display::Inline;
-                    ps.content = ContentValue::Normal;
-                    let _ = apply_declarations(
-                        &mut ps,
-                        &decls,
-                        parent_style.font_size,
-                        root_font_size,
-                        parent_vars,
-                    );
-                    if !matches!(ps.content, ContentValue::Normal | ContentValue::None)
-                        && ps.display != Display::None
-                    {
-                        after_styles.insert(node_id, ps);
-                    }
+                if !matches!(ps.content, ContentValue::None) && ps.display != Display::None {
+                    footnote_marker_styles.insert(node_id, ps);
                 }
             }
         }
@@ -467,6 +583,8 @@ pub fn resolve_styles(
         styles,
         before_styles,
         after_styles,
+        footnote_call_styles,
+        footnote_marker_styles,
     }
 }
 
@@ -584,6 +702,71 @@ fn resolve_page_for(
         .find(|(name, _)| name.eq_ignore_ascii_case("page"))
         .map(|(_, val)| *val);
 
+    let footnote_counter_reset = page_ctx_style
+        .counter_reset
+        .iter()
+        .rev()
+        .find(|(name, _)| name.eq_ignore_ascii_case("footnote"))
+        .map(|(_, val)| *val);
+
+    // Resolve `@footnote` area style (with print-sane defaults overridable by `@page { @footnote { ... } }`).
+    let mut footnote_area = inherit_from(&page_ctx_style);
+    footnote_area.margin.top = Pt(8.0);
+    footnote_area.padding.top = Pt(4.0);
+    footnote_area.borders.top = BorderSide {
+        width: Pt(0.5),
+        style: BorderStyle::Solid,
+        color: Color::rgb(107, 114, 128),
+    };
+    footnote_area.font_size = Pt((page_ctx_style.font_size.raw() * 0.85).max(8.0));
+    let mut fn_decls: Vec<OrderedDecl<'_>> = Vec::new();
+    for &(spec, rule_order, rule) in &matching {
+        let mapped_spec = Specificity(spec.0, spec.1, spec.2);
+        for (decl_order, decl) in rule.footnote_area.iter().enumerate() {
+            let origin = if decl.important {
+                CascadeOrigin::AuthorImportant
+            } else {
+                CascadeOrigin::AuthorNormal
+            };
+            fn_decls.push(OrderedDecl {
+                key: CascadeKey {
+                    origin,
+                    specificity: mapped_spec,
+                    rule_order,
+                    decl_order,
+                },
+                property: OwnedOrRef::Ref(&decl.property),
+            });
+        }
+    }
+    if !fn_decls.is_empty() {
+        fn_decls.sort_by_key(|d| d.key);
+        let default_border = footnote_area.borders.top;
+        let has_border_override = fn_decls.iter().any(|d| {
+            matches!(
+                d.property.as_ref(),
+                Property::Border(_)
+                    | Property::BorderTop(_)
+                    | Property::BorderStyle(_)
+                    | Property::BorderTopStyle(_)
+                    | Property::BorderWidth(_)
+                    | Property::BorderTopWidth(_)
+                    | Property::BorderColor(_)
+                    | Property::BorderTopColor(_)
+            )
+        });
+        let _ = apply_declarations(
+            &mut footnote_area,
+            &fn_decls,
+            page_ctx_style.font_size,
+            root_font_size,
+            page_vars.clone(),
+        );
+        if !has_border_override {
+            footnote_area.borders.top = default_border;
+        }
+    }
+
     // Resolve each of the 16 margin boxes that has at least one matching rule.
     let mut margin_boxes = Vec::new();
     for kind in MarginBoxKind::ALL {
@@ -642,7 +825,9 @@ fn resolve_page_for(
         page,
         background_color: page_ctx_style.background_color,
         page_counter_reset,
+        footnote_counter_reset,
         margin_boxes,
+        footnote_area,
     }
 }
 
@@ -1471,6 +1656,19 @@ fn apply_declarations(
         Property::ObjectFit(of) => computed.object_fit = *of,
         Property::Page(name) => computed.page.clone_from(name),
         Property::Position(pos) => computed.position = pos.clone(),
+        Property::Top(sz) => computed.top = resolve_inset_len(sz, em, rem),
+        Property::Right(sz) => computed.right = resolve_inset_len(sz, em, rem),
+        Property::Bottom(sz) => computed.bottom = resolve_inset_len(sz, em, rem),
+        Property::Left(sz) => computed.left = resolve_inset_len(sz, em, rem),
+        Property::Inset(b) => {
+            computed.top = resolve_margin_as_inset(&b.top, em, rem);
+            computed.right = resolve_margin_as_inset(&b.right, em, rem);
+            computed.bottom = resolve_margin_as_inset(&b.bottom, em, rem);
+            computed.left = resolve_margin_as_inset(&b.left, em, rem);
+        }
+        Property::ZIndex(z) => computed.z_index = *z,
+        Property::Float(f) => computed.float_mode = *f,
+        Property::Clear(c) => computed.clear = *c,
         Property::StringSet(entries) => computed.string_set.clone_from(entries),
         Property::Content(val) => computed.content = val.clone(),
         Property::BookmarkLevel(lvl) => computed.bookmark_level = *lvl,
@@ -1647,6 +1845,31 @@ fn resolve_size_len(sz: &SizeLength, em: Pt, rem: Pt) -> SizeValue {
         SizeLength::Length(Length::Percent(p)) => SizeValue::Percent(*p),
         SizeLength::Length(Length::Calc(expr)) => simplify_calc_size(expr.to_calc_size(em, rem)),
         SizeLength::Length(len) => SizeValue::Length(len.resolve(em, rem, em)),
+    }
+}
+
+fn resolve_inset_len(sz: &SizeLength, em: Pt, rem: Pt) -> InsetValue {
+    match sz {
+        SizeLength::Auto => InsetValue::Auto,
+        SizeLength::Length(Length::Percent(p)) => InsetValue::Percent(*p),
+        SizeLength::Length(Length::Calc(expr)) => match expr.to_calc_size(em, rem) {
+            CalcSize::Linear {
+                percent: 0.0,
+                length,
+            } => InsetValue::Length(length),
+            CalcSize::Linear { percent, length } if length.raw() == 0.0 => {
+                InsetValue::Percent(percent)
+            }
+            other => InsetValue::Calc(Arc::new(other)),
+        },
+        SizeLength::Length(len) => InsetValue::Length(len.resolve(em, rem, em)),
+    }
+}
+
+fn resolve_margin_as_inset(m: &MarginLength, em: Pt, rem: Pt) -> InsetValue {
+    match m {
+        MarginLength::Auto => InsetValue::Auto,
+        MarginLength::Length(len) => resolve_inset_len(&SizeLength::Length(len.clone()), em, rem),
     }
 }
 
@@ -2026,6 +2249,119 @@ mod tests {
             .find(|&id| doc.element(id).is_some_and(|e| e.tag == "p"))
             .unwrap();
         assert_eq!(tree.get(p_wide).page.as_deref(), Some("landscape"));
+    }
+
+    #[test]
+    fn cascades_positioning_floats_toc_and_footnotes() {
+        let html = r##"
+            <!DOCTYPE html>
+            <html>
+              <head>
+                <style>
+                  @page {
+                    size: A4;
+                    counter-reset: footnote;
+                    @footnote {
+                      border-top: 1pt solid #334155;
+                      padding-top: 6pt;
+                      margin-top: 12pt;
+                    }
+                  }
+                  .rel { position: relative; top: -4pt; left: 10pt; z-index: 3; }
+                  .abs { position: absolute; inset: 5pt 10pt auto 15pt; z-index: -2; }
+                  .fix { position: fixed; bottom: 0; right: 20%; z-index: 10; }
+                  .fl { float: left; clear: right; }
+                  .clr { clear: both; }
+                  .toc a::after { content: leader(dotted) " " target-counter(attr(href), page, lower-roman); }
+                  .fn { float: footnote; }
+                  .fn::footnote-call { content: "[" counter(footnote) "]"; vertical-align: super; }
+                  .fn::footnote-marker { content: counter(footnote) ") "; }
+                </style>
+              </head>
+              <body>
+                <div class="rel"><div class="abs">Abs</div></div>
+                <div class="fix">Watermark</div>
+                <div class="fl">Float</div>
+                <div class="clr">Clear</div>
+                <div class="toc"><a href="#ch1">Chapter 1</a></div>
+                <p>Body<span class="fn">Note text</span></p>
+              </body>
+            </html>
+        "##;
+
+        let doc = Document::parse_html(html).unwrap();
+        let mut sheet = Stylesheet::default();
+        for css in doc.style_sheets() {
+            crate::parser::parse_stylesheet_into(&css, &mut sheet);
+        }
+        let tree = resolve_styles(&doc, &sheet, PageStyle::default());
+
+        let find_class = |cls: &str| {
+            doc.descendants(doc.root())
+                .find(|&id| doc.element(id).is_some_and(|e| e.has_class(cls)))
+                .unwrap()
+        };
+
+        let rel = tree.get(find_class("rel"));
+        assert_eq!(rel.position, crate::Position::Relative);
+        assert_eq!(rel.top, InsetValue::Length(Pt(-4.0)));
+        assert_eq!(rel.left, InsetValue::Length(Pt(10.0)));
+        assert_eq!(rel.z_index, crate::ZIndex::Integer(3));
+
+        let abs = tree.get(find_class("abs"));
+        assert_eq!(abs.position, crate::Position::Absolute);
+        assert_eq!(abs.top, InsetValue::Length(Pt(5.0)));
+        assert_eq!(abs.right, InsetValue::Length(Pt(10.0)));
+        assert_eq!(abs.bottom, InsetValue::Auto);
+        assert_eq!(abs.left, InsetValue::Length(Pt(15.0)));
+        assert_eq!(abs.z_index, crate::ZIndex::Integer(-2));
+
+        let fix = tree.get(find_class("fix"));
+        assert_eq!(fix.position, crate::Position::Fixed);
+        assert_eq!(fix.bottom, InsetValue::Length(Pt::ZERO));
+        assert_eq!(fix.right, InsetValue::Percent(20.0));
+        assert_eq!(fix.z_index, crate::ZIndex::Integer(10));
+
+        let fl = tree.get(find_class("fl"));
+        assert_eq!(fl.float_mode, FloatMode::Left);
+        assert_eq!(fl.clear, crate::ClearMode::Right);
+
+        let clr = tree.get(find_class("clr"));
+        assert_eq!(clr.clear, crate::ClearMode::Both);
+
+        let toc_a = doc
+            .descendants(doc.root())
+            .find(|&id| doc.element(id).is_some_and(|e| e.tag == "a"))
+            .unwrap();
+        let after = tree
+            .after_style(toc_a)
+            .expect("expected ::after on ToC link");
+        assert_eq!(
+            after.content,
+            ContentValue::Items(vec![
+                crate::ContentItem::Leader(crate::LeaderPattern::Dotted),
+                crate::ContentItem::Literal(String::from(" ")),
+                crate::ContentItem::TargetCounter {
+                    target: crate::TargetRef::Attr(String::from("href")),
+                    counter: String::from("page"),
+                    style: crate::CounterStyle::LowerRoman,
+                },
+            ])
+        );
+
+        let fn_id = find_class("fn");
+        assert_eq!(tree.get(fn_id).float_mode, FloatMode::Footnote);
+        let call = tree
+            .footnote_call_style(fn_id)
+            .expect("expected ::footnote-call");
+        assert_eq!(call.vertical_align, crate::VerticalAlign::Super);
+        assert!(tree.footnote_marker_style(fn_id).is_some());
+
+        let page1 = tree.resolve_page(1, None, false);
+        assert_eq!(page1.footnote_counter_reset, Some(0));
+        assert_eq!(page1.footnote_area.borders.top.style, BorderStyle::Solid);
+        assert!((page1.footnote_area.padding.top.raw() - 6.0).abs() < 0.01);
+        assert!((page1.footnote_area.margin.top.raw() - 12.0).abs() < 0.01);
     }
 
     #[test]
