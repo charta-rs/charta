@@ -5,16 +5,16 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use charta_css::{
-    Color, ComputedStyle, CounterStyle, FontStyle as CssFontStyle, LeaderPattern,
+    Color, ComputedStyle, CounterStyle, Direction, FontStyle as CssFontStyle, LeaderPattern,
     OverflowWrap as CssOverflowWrap, Pt, TextAlign, TextDecoration, TextDecorationStyle,
-    TextDecorationThickness, TextIndent, TextTransform, VerticalAlign, Visibility, WhiteSpace,
-    WordBreak as CssWordBreak,
+    TextDecorationThickness, TextIndent, TextTransform, UnicodeBidi, VerticalAlign, Visibility,
+    WhiteSpace, WordBreak as CssWordBreak,
 };
 use parley::{
-    Alignment, AlignmentOptions, FontContext as ParleyFontContext, FontFamily, FontFamilyName,
-    FontStyle as ParleyFontStyle, FontWeight, GenericFamily, IndentOptions, Layout, LayoutContext,
-    LineHeight, OverflowWrap as ParleyOverflowWrap, TextStyle, TextWrapMode, WhiteSpaceCollapse,
-    WordBreak as ParleyWordBreak,
+    Alignment, AlignmentOptions, BaseDirection, FontContext as ParleyFontContext, FontFamily,
+    FontFamilyName, FontStyle as ParleyFontStyle, FontWeight, GenericFamily, IndentOptions,
+    Language, Layout, LayoutContext, LineHeight, OverflowWrap as ParleyOverflowWrap, TextStyle,
+    TextWrapMode, WhiteSpaceCollapse, WordBreak as ParleyWordBreak,
 };
 
 use crate::book::{FootnoteItem, eval_footnote_pseudo_text};
@@ -236,6 +236,15 @@ impl PreparedInline {
 
         // `scale = 1.0`, `quantize = false`: PDF output is vector-space points, not pixel-snapped.
         let mut builder = layout_cx.tree_builder(font_cx, 1.0, false, &root_text_style);
+        let base_dir = if block_style.dir_auto || block_style.unicode_bidi == UnicodeBidi::Plaintext
+        {
+            BaseDirection::Auto
+        } else if block_style.direction == Direction::Rtl {
+            BaseDirection::Rtl
+        } else {
+            BaseDirection::Ltr
+        };
+        builder.set_base_direction(base_dir);
         let mut link_table: Vec<String> = Vec::new();
         let mut decorations_table: Vec<ActiveDecorations> = Vec::new();
         let mut footnotes_table: Vec<FootnoteItem> = Vec::new();
@@ -297,8 +306,9 @@ impl PreparedInline {
                         *link_struct_node,
                     );
                     let transformed = apply_text_transform(text, style.text_transform);
+                    let bidi_wrapped = apply_inline_bidi_controls(&transformed, style, block_style);
                     builder.push_style_span(span_style);
-                    builder.push_text(&transformed);
+                    builder.push_text(&bidi_wrapped);
                     builder.pop_style_span();
                 }
                 InlineItem::LineBreak { style } => {
@@ -410,6 +420,8 @@ impl PreparedInline {
         }
 
         let alignment = match block_style.text_align {
+            TextAlign::Start => Alignment::Start,
+            TextAlign::End => Alignment::End,
             TextAlign::Left => Alignment::Left,
             TextAlign::Right => Alignment::Right,
             TextAlign::Center => Alignment::Center,
@@ -470,6 +482,7 @@ impl PreparedInline {
     }
 
     /// Breaks lines progressively against variable-width horizontal bands carved out by active floats.
+    #[allow(clippy::too_many_lines)]
     pub(crate) fn break_lines_around_floats(
         &mut self,
         content_x: Pt,
@@ -540,11 +553,29 @@ impl PreparedInline {
             &self.footnotes_table,
         );
 
+        let is_rtl = self.layout.is_rtl();
         lines
             .into_iter()
             .zip(line_meta)
             .map(|(mut entry, (band_x, band_w, extra_y_drop))| {
-                let shift = match block_style.text_align {
+                let effective_align = match block_style.text_align {
+                    TextAlign::Start => {
+                        if is_rtl {
+                            TextAlign::Right
+                        } else {
+                            TextAlign::Left
+                        }
+                    }
+                    TextAlign::End => {
+                        if is_rtl {
+                            TextAlign::Left
+                        } else {
+                            TextAlign::Right
+                        }
+                    }
+                    other => other,
+                };
+                let shift = match effective_align {
                     TextAlign::Right | TextAlign::Center => {
                         let max_end = entry
                             .line
@@ -553,13 +584,13 @@ impl PreparedInline {
                             .map(|r| r.x_offset.raw() + r.advance.raw())
                             .fold(0.0_f32, f32::max);
                         let slack = (band_w - max_end).max(0.0);
-                        if block_style.text_align == TextAlign::Center {
+                        if effective_align == TextAlign::Center {
                             slack * 0.5
                         } else {
                             slack
                         }
                     }
-                    TextAlign::Left | TextAlign::Justify => 0.0,
+                    TextAlign::Left | TextAlign::Justify | TextAlign::Start | TextAlign::End => 0.0,
                 };
                 if shift > 0.0 {
                     for run in &mut entry.line.runs {
@@ -576,6 +607,66 @@ impl PreparedInline {
             })
             .collect()
     }
+}
+
+fn apply_inline_bidi_controls<'a>(
+    text: &'a str,
+    style: &ComputedStyle,
+    block_style: &ComputedStyle,
+) -> Cow<'a, str> {
+    let (prefix, suffix) = match style.unicode_bidi {
+        UnicodeBidi::Normal => {
+            if style.direction == block_style.direction {
+                return Cow::Borrowed(text);
+            }
+            match style.direction {
+                Direction::Ltr => ("\u{2066}", "\u{2069}"),
+                Direction::Rtl => ("\u{2067}", "\u{2069}"),
+            }
+        }
+        UnicodeBidi::Isolate => {
+            if style.dir_auto {
+                ("\u{2068}", "\u{2069}")
+            } else if style.direction == block_style.direction
+                && block_style.unicode_bidi == UnicodeBidi::Isolate
+                && !block_style.dir_auto
+            {
+                // Avoid redundant isolate markers when text inherits the block's own `dir="..."`.
+                return Cow::Borrowed(text);
+            } else {
+                match style.direction {
+                    Direction::Ltr => ("\u{2066}", "\u{2069}"),
+                    Direction::Rtl => ("\u{2067}", "\u{2069}"),
+                }
+            }
+        }
+        UnicodeBidi::Embed => match style.direction {
+            Direction::Ltr => ("\u{202A}", "\u{202C}"),
+            Direction::Rtl => ("\u{202B}", "\u{202C}"),
+        },
+        UnicodeBidi::BidiOverride => match style.direction {
+            Direction::Ltr => ("\u{202D}", "\u{202C}"),
+            Direction::Rtl => ("\u{202E}", "\u{202C}"),
+        },
+        UnicodeBidi::IsolateOverride => match style.direction {
+            Direction::Ltr => ("\u{2066}\u{202D}", "\u{202C}\u{2069}"),
+            Direction::Rtl => ("\u{2067}\u{202E}", "\u{202C}\u{2069}"),
+        },
+        UnicodeBidi::Plaintext => ("\u{2068}", "\u{2069}"),
+    };
+
+    let mut out = String::with_capacity(prefix.len() + text.len() + suffix.len());
+    out.push_str(prefix);
+    out.push_str(text);
+    out.push_str(suffix);
+    Cow::Owned(out)
+}
+
+fn is_bidi_format_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{061C}'
+    )
 }
 
 fn apply_text_transform(text: &str, transform: TextTransform) -> Cow<'_, str> {
@@ -703,6 +794,8 @@ fn make_text_style<'a>(
         CssWordBreak::KeepAll => ParleyWordBreak::KeepAll,
     };
 
+    let locale = style.lang.as_deref().and_then(|l| Language::parse(l).ok());
+
     let color = apply_alpha_scale(style.color, inline_opacity);
 
     TextStyle {
@@ -716,6 +809,7 @@ fn make_text_style<'a>(
         },
         line_height: LineHeight::FontSizeRelative(style.line_height.max(0.5)),
         letter_spacing: style.letter_spacing.raw(),
+        locale,
         brush: TextBrush {
             color,
             link_id,
@@ -1016,8 +1110,14 @@ fn extract_run_groups(
                     .saturating_sub(slice_start)
                     .clamp(local_start, run_text_len);
                 let local_range = local_start..local_end;
+                let cluster_text = &run_text[local_start..local_end];
+                let only_bidi_controls =
+                    !cluster_text.is_empty() && cluster_text.chars().all(is_bidi_format_char);
 
                 for g in &entry.glyphs {
+                    if g.id == 0 && only_bidi_controls {
+                        continue;
+                    }
                     shaped_glyphs.push(ShapedGlyph {
                         glyph_id: g.id,
                         x_advance: g.advance,

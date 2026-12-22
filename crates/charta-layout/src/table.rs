@@ -719,6 +719,8 @@ struct TableHorizontalGeometry {
     outer_left_half: f32,
     /// Half-width of outer right collapsed border (`0.0` in separate mode).
     outer_right_half: f32,
+    /// Whether the table's computed CSS `direction` is `rtl` (column 0 on the right).
+    is_rtl: bool,
 }
 
 impl TableHorizontalGeometry {
@@ -726,8 +728,9 @@ impl TableHorizontalGeometry {
         let last_col = (col + colspan)
             .saturating_sub(1)
             .min(self.col_widths.len() - 1);
-        let x0 = self.col_xs[col];
-        let x1 = self.col_xs[last_col] + self.col_widths[last_col];
+        let x0 = self.col_xs[col].min(self.col_xs[last_col]);
+        let x1 = (self.col_xs[col] + self.col_widths[col])
+            .max(self.col_xs[last_col] + self.col_widths[last_col]);
         (x0, (x1 - x0).max(1.0))
     }
 }
@@ -1143,8 +1146,9 @@ fn resolve_table_horizontal_geometry(
         Pt(container_x.raw() + table.style.margin.left.raw())
     };
 
-    // Compute per-column starting X coordinates.
-    let mut col_xs = Vec::with_capacity(n);
+    // Compute per-column starting X coordinates (left-to-right in LTR, right-to-left in RTL).
+    let is_rtl = table.style.direction == charta_css::Direction::Rtl;
+    let mut col_xs = vec![0.0_f32; n];
     let mut x_cursor = if is_collapse {
         table_x.raw() + outer_left_half
     } else {
@@ -1153,9 +1157,16 @@ fn resolve_table_horizontal_geometry(
             + table.style.padding.left.raw()
             + spacing_h
     };
-    for &w in &col_widths {
-        col_xs.push(x_cursor);
-        x_cursor += w + spacing_h;
+    if is_rtl {
+        for c in (0..n).rev() {
+            col_xs[c] = x_cursor;
+            x_cursor += col_widths[c] + spacing_h;
+        }
+    } else {
+        for (c, &w) in col_widths.iter().enumerate() {
+            col_xs[c] = x_cursor;
+            x_cursor += w + spacing_h;
+        }
     }
 
     TableHorizontalGeometry {
@@ -1166,6 +1177,7 @@ fn resolve_table_horizontal_geometry(
         spacing_v,
         outer_left_half,
         outer_right_half,
+        is_rtl,
     }
 }
 
@@ -2595,8 +2607,17 @@ fn emit_table_slice(
     } else {
         y_rows[r_count - 1] + row_hs[r_count - 1]
     };
-    let grid_left = geom.col_xs[0];
-    let grid_right = geom.col_xs[c_count - 1] + geom.col_widths[c_count - 1];
+    let (grid_left, grid_right) = if geom.is_rtl {
+        (
+            geom.col_xs[c_count - 1],
+            geom.col_xs[0] + geom.col_widths[0],
+        )
+    } else {
+        (
+            geom.col_xs[0],
+            geom.col_xs[c_count - 1] + geom.col_widths[c_count - 1],
+        )
+    };
     let grid_span_w = (grid_right - grid_left).max(0.0);
 
     for (c, col_def) in table.cols.iter().enumerate().take(c_count) {
@@ -2807,6 +2828,7 @@ fn emit_table_slice(
 }
 
 /// Emits coalesced collapsed horizontal and vertical border segments with clean corner joins.
+#[allow(clippy::too_many_lines)]
 fn emit_collapsed_borders(
     cg: &CollapsedGrid,
     geom: &TableHorizontalGeometry,
@@ -2817,8 +2839,15 @@ fn emit_collapsed_borders(
 ) {
     // Build `x_grid` of length `c_count + 1`.
     let mut x_grid = Vec::with_capacity(c_count + 1);
-    x_grid.extend(geom.col_xs.iter().copied().take(c_count));
-    x_grid.push(geom.col_xs[c_count - 1] + geom.col_widths[c_count - 1]);
+    if geom.is_rtl {
+        for c in 0..c_count {
+            x_grid.push(geom.col_xs[c] + geom.col_widths[c]);
+        }
+        x_grid.push(geom.col_xs[c_count - 1]);
+    } else {
+        x_grid.extend(geom.col_xs.iter().copied().take(c_count));
+        x_grid.push(geom.col_xs[c_count - 1] + geom.col_widths[c_count - 1]);
+    }
 
     // Helper: max adjacent vertical border half-width meeting grid point `(r, c)`.
     let v_half_at = |r: usize, c: usize| -> f32 {
@@ -2849,10 +2878,17 @@ fn emit_collapsed_borders(
             }
             let end_c = c + 1;
 
-            let left_ext = v_half_at(r, start_c);
-            let right_ext = v_half_at(r, end_c);
-            let x0 = x_grid[start_c] - left_ext;
-            let x1 = x_grid[end_c] + right_ext;
+            let (x0, x1) = if geom.is_rtl {
+                (
+                    x_grid[end_c] - v_half_at(r, end_c),
+                    x_grid[start_c] + v_half_at(r, start_c),
+                )
+            } else {
+                (
+                    x_grid[start_c] - v_half_at(r, start_c),
+                    x_grid[end_c] + v_half_at(r, end_c),
+                )
+            };
 
             out_fragments.push(Fragment {
                 rect: Rect {

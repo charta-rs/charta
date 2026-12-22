@@ -566,14 +566,56 @@ pub fn parse_display(input: &mut Parser<'_, '_>) -> Result<Display, CssParseErro
 /// Returns [`CssParseError`] on unrecognized keywords.
 pub fn parse_text_align(input: &mut Parser<'_, '_>) -> Result<TextAlign, CssParseError> {
     let ident = input.expect_ident().map_err(|_| CssParseError)?;
-    if ident.eq_ignore_ascii_case("left") || ident.eq_ignore_ascii_case("start") {
+    if ident.eq_ignore_ascii_case("start") {
+        Ok(TextAlign::Start)
+    } else if ident.eq_ignore_ascii_case("end") {
+        Ok(TextAlign::End)
+    } else if ident.eq_ignore_ascii_case("left") {
         Ok(TextAlign::Left)
-    } else if ident.eq_ignore_ascii_case("right") || ident.eq_ignore_ascii_case("end") {
+    } else if ident.eq_ignore_ascii_case("right") {
         Ok(TextAlign::Right)
     } else if ident.eq_ignore_ascii_case("center") {
         Ok(TextAlign::Center)
     } else if ident.eq_ignore_ascii_case("justify") {
         Ok(TextAlign::Justify)
+    } else {
+        Err(CssParseError)
+    }
+}
+
+/// Parses a CSS `direction` value (`ltr` or `rtl`).
+///
+/// # Errors
+/// Returns [`CssParseError`] on unrecognized keywords.
+pub fn parse_direction(input: &mut Parser<'_, '_>) -> Result<crate::Direction, CssParseError> {
+    let ident = input.expect_ident().map_err(|_| CssParseError)?;
+    if ident.eq_ignore_ascii_case("ltr") {
+        Ok(crate::Direction::Ltr)
+    } else if ident.eq_ignore_ascii_case("rtl") {
+        Ok(crate::Direction::Rtl)
+    } else {
+        Err(CssParseError)
+    }
+}
+
+/// Parses a CSS `unicode-bidi` value.
+///
+/// # Errors
+/// Returns [`CssParseError`] on unrecognized keywords.
+pub fn parse_unicode_bidi(input: &mut Parser<'_, '_>) -> Result<crate::UnicodeBidi, CssParseError> {
+    let ident = input.expect_ident().map_err(|_| CssParseError)?;
+    if ident.eq_ignore_ascii_case("normal") {
+        Ok(crate::UnicodeBidi::Normal)
+    } else if ident.eq_ignore_ascii_case("embed") {
+        Ok(crate::UnicodeBidi::Embed)
+    } else if ident.eq_ignore_ascii_case("isolate") {
+        Ok(crate::UnicodeBidi::Isolate)
+    } else if ident.eq_ignore_ascii_case("bidi-override") {
+        Ok(crate::UnicodeBidi::BidiOverride)
+    } else if ident.eq_ignore_ascii_case("isolate-override") {
+        Ok(crate::UnicodeBidi::IsolateOverride)
+    } else if ident.eq_ignore_ascii_case("plaintext") {
+        Ok(crate::UnicodeBidi::Plaintext)
     } else {
         Err(CssParseError)
     }

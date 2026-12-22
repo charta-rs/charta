@@ -24,6 +24,7 @@ system-fonts = [
 ]
 
 [dependencies]
+base64.workspace = true
 charta-css = { workspace = true, default-features = false }
 charta-dom.workspace = true
 charta-layout = { workspace = true, default-features = false }
@@ -31,9 +32,6 @@ charta-paint = { workspace = true, default-features = false }
 charta-pdf-backend = { workspace = true, default-features = false }
 rayon = { workspace = true, optional = true }
 thiserror.workspace = true
-
-[dev-dependencies]
-base64.workspace = true
 
 [lints]
 workspace = true

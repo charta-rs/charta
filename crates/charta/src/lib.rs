@@ -4,12 +4,16 @@
 
 mod profile;
 
-use std::path::PathBuf;
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
-use charta_css::parser::parse_stylesheet_into;
+use base64::Engine as _;
+use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
+use charta_css::parser::{extract_import_urls, media_query_matches_print, parse_stylesheet_into};
 use charta_css::{PageStyle, StyleTree, Stylesheet, resolve_styles};
-use charta_dom::{Document, DomError};
+use charta_dom::{Document, DomError, StyleSource};
 use charta_layout::{
     DEFAULT_MAX_NESTING_DEPTH, DocumentMetadata, FontContext, LayoutDocument, LayoutError,
     layout_document_profiled_with_options,
@@ -28,7 +32,7 @@ pub use charta_layout::{
     TableHeaderScope, TextDirection,
 };
 pub use charta_pdf_backend::PdfStandard as Conformance;
-pub use charta_pdf_backend::PdfStandard;
+pub use charta_pdf_backend::{AttachmentRelationship, PdfAttachment, PdfDateTime, PdfStandard};
 pub use profile::RenderProfile;
 
 /// Hard resource budgets protecting multi-tenant servers from untrusted input.
@@ -54,17 +58,26 @@ impl Default for ResourceLimits {
 pub struct RenderOptions {
     pub default_page: PageStyle,
     pub limits: ResourceLimits,
-    /// Optional base directory used to resolve relative local `<img src="...">` paths.
-    /// Defaults to `None` (disabling filesystem image loading for untrusted HTML).
+    /// Optional base directory used to resolve relative local `<img src="...">`,
+    /// `<link rel="stylesheet" href="...">`, `@import`, `@font-face`, and `<link rel="attachment">`
+    /// paths. Defaults to `None` (disabling filesystem loading for untrusted HTML).
     pub base_dir: Option<PathBuf>,
-    /// Additional author CSS stylesheets applied after `<style>` elements in the document.
+    /// Additional author CSS stylesheets applied after `<style>` and `<link rel="stylesheet">`
+    /// elements in the document.
     pub extra_stylesheets: Vec<String>,
-    /// Target PDF conformance / accessibility standard (`Standard`, `Tagged`, or `PdfUa1`).
+    /// Target PDF conformance / accessibility / archival standard
+    /// (`Standard`, `Tagged`, `PdfUa1`, `PdfA2b`, or `PdfA3b`).
     pub pdf_standard: PdfStandard,
     /// Emit XMP `/Metadata` stream even when `pdf_standard` is [`PdfStandard::Standard`].
     pub xmp_metadata: bool,
     /// Explicit PDF/XMP metadata overrides (non-empty fields override values extracted from HTML).
     pub metadata: DocumentMetadata,
+    /// Explicit deterministic document creation/modification date (used in PDF/A and XMP;
+    /// falls back to `<meta name="dcterms.created">` / `<meta name="creation-date">` or
+    /// [`PdfDateTime::EPOCH`] under PDF/A when omitted).
+    pub creation_date: Option<PdfDateTime>,
+    /// Embedded file attachments (`/EmbeddedFiles` and PDF/A-3 `/AF`, e.g. Factur-X / `ZUGFeRD` XML).
+    pub attachments: Vec<PdfAttachment>,
 }
 
 /// Top-level error type returned by Charta.
@@ -141,7 +154,8 @@ impl Engine {
         }
     }
 
-    /// Parses an HTML document and resolves all `<style>` rules, inline styles, and `@page` rules.
+    /// Parses an HTML document and resolves all `<style>`, `<link rel="stylesheet">`, `@import`,
+    /// inline styles, and `@page` rules.
     ///
     /// # Errors
     /// Returns [`ChartaError::Dom`] if parsing exceeds `options.limits.max_dom_nodes`.
@@ -151,13 +165,11 @@ impl Engine {
         options: &RenderOptions,
     ) -> Result<(Document, StyleTree), ChartaError> {
         let doc = Document::parse_html_with_max_nodes(html, options.limits.max_dom_nodes)?;
-        let mut stylesheet = Stylesheet::default();
-        for css in doc.style_sheets() {
-            parse_stylesheet_into(&css, &mut stylesheet);
-        }
-        for css in &options.extra_stylesheets {
-            parse_stylesheet_into(css, &mut stylesheet);
-        }
+        let stylesheet = load_document_stylesheets(
+            &doc,
+            options.base_dir.as_deref(),
+            &options.extra_stylesheets,
+        );
         let style_tree = resolve_styles(&doc, &stylesheet, options.default_page);
         Ok((doc, style_tree))
     }
@@ -232,13 +244,11 @@ impl Engine {
         let dom_parse_us = t_dom.elapsed_us();
 
         let t_css_parse = Stopwatch::start();
-        let mut stylesheet = Stylesheet::default();
-        for css in doc.style_sheets() {
-            parse_stylesheet_into(&css, &mut stylesheet);
-        }
-        for css in &options.extra_stylesheets {
-            parse_stylesheet_into(css, &mut stylesheet);
-        }
+        let stylesheet = load_document_stylesheets(
+            &doc,
+            options.base_dir.as_deref(),
+            &options.extra_stylesheets,
+        );
         let css_parse_us = t_css_parse.elapsed_us();
 
         let t_cascade = Stopwatch::start();
@@ -263,11 +273,18 @@ impl Engine {
 
         let t_pdf = Stopwatch::start();
         let merged_meta = merge_document_metadata(&layout.metadata, &options.metadata);
+        let creation_date = options
+            .creation_date
+            .or_else(|| extract_html_creation_date(&doc));
+        let mut attachments = load_html_attachments(&doc, options.base_dir.as_deref());
+        attachments.extend(options.attachments.iter().cloned());
         let metadata = PdfDocumentMetadata {
             title: merged_meta.title.clone().or_else(|| layout.title.clone()),
             document_metadata: merged_meta,
             standard: options.pdf_standard,
             xmp_metadata: options.xmp_metadata,
+            creation_date,
+            attachments,
             struct_tree: layout.struct_tree,
             bookmarks: layout.bookmarks,
             anchors: layout.anchors,
@@ -358,6 +375,308 @@ fn merge_document_metadata(
             .cloned()
             .or_else(|| extracted.creator.clone()),
         text_direction: overrides.text_direction.or(extracted.text_direction),
+    }
+}
+
+/// Defensive maximum size for a single external CSS stylesheet (16 MiB).
+const MAX_STYLESHEET_BYTES: usize = 16 * 1024 * 1024;
+/// Defensive maximum size for a single HTML-declared attachment asset (64 MiB).
+const MAX_ATTACHMENT_BYTES: usize = 64 * 1024 * 1024;
+/// Defensive maximum number of external stylesheets loaded for one document.
+const MAX_EXTERNAL_STYLESHEETS: usize = 256;
+/// Defensive maximum `@import` recursion depth.
+const MAX_IMPORT_DEPTH: usize = 16;
+
+fn load_document_stylesheets(
+    doc: &Document,
+    base_dir: Option<&Path>,
+    extra_stylesheets: &[String],
+) -> Stylesheet {
+    let mut stylesheet = Stylesheet::default();
+    let mut loaded_count = 0usize;
+    let mut active_stack: HashSet<PathBuf> = HashSet::new();
+
+    for source in doc.style_sources() {
+        match source {
+            StyleSource::Inline { css, media } => {
+                if media
+                    .as_deref()
+                    .is_some_and(|m| !media_query_matches_print(m))
+                {
+                    continue;
+                }
+                parse_css_with_imports(
+                    &css,
+                    base_dir,
+                    0,
+                    &mut loaded_count,
+                    &mut active_stack,
+                    &mut stylesheet,
+                );
+            }
+            StyleSource::Link { href, media } => {
+                if media
+                    .as_deref()
+                    .is_some_and(|m| !media_query_matches_print(m))
+                {
+                    continue;
+                }
+                load_external_css_url(
+                    &href,
+                    base_dir,
+                    0,
+                    &mut loaded_count,
+                    &mut active_stack,
+                    &mut stylesheet,
+                );
+            }
+        }
+    }
+
+    for css in extra_stylesheets {
+        parse_css_with_imports(
+            css,
+            base_dir,
+            0,
+            &mut loaded_count,
+            &mut active_stack,
+            &mut stylesheet,
+        );
+    }
+
+    stylesheet
+}
+
+fn parse_css_with_imports(
+    css: &str,
+    current_dir: Option<&Path>,
+    depth: usize,
+    loaded_count: &mut usize,
+    active_stack: &mut HashSet<PathBuf>,
+    stylesheet: &mut Stylesheet,
+) {
+    if depth < MAX_IMPORT_DEPTH {
+        for url in extract_import_urls(css) {
+            load_external_css_url(
+                &url,
+                current_dir,
+                depth + 1,
+                loaded_count,
+                active_stack,
+                stylesheet,
+            );
+        }
+    }
+    parse_stylesheet_into(css, stylesheet);
+}
+
+fn load_external_css_url(
+    raw_url: &str,
+    base_dir: Option<&Path>,
+    depth: usize,
+    loaded_count: &mut usize,
+    active_stack: &mut HashSet<PathBuf>,
+    stylesheet: &mut Stylesheet,
+) {
+    if *loaded_count >= MAX_EXTERNAL_STYLESHEETS || depth > MAX_IMPORT_DEPTH {
+        return;
+    }
+    let url = raw_url.trim();
+    if url.is_empty() {
+        return;
+    }
+
+    if let Some((bytes, _mime)) = decode_data_uri(url, MAX_STYLESHEET_BYTES) {
+        if let Ok(css) = String::from_utf8(bytes) {
+            *loaded_count += 1;
+            parse_css_with_imports(
+                &css,
+                base_dir,
+                depth,
+                loaded_count,
+                active_stack,
+                stylesheet,
+            );
+        }
+        return;
+    }
+
+    let Some((candidate, bytes)) = load_local_asset(url, base_dir, MAX_STYLESHEET_BYTES) else {
+        return;
+    };
+    let canonical = fs::canonicalize(&candidate).unwrap_or_else(|_| candidate.clone());
+    if !active_stack.insert(canonical.clone()) {
+        return;
+    }
+    if let Ok(css) = String::from_utf8(bytes) {
+        *loaded_count += 1;
+        let next_dir = candidate.parent().or(base_dir);
+        parse_css_with_imports(
+            &css,
+            next_dir,
+            depth,
+            loaded_count,
+            active_stack,
+            stylesheet,
+        );
+    }
+    active_stack.remove(&canonical);
+}
+
+fn load_html_attachments(doc: &Document, base_dir: Option<&Path>) -> Vec<PdfAttachment> {
+    let mut out = Vec::new();
+    for link in doc.attachment_links() {
+        let rel = link
+            .relationship
+            .as_deref()
+            .and_then(AttachmentRelationship::parse)
+            .unwrap_or(AttachmentRelationship::Unspecified);
+
+        if let Some((bytes, data_mime)) = decode_data_uri(&link.href, MAX_ATTACHMENT_BYTES) {
+            let filename = link
+                .filename
+                .unwrap_or_else(|| format!("attachment-{}.bin", out.len() + 1));
+            let mut att = PdfAttachment::new(filename, bytes).with_relationship(rel);
+            if let Some(mime) = link.mime_type.or(data_mime) {
+                att = att.with_mime_type(mime);
+            }
+            if let Some(desc) = link.description {
+                att = att.with_description(desc);
+            }
+            out.push(att);
+            continue;
+        }
+
+        if let Some((path, bytes)) = load_local_asset(&link.href, base_dir, MAX_ATTACHMENT_BYTES) {
+            let filename = link.filename.unwrap_or_else(|| {
+                path.file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("attachment.bin")
+                    .to_owned()
+            });
+            let mut att = PdfAttachment::new(filename, bytes).with_relationship(rel);
+            if let Some(mime) = link.mime_type {
+                att = att.with_mime_type(mime);
+            }
+            if let Some(desc) = link.description {
+                att = att.with_description(desc);
+            }
+            out.push(att);
+        }
+    }
+    out
+}
+
+fn extract_html_creation_date(doc: &Document) -> Option<PdfDateTime> {
+    for id in doc.descendants(doc.root()) {
+        let Some(el) = doc.element(id) else {
+            continue;
+        };
+        if el.tag.eq_ignore_ascii_case("meta")
+            && let Some(name) = el.attr("name").map(str::trim)
+            && (name.eq_ignore_ascii_case("dcterms.created")
+                || name.eq_ignore_ascii_case("creation-date")
+                || name.eq_ignore_ascii_case("date"))
+            && let Some(content) = el.attr("content")
+            && let Some(dt) = PdfDateTime::parse_iso8601(content)
+        {
+            return Some(dt);
+        }
+    }
+    None
+}
+
+fn load_local_asset(
+    url: &str,
+    base_dir: Option<&Path>,
+    max_bytes: usize,
+) -> Option<(PathBuf, Vec<u8>)> {
+    let lower = url.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("data:") {
+        return None;
+    }
+
+    let base = base_dir?;
+    let stripped = url.split(['?', '#']).next().unwrap_or(url);
+    let clean = stripped.strip_prefix("file://").unwrap_or(stripped);
+    if clean.is_empty() {
+        return None;
+    }
+    let candidate = if Path::new(clean).is_absolute() {
+        Path::new(clean).to_path_buf()
+    } else {
+        base.join(clean)
+    };
+
+    let metadata = fs::metadata(&candidate).ok()?;
+    if !metadata.is_file() || usize::try_from(metadata.len()).unwrap_or(usize::MAX) > max_bytes {
+        return None;
+    }
+    let bytes = fs::read(&candidate).ok()?;
+    Some((candidate, bytes))
+}
+
+fn decode_data_uri(url: &str, max_bytes: usize) -> Option<(Vec<u8>, Option<String>)> {
+    let rest = url.strip_prefix("data:").or_else(|| {
+        url.get(..5)
+            .filter(|p| p.eq_ignore_ascii_case("data:"))
+            .map(|_| &url[5..])
+    })?;
+    let (meta, payload) = rest.split_once(',')?;
+    let is_base64 = meta
+        .split(';')
+        .any(|part| part.trim().eq_ignore_ascii_case("base64"));
+    let mime = meta
+        .split(';')
+        .next()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("base64"))
+        .map(ToOwned::to_owned);
+
+    let bytes = if is_base64 {
+        let compact: String = payload
+            .chars()
+            .filter(|c| !c.is_ascii_whitespace())
+            .collect();
+        if compact.len() > max_bytes.saturating_mul(2) {
+            return None;
+        }
+        STANDARD
+            .decode(compact.as_bytes())
+            .or_else(|_| STANDARD_NO_PAD.decode(compact.as_bytes()))
+            .ok()?
+    } else {
+        percent_decode(payload)
+    };
+
+    (bytes.len() <= max_bytes).then_some((bytes, mime))
+}
+
+fn percent_decode(input: &str) -> Vec<u8> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    out
+}
+
+const fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
     }
 }
 

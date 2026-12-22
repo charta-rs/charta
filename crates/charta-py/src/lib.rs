@@ -7,7 +7,10 @@
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
-use charta_pdf::{PdfMetadata, PdfStandard, RenderOptions, ResourceLimits};
+use charta_pdf::{
+    AttachmentRelationship, PdfAttachment, PdfDateTime, PdfMetadata, PdfStandard, RenderOptions,
+    ResourceLimits,
+};
 use pyo3::create_exception;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
@@ -37,9 +40,101 @@ fn parse_pdf_standard(raw: Option<&str>) -> PyResult<PdfStandard> {
         {
             Ok(PdfStandard::PdfUa1)
         }
+        Some(s)
+            if s.eq_ignore_ascii_case("pdf/a-2b")
+                || s.eq_ignore_ascii_case("pdf-a-2b")
+                || s.eq_ignore_ascii_case("pdfa2b")
+                || s.eq_ignore_ascii_case("a2b") =>
+        {
+            Ok(PdfStandard::PdfA2b)
+        }
+        Some(s)
+            if s.eq_ignore_ascii_case("pdf/a-3b")
+                || s.eq_ignore_ascii_case("pdf-a-3b")
+                || s.eq_ignore_ascii_case("pdfa3b")
+                || s.eq_ignore_ascii_case("a3b") =>
+        {
+            Ok(PdfStandard::PdfA3b)
+        }
         Some(other) => Err(PyValueError::new_err(format!(
-            "unsupported pdf_standard {other:?}; expected 'standard', 'tagged', or 'pdf/ua-1'"
+            "unsupported pdf_standard {other:?}; expected 'standard', 'tagged', 'pdf/ua-1', 'pdf/a-2b', or 'pdf/a-3b'"
         ))),
+    }
+}
+
+/// An embedded file attachment for PDF 1.7 / PDF/A-3b (including Factur-X / ZUGFeRD XML).
+#[pyclass(name = "Attachment", frozen, from_py_object)]
+#[derive(Clone)]
+struct PyAttachment {
+    inner: PdfAttachment,
+}
+
+#[pymethods]
+impl PyAttachment {
+    #[new]
+    #[pyo3(signature = (filename, data, *, mime_type = None, description = None, relationship = None, modification_date = None))]
+    fn new(
+        filename: String,
+        data: &[u8],
+        mime_type: Option<String>,
+        description: Option<String>,
+        relationship: Option<String>,
+        modification_date: Option<String>,
+    ) -> PyResult<Self> {
+        let rel = match relationship.as_deref() {
+            None | Some("") => AttachmentRelationship::Unspecified,
+            Some(r) => AttachmentRelationship::parse(r).ok_or_else(|| {
+                PyValueError::new_err(format!(
+                    "unsupported attachment relationship {r:?}; expected 'source', 'data', 'alternative', 'supplement', or 'unspecified'"
+                ))
+            })?,
+        };
+        let mod_date = match modification_date.as_deref() {
+            None | Some("") => None,
+            Some(raw) => Some(PdfDateTime::parse_iso8601(raw).ok_or_else(|| {
+                PyValueError::new_err(format!("invalid ISO 8601 modification_date {raw:?}"))
+            })?),
+        };
+        let mut att = PdfAttachment::new(filename, data.to_vec()).with_relationship(rel);
+        if let Some(m) = mime_type {
+            att = att.with_mime_type(m);
+        }
+        if let Some(d) = description {
+            att = att.with_description(d);
+        }
+        if let Some(dt) = mod_date {
+            att = att.with_modification_date(dt);
+        }
+        Ok(Self { inner: att })
+    }
+
+    #[staticmethod]
+    fn factur_x(xml: &[u8]) -> Self {
+        Self {
+            inner: PdfAttachment::factur_x(xml.to_vec()),
+        }
+    }
+
+    #[staticmethod]
+    fn zugferd(xml: &[u8]) -> Self {
+        Self {
+            inner: PdfAttachment::zugferd(xml.to_vec()),
+        }
+    }
+
+    #[getter]
+    fn filename(&self) -> &str {
+        &self.inner.filename
+    }
+
+    #[getter]
+    fn mime_type(&self) -> Option<&str> {
+        self.inner.mime_type.as_deref()
+    }
+
+    #[getter]
+    fn description(&self) -> Option<&str> {
+        self.inner.description.as_deref()
     }
 }
 
@@ -56,8 +151,16 @@ fn build_options(
     language: Option<String>,
     author: Option<String>,
     description: Option<String>,
+    creation_date: Option<String>,
+    attachments: Option<Vec<PyAttachment>>,
 ) -> PyResult<RenderOptions> {
     let standard = parse_pdf_standard(pdf_standard.as_deref())?;
+    let parsed_date = match creation_date.as_deref() {
+        None | Some("") => None,
+        Some(raw) => Some(PdfDateTime::parse_iso8601(raw).ok_or_else(|| {
+            PyValueError::new_err(format!("invalid ISO 8601 creation_date {raw:?}"))
+        })?),
+    };
     let mut metadata = PdfMetadata::default();
     metadata.title = title;
     metadata.language = language;
@@ -75,6 +178,12 @@ fn build_options(
         extra_stylesheets: stylesheets.unwrap_or_default(),
         pdf_standard: standard,
         metadata,
+        creation_date: parsed_date,
+        attachments: attachments
+            .unwrap_or_default()
+            .into_iter()
+            .map(|a| a.inner)
+            .collect(),
         ..RenderOptions::default()
     })
 }
@@ -210,7 +319,7 @@ impl PyEngine {
     }
 
     /// Renders an HTML string into deterministic PDF bytes with the GIL released.
-    #[pyo3(signature = (html, *, base_dir = None, stylesheets = None, max_dom_nodes = None, max_pages = None, max_nesting_depth = None, pdf_standard = None, title = None, language = None, author = None, description = None))]
+    #[pyo3(signature = (html, *, base_dir = None, stylesheets = None, max_dom_nodes = None, max_pages = None, max_nesting_depth = None, pdf_standard = None, title = None, language = None, author = None, description = None, creation_date = None, attachments = None))]
     #[allow(clippy::too_many_arguments)]
     fn render<'py>(
         &self,
@@ -226,6 +335,8 @@ impl PyEngine {
         language: Option<String>,
         author: Option<String>,
         description: Option<String>,
+        creation_date: Option<String>,
+        attachments: Option<Vec<PyAttachment>>,
     ) -> PyResult<Bound<'py, PyBytes>> {
         let opts = build_options(
             self.default_limits,
@@ -239,6 +350,8 @@ impl PyEngine {
             language,
             author,
             description,
+            creation_date,
+            attachments,
         )?;
         let engine = Arc::clone(&self.inner);
         let pdf = py
@@ -248,7 +361,7 @@ impl PyEngine {
     }
 
     /// Renders an HTML string and returns `(pdf_bytes, RenderProfile)` with the GIL released.
-    #[pyo3(signature = (html, *, base_dir = None, stylesheets = None, max_dom_nodes = None, max_pages = None, max_nesting_depth = None, pdf_standard = None, title = None, language = None, author = None, description = None))]
+    #[pyo3(signature = (html, *, base_dir = None, stylesheets = None, max_dom_nodes = None, max_pages = None, max_nesting_depth = None, pdf_standard = None, title = None, language = None, author = None, description = None, creation_date = None, attachments = None))]
     #[allow(clippy::too_many_arguments)]
     fn render_profiled<'py>(
         &self,
@@ -264,6 +377,8 @@ impl PyEngine {
         language: Option<String>,
         author: Option<String>,
         description: Option<String>,
+        creation_date: Option<String>,
+        attachments: Option<Vec<PyAttachment>>,
     ) -> PyResult<(Bound<'py, PyBytes>, PyRenderProfile)> {
         let opts = build_options(
             self.default_limits,
@@ -277,6 +392,8 @@ impl PyEngine {
             language,
             author,
             description,
+            creation_date,
+            attachments,
         )?;
         let engine = Arc::clone(&self.inner);
         let (pdf, profile) = py
@@ -286,7 +403,7 @@ impl PyEngine {
     }
 
     /// Renders a batch of HTML strings in parallel across Rayon threads with the GIL released.
-    #[pyo3(signature = (htmls, *, base_dir = None, stylesheets = None, max_dom_nodes = None, max_pages = None, max_nesting_depth = None, pdf_standard = None, title = None, language = None, author = None, description = None))]
+    #[pyo3(signature = (htmls, *, base_dir = None, stylesheets = None, max_dom_nodes = None, max_pages = None, max_nesting_depth = None, pdf_standard = None, title = None, language = None, author = None, description = None, creation_date = None, attachments = None))]
     #[allow(clippy::too_many_arguments)]
     fn render_batch<'py>(
         &self,
@@ -302,6 +419,8 @@ impl PyEngine {
         language: Option<String>,
         author: Option<String>,
         description: Option<String>,
+        creation_date: Option<String>,
+        attachments: Option<Vec<PyAttachment>>,
     ) -> PyResult<Vec<Bound<'py, PyBytes>>> {
         let opts = build_options(
             self.default_limits,
@@ -315,6 +434,8 @@ impl PyEngine {
             language,
             author,
             description,
+            creation_date,
+            attachments,
         )?;
         let engine = Arc::clone(&self.inner);
         let results = py.detach(move || engine.render_batch(&htmls, &opts));
@@ -329,7 +450,7 @@ impl PyEngine {
 
 /// One-shot helper using the shared process-wide Charta engine.
 #[pyfunction]
-#[pyo3(signature = (html, *, base_dir = None, stylesheets = None, max_dom_nodes = None, max_pages = None, max_nesting_depth = None, pdf_standard = None, title = None, language = None, author = None, description = None))]
+#[pyo3(signature = (html, *, base_dir = None, stylesheets = None, max_dom_nodes = None, max_pages = None, max_nesting_depth = None, pdf_standard = None, title = None, language = None, author = None, description = None, creation_date = None, attachments = None))]
 #[allow(clippy::too_many_arguments)]
 fn render<'py>(
     py: Python<'py>,
@@ -344,6 +465,8 @@ fn render<'py>(
     language: Option<String>,
     author: Option<String>,
     description: Option<String>,
+    creation_date: Option<String>,
+    attachments: Option<Vec<PyAttachment>>,
 ) -> PyResult<Bound<'py, PyBytes>> {
     let opts = build_options(
         ResourceLimits::default(),
@@ -357,6 +480,8 @@ fn render<'py>(
         language,
         author,
         description,
+        creation_date,
+        attachments,
     )?;
     let pdf = py
         .detach(move || default_engine().render_html_with(html, &opts))
@@ -366,7 +491,7 @@ fn render<'py>(
 
 /// One-shot profiled helper using the shared process-wide Charta engine.
 #[pyfunction]
-#[pyo3(signature = (html, *, base_dir = None, stylesheets = None, max_dom_nodes = None, max_pages = None, max_nesting_depth = None, pdf_standard = None, title = None, language = None, author = None, description = None))]
+#[pyo3(signature = (html, *, base_dir = None, stylesheets = None, max_dom_nodes = None, max_pages = None, max_nesting_depth = None, pdf_standard = None, title = None, language = None, author = None, description = None, creation_date = None, attachments = None))]
 #[allow(clippy::too_many_arguments)]
 fn render_profiled<'py>(
     py: Python<'py>,
@@ -381,6 +506,8 @@ fn render_profiled<'py>(
     language: Option<String>,
     author: Option<String>,
     description: Option<String>,
+    creation_date: Option<String>,
+    attachments: Option<Vec<PyAttachment>>,
 ) -> PyResult<(Bound<'py, PyBytes>, PyRenderProfile)> {
     let opts = build_options(
         ResourceLimits::default(),
@@ -394,6 +521,8 @@ fn render_profiled<'py>(
         language,
         author,
         description,
+        creation_date,
+        attachments,
     )?;
     let (pdf, profile) = py
         .detach(move || default_engine().render_html_profiled(html, &opts))
@@ -403,7 +532,7 @@ fn render_profiled<'py>(
 
 /// Parallel batch helper using the shared process-wide Charta engine.
 #[pyfunction]
-#[pyo3(signature = (htmls, *, base_dir = None, stylesheets = None, max_dom_nodes = None, max_pages = None, max_nesting_depth = None, pdf_standard = None, title = None, language = None, author = None, description = None))]
+#[pyo3(signature = (htmls, *, base_dir = None, stylesheets = None, max_dom_nodes = None, max_pages = None, max_nesting_depth = None, pdf_standard = None, title = None, language = None, author = None, description = None, creation_date = None, attachments = None))]
 #[allow(clippy::too_many_arguments)]
 fn render_batch<'py>(
     py: Python<'py>,
@@ -418,6 +547,8 @@ fn render_batch<'py>(
     language: Option<String>,
     author: Option<String>,
     description: Option<String>,
+    creation_date: Option<String>,
+    attachments: Option<Vec<PyAttachment>>,
 ) -> PyResult<Vec<Bound<'py, PyBytes>>> {
     let opts = build_options(
         ResourceLimits::default(),
@@ -431,6 +562,8 @@ fn render_batch<'py>(
         language,
         author,
         description,
+        creation_date,
+        attachments,
     )?;
     let results = py.detach(move || default_engine().render_batch(&htmls, &opts));
     let mut out = Vec::with_capacity(results.len());
@@ -444,6 +577,7 @@ fn render_batch<'py>(
 #[pymodule]
 fn _charta(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("ChartaError", m.py().get_type::<PyChartaError>())?;
+    m.add_class::<PyAttachment>()?;
     m.add_class::<PyEngine>()?;
     m.add_class::<PyRenderProfile>()?;
     m.add_function(wrap_pyfunction!(render, m)?)?;

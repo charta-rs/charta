@@ -1,8 +1,8 @@
-//! Replaced media elements (`<img>` PNG/JPEG/SVG and inline `<svg>`).
+//! Replaced media elements (`<img>` PNG/JPEG/WebP/SVG and inline `<svg>`).
 //!
 //! Handles data URI decoding (`data:image/png;base64,...`, `data:image/jpeg;base64,...`,
-//! `data:image/svg+xml,...`), opt-in local filesystem resolution via `base_dir`,
-//! intrinsic dimension extraction via `imagesize` / SVG attributes, CSS replaced
+//! `data:image/webp;base64,...`, `data:image/svg+xml,...`), opt-in local filesystem resolution
+//! via `base_dir`, intrinsic dimension extraction via `imagesize` / SVG attributes, CSS replaced
 //! sizing with aspect ratio preservation, and `object-fit` placement.
 
 use std::fs;
@@ -30,6 +30,8 @@ pub enum ImageSource {
     Png(Arc<Vec<u8>>),
     /// Raw JPEG file bytes.
     Jpeg(Arc<Vec<u8>>),
+    /// Raw WebP file bytes (VP8 / VP8L / VP8X).
+    Webp(Arc<Vec<u8>>),
     /// Standalone UTF-8 SVG XML document bytes.
     Svg(Arc<Vec<u8>>),
 }
@@ -289,6 +291,14 @@ fn classify_and_measure_image(bytes: Vec<u8>, hint_svg: bool) -> Option<(ImageSo
         let w = Pt::from_px((size.width as f32).max(1.0));
         let h = Pt::from_px((size.height as f32).max(1.0));
         return Some((ImageSource::Jpeg(Arc::new(bytes)), w, h));
+    }
+
+    // WebP magic signature (`RIFF....WEBP`)
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        let size = imagesize::blob_size(&bytes).ok()?;
+        let w = Pt::from_px((size.width as f32).max(1.0));
+        let h = Pt::from_px((size.height as f32).max(1.0));
+        return Some((ImageSource::Webp(Arc::new(bytes)), w, h));
     }
 
     // SVG text detection

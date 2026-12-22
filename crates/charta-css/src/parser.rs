@@ -17,16 +17,16 @@ use crate::values::{
     parse_border_collapse, parse_border_radius, parse_border_shorthand, parse_border_spacing,
     parse_border_style, parse_border_width, parse_box_shorthand, parse_box_sizing,
     parse_break_rule, parse_caption_side, parse_clear_mode, parse_color, parse_content_value,
-    parse_counter_ops, parse_display, parse_flex_direction, parse_flex_flow, parse_flex_shorthand,
-    parse_flex_wrap, parse_float_mode, parse_font_family, parse_font_size, parse_font_style,
-    parse_font_weight, parse_gap, parse_gap_single, parse_grid_auto_flow, parse_grid_auto_tracks,
-    parse_grid_line_placement, parse_grid_line_shorthand, parse_grid_template_tracks, parse_i32,
-    parse_justify_content, parse_justify_items, parse_justify_self, parse_length,
-    parse_letter_spacing, parse_line_height, parse_margin_box_shorthand, parse_margin_length,
-    parse_non_negative_f32, parse_object_fit, parse_page_property, parse_page_size, parse_position,
-    parse_positive_u16, parse_size_length, parse_size_length_or_none, parse_string_set,
-    parse_table_layout, parse_text_align, parse_text_transform, parse_vertical_align,
-    parse_z_index,
+    parse_counter_ops, parse_direction, parse_display, parse_flex_direction, parse_flex_flow,
+    parse_flex_shorthand, parse_flex_wrap, parse_float_mode, parse_font_family, parse_font_size,
+    parse_font_style, parse_font_weight, parse_gap, parse_gap_single, parse_grid_auto_flow,
+    parse_grid_auto_tracks, parse_grid_line_placement, parse_grid_line_shorthand,
+    parse_grid_template_tracks, parse_i32, parse_justify_content, parse_justify_items,
+    parse_justify_self, parse_length, parse_letter_spacing, parse_line_height,
+    parse_margin_box_shorthand, parse_margin_length, parse_non_negative_f32, parse_object_fit,
+    parse_page_property, parse_page_size, parse_position, parse_positive_u16, parse_size_length,
+    parse_size_length_or_none, parse_string_set, parse_table_layout, parse_text_align,
+    parse_text_transform, parse_unicode_bidi, parse_vertical_align, parse_z_index,
 };
 use crate::vars::{consume_raw_value_with_important, parser_contains_var};
 use crate::visual::{
@@ -43,10 +43,10 @@ use crate::visual::{
 };
 use crate::{
     AlignContent, AlignItems, AlignSelf, BookmarkLevel, BookmarkState, BorderCollapse, BorderStyle,
-    BoxSizing, BreakRule, CaptionSide, ClearMode, ContentItem, ContentValue, Display,
+    BoxSizing, BreakRule, CaptionSide, ClearMode, ContentItem, ContentValue, Direction, Display,
     FlexDirection, FlexWrap, FloatMode, FontStyle, GridAutoFlow, GridLinePlacement, JustifyContent,
     JustifyItems, JustifySelf, MarginBoxKind, ObjectFit, PageSize, Position, StringSetEntry,
-    TableLayout, TextAlign, TextTransform, VerticalAlign, ZIndex,
+    TableLayout, TextAlign, TextTransform, UnicodeBidi, VerticalAlign, ZIndex,
 };
 
 /// One `src` entry inside an `@font-face` rule.
@@ -204,6 +204,8 @@ pub enum Property {
     FontStyle(FontStyle),
     LineHeight(LineHeightValue),
     LetterSpacing(Length),
+    Direction(Direction),
+    UnicodeBidi(UnicodeBidi),
     TextAlign(TextAlign),
     TextTransform(TextTransform),
     TextDecoration(RawTextDecoration),
@@ -225,16 +227,26 @@ pub enum Property {
     MarginRight(MarginLength),
     MarginBottom(MarginLength),
     MarginLeft(MarginLength),
+    MarginInlineStart(MarginLength),
+    MarginInlineEnd(MarginLength),
+    MarginBlockStart(MarginLength),
+    MarginBlockEnd(MarginLength),
     Padding(BoxLengths),
     PaddingTop(Length),
     PaddingRight(Length),
     PaddingBottom(Length),
     PaddingLeft(Length),
+    PaddingInlineStart(Length),
+    PaddingInlineEnd(Length),
+    PaddingBlockStart(Length),
+    PaddingBlockEnd(Length),
     Border(BorderShorthand),
     BorderTop(BorderShorthand),
     BorderRight(BorderShorthand),
     BorderBottom(BorderShorthand),
     BorderLeft(BorderShorthand),
+    BorderInlineStart(BorderShorthand),
+    BorderInlineEnd(BorderShorthand),
     BorderWidth(BoxLengths),
     BorderTopWidth(Length),
     BorderRightWidth(Length),
@@ -535,6 +547,106 @@ fn parse_page_prelude(input: &mut Parser<'_, '_>) -> Result<Vec<PageSelector>, (
         input.expect_comma().map_err(|_| ())?;
     }
     Ok(selectors)
+}
+
+/// Evaluates an HTML `media="..."` attribute or CSS `@media` query string against Charta's
+/// `print` output medium.
+///
+/// An empty or whitespace-only media list matches `print` (equivalent to `all`).
+#[must_use]
+pub fn media_query_matches_print(media: &str) -> bool {
+    let trimmed = media.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let mut input = ParserInput::new(trimmed);
+    let mut parser = Parser::new(&mut input);
+    parse_media_matches_print(&mut parser)
+}
+
+/// Extracts active CSS `@import "..." [media];` / `@import url("...") [media];` URLs from a
+/// stylesheet whose optional media query matches `print`, in source order.
+///
+/// Per CSS Cascading & Inheritance, `@import` rules are recognized at the start of a stylesheet
+/// (preceded only by `@charset` or `@layer` statements).
+#[must_use]
+pub fn extract_import_urls(css: &str) -> Vec<String> {
+    let mut input = ParserInput::new(css);
+    let mut parser = Parser::new(&mut input);
+    let mut urls = Vec::new();
+    let mut rule_parser = ImportScanParser;
+    for item in StyleSheetParser::new(&mut parser, &mut rule_parser) {
+        match item {
+            Ok(Some(url)) => urls.push(url),
+            Ok(None) => {}
+            Err(_) => break,
+        }
+    }
+    urls
+}
+
+struct ImportScanParser;
+
+impl<'i> QualifiedRuleParser<'i> for ImportScanParser {
+    type Prelude = ();
+    type QualifiedRule = Option<String>;
+    type Error = ();
+
+    fn parse_prelude<'t>(
+        &mut self,
+        input: &mut Parser<'i, 't>,
+    ) -> Result<Self::Prelude, ParseError<'i, Self::Error>> {
+        // First non-@import qualified rule ends the leading @import section per CSS spec.
+        Err(input.new_custom_error(()))
+    }
+}
+
+impl<'i> AtRuleParser<'i> for ImportScanParser {
+    type Prelude = Option<String>;
+    type AtRule = Option<String>;
+    type Error = ();
+
+    fn parse_prelude<'t>(
+        &mut self,
+        name: CowRcStr<'i>,
+        input: &mut Parser<'i, 't>,
+    ) -> Result<Self::Prelude, ParseError<'i, Self::Error>> {
+        if name.eq_ignore_ascii_case("charset") {
+            while input.next().is_ok() {}
+            return Ok(None);
+        }
+        if !name.eq_ignore_ascii_case("import") {
+            return Err(input.new_custom_error(()));
+        }
+        input.skip_whitespace();
+        let url = match input.next() {
+            Ok(Token::QuotedString(s) | Token::UnquotedUrl(s)) => s.to_string(),
+            Ok(Token::Function(fn_name)) if fn_name.eq_ignore_ascii_case("url") => input
+                .parse_nested_block(|nested| {
+                    nested.skip_whitespace();
+                    let s = nested
+                        .expect_string_cloned()
+                        .map_err(|_| nested.new_custom_error(()))?;
+                    nested.skip_whitespace();
+                    Ok(s.to_string())
+                })?,
+            _ => return Ok(None),
+        };
+        let matches = parse_media_matches_print(input);
+        if matches && !url.trim().is_empty() {
+            Ok(Some(url))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn rule_without_block(
+        &mut self,
+        prelude: Self::Prelude,
+        _start: &ParserState,
+    ) -> Result<Self::AtRule, ()> {
+        Ok(prelude)
+    }
 }
 
 fn parse_media_matches_print(input: &mut Parser<'_, '_>) -> bool {
@@ -1031,6 +1143,8 @@ pub(crate) fn parse_property(
         "font-style" => parse_font_style(input).map(Property::FontStyle),
         "line-height" => parse_line_height(input).map(Property::LineHeight),
         "letter-spacing" => parse_letter_spacing(input).map(Property::LetterSpacing),
+        "direction" => parse_direction(input).map(Property::Direction),
+        "unicode-bidi" => parse_unicode_bidi(input).map(Property::UnicodeBidi),
         "text-align" => parse_text_align(input).map(Property::TextAlign),
         "text-transform" => parse_text_transform(input).map(Property::TextTransform),
         "text-decoration" => parse_text_decoration_shorthand(input).map(Property::TextDecoration),
@@ -1058,16 +1172,26 @@ pub(crate) fn parse_property(
         "margin-right" => parse_margin_length(input).map(Property::MarginRight),
         "margin-bottom" => parse_margin_length(input).map(Property::MarginBottom),
         "margin-left" => parse_margin_length(input).map(Property::MarginLeft),
+        "margin-inline-start" => parse_margin_length(input).map(Property::MarginInlineStart),
+        "margin-inline-end" => parse_margin_length(input).map(Property::MarginInlineEnd),
+        "margin-block-start" => parse_margin_length(input).map(Property::MarginBlockStart),
+        "margin-block-end" => parse_margin_length(input).map(Property::MarginBlockEnd),
         "padding" => parse_box_shorthand(input, false).map(Property::Padding),
         "padding-top" => parse_length(input).map(Property::PaddingTop),
         "padding-right" => parse_length(input).map(Property::PaddingRight),
         "padding-bottom" => parse_length(input).map(Property::PaddingBottom),
         "padding-left" => parse_length(input).map(Property::PaddingLeft),
+        "padding-inline-start" => parse_length(input).map(Property::PaddingInlineStart),
+        "padding-inline-end" => parse_length(input).map(Property::PaddingInlineEnd),
+        "padding-block-start" => parse_length(input).map(Property::PaddingBlockStart),
+        "padding-block-end" => parse_length(input).map(Property::PaddingBlockEnd),
         "border" => parse_border_shorthand(input).map(Property::Border),
         "border-top" => parse_border_shorthand(input).map(Property::BorderTop),
         "border-right" => parse_border_shorthand(input).map(Property::BorderRight),
         "border-bottom" => parse_border_shorthand(input).map(Property::BorderBottom),
         "border-left" => parse_border_shorthand(input).map(Property::BorderLeft),
+        "border-inline-start" => parse_border_shorthand(input).map(Property::BorderInlineStart),
+        "border-inline-end" => parse_border_shorthand(input).map(Property::BorderInlineEnd),
         "border-width" => parse_box_shorthand(input, false).map(Property::BorderWidth),
         "border-top-width" => parse_border_width(input).map(Property::BorderTopWidth),
         "border-right-width" => parse_border_width(input).map(Property::BorderRightWidth),

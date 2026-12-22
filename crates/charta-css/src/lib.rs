@@ -549,10 +549,32 @@ pub enum FontStyle {
     Oblique,
 }
 
+/// CSS `direction` writing/inline directionality.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Direction {
+    #[default]
+    Ltr,
+    Rtl,
+}
+
+/// CSS `unicode-bidi` algorithm override/isolation mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UnicodeBidi {
+    #[default]
+    Normal,
+    Embed,
+    Isolate,
+    BidiOverride,
+    IsolateOverride,
+    Plaintext,
+}
+
 /// CSS `text-align` value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TextAlign {
     #[default]
+    Start,
+    End,
     Left,
     Right,
     Center,
@@ -1050,6 +1072,10 @@ pub struct ComputedStyle {
     pub font_style: FontStyle,
     pub line_height: f32,
     pub letter_spacing: Pt,
+    pub direction: Direction,
+    pub unicode_bidi: UnicodeBidi,
+    pub dir_auto: bool,
+    pub lang: Option<Arc<str>>,
     pub text_align: TextAlign,
     pub text_transform: TextTransform,
     pub text_decoration: TextDecoration,
@@ -1121,6 +1147,7 @@ pub struct ComputedStyle {
 }
 
 impl Default for ComputedStyle {
+    #[allow(clippy::too_many_lines)]
     fn default() -> Self {
         Self {
             display: Display::Block,
@@ -1151,7 +1178,11 @@ impl Default for ComputedStyle {
             font_style: FontStyle::Normal,
             line_height: 1.4,
             letter_spacing: Pt::ZERO,
-            text_align: TextAlign::Left,
+            direction: Direction::Ltr,
+            unicode_bidi: UnicodeBidi::Normal,
+            dir_auto: false,
+            lang: None,
+            text_align: TextAlign::Start,
             text_transform: TextTransform::None,
             text_decoration: TextDecoration::default(),
             white_space: WhiteSpace::Normal,

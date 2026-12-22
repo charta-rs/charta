@@ -8,8 +8,25 @@ use std::time::Instant;
 
 fn print_usage() {
     eprintln!(
-        "Usage: charta <input.html> [-o <output.pdf>] [--tagged | --pdf-ua] [--xmp] [--title <T>] [--lang <L>] [--author <A>] [--description <D>] [--profile] [--flamegraph <out.svg>] [--folded <out.folded>] [--runs <N>] [-V | --version]"
+        "Usage: charta <input.html> [-o <output.pdf>] [--tagged | --pdf-ua | --pdf-a2b | --pdf-a3b] [--xmp] [--title <T>] [--lang <L>] [--author <A>] [--description <D>] [--creation-date <ISO8601>] [--attach <FILE>] [--attach-factur-x <XML>] [--profile] [--flamegraph <out.svg>] [--folded <out.folded>] [--runs <N>] [-V | --version]"
     );
+}
+
+fn infer_attachment_mime(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("xml") => "text/xml",
+        Some("json") => "application/json",
+        Some("csv") => "text/csv",
+        Some("txt") => "text/plain",
+        Some("html" | "htm") => "text/html",
+        Some("pdf") => "application/pdf",
+        _ => "application/octet-stream",
+    }
 }
 
 #[allow(clippy::too_many_lines)]
@@ -33,6 +50,8 @@ fn main() -> ExitCode {
     let mut pdf_standard = charta_pdf::PdfStandard::Standard;
     let mut xmp_metadata = false;
     let mut meta_overrides = charta_pdf::PdfMetadata::default();
+    let mut creation_date: Option<charta_pdf::PdfDateTime> = None;
+    let mut attachments: Vec<charta_pdf::PdfAttachment> = Vec::new();
 
     let mut i = 0;
     while i < args.len() {
@@ -48,6 +67,12 @@ fn main() -> ExitCode {
             }
             "--pdf-ua" | "--pdf-ua-1" => {
                 pdf_standard = charta_pdf::PdfStandard::PdfUa1;
+            }
+            "--pdf-a2b" | "--pdf-a-2b" => {
+                pdf_standard = charta_pdf::PdfStandard::PdfA2b;
+            }
+            "--pdf-a3b" | "--pdf-a-3b" => {
+                pdf_standard = charta_pdf::PdfStandard::PdfA3b;
             }
             "--xmp" => {
                 xmp_metadata = true;
@@ -74,6 +99,66 @@ fn main() -> ExitCode {
                 i += 1;
                 if i < args.len() {
                     meta_overrides.description = Some(args[i].clone());
+                }
+            }
+            "--creation-date" => {
+                i += 1;
+                if i < args.len() {
+                    if let Some(dt) = charta_pdf::PdfDateTime::parse_iso8601(&args[i]) {
+                        creation_date = Some(dt);
+                    } else {
+                        eprintln!("error: invalid ISO 8601 --creation-date: {}", args[i]);
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+            "--attach" => {
+                i += 1;
+                if i < args.len() {
+                    let path = PathBuf::from(&args[i]);
+                    let bytes = match fs::read(&path) {
+                        Ok(b) => b,
+                        Err(err) => {
+                            eprintln!("error: failed to read attachment {}: {err}", path.display());
+                            return ExitCode::FAILURE;
+                        }
+                    };
+                    let filename = path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("attachment.bin")
+                        .to_owned();
+                    let mime = infer_attachment_mime(&path);
+                    let rel = if filename.eq_ignore_ascii_case("factur-x.xml")
+                        || filename.eq_ignore_ascii_case("zugferd-invoice.xml")
+                    {
+                        charta_pdf::AttachmentRelationship::Alternative
+                    } else {
+                        charta_pdf::AttachmentRelationship::Data
+                    };
+                    attachments.push(
+                        charta_pdf::PdfAttachment::new(filename.clone(), bytes)
+                            .with_mime_type(mime)
+                            .with_description(format!("Embedded attachment: {filename}"))
+                            .with_relationship(rel),
+                    );
+                }
+            }
+            "--attach-factur-x" | "--attach-zugferd" => {
+                i += 1;
+                if i < args.len() {
+                    let path = PathBuf::from(&args[i]);
+                    let bytes = match fs::read(&path) {
+                        Ok(b) => b,
+                        Err(err) => {
+                            eprintln!(
+                                "error: failed to read Factur-X XML {}: {err}",
+                                path.display()
+                            );
+                            return ExitCode::FAILURE;
+                        }
+                    };
+                    attachments.push(charta_pdf::PdfAttachment::factur_x(bytes));
                 }
             }
             "--profile" => {
@@ -132,6 +217,8 @@ fn main() -> ExitCode {
         pdf_standard,
         xmp_metadata,
         metadata: meta_overrides,
+        creation_date,
+        attachments,
         ..charta_pdf::RenderOptions::default()
     };
 

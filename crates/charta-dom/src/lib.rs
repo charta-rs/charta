@@ -104,6 +104,25 @@ pub enum NodeData {
     },
 }
 
+/// A stylesheet reference discovered in HTML document order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StyleSource {
+    /// Inline `<style>` element CSS text with optional `media` attribute.
+    Inline { css: String, media: Option<String> },
+    /// External `<link rel="stylesheet" href="...">` reference with optional `media` attribute.
+    Link { href: String, media: Option<String> },
+}
+
+/// An embedded file attachment declared via `<link rel="attachment" href="...">`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttachmentLink {
+    pub href: String,
+    pub mime_type: Option<String>,
+    pub description: Option<String>,
+    pub relationship: Option<String>,
+    pub filename: Option<String>,
+}
+
 /// A single node stored inside the flat arena.
 ///
 /// Children are stored as an intrusive doubly-linked list via [`NodeId`]s,
@@ -429,6 +448,108 @@ impl Document {
             }
         }
         sheets
+    }
+
+    /// Extracts all `<style>` elements and active `<link rel="stylesheet" href="...">` references
+    /// in exact HTML document order.
+    ///
+    /// Follows HTML link-type rules: `rel` is matched as an ASCII case-insensitive whitespace-separated
+    /// token list containing `"stylesheet"` and excluding `"alternate"` (alternate stylesheets are
+    /// inactive by default).
+    #[must_use]
+    pub fn style_sources(&self) -> Vec<StyleSource> {
+        let mut sources = Vec::new();
+        for id in self.descendants(self.root()) {
+            let Some(el) = self.element(id) else {
+                continue;
+            };
+            if el.tag.eq_ignore_ascii_case("style") {
+                let css = self.text_content(id);
+                if !css.trim().is_empty() {
+                    let media = el
+                        .attr("media")
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned);
+                    sources.push(StyleSource::Inline { css, media });
+                }
+            } else if el.tag.eq_ignore_ascii_case("link")
+                && let Some(rel) = el.attr("rel")
+            {
+                let mut is_stylesheet = false;
+                let mut is_alternate = false;
+                for token in rel.split_ascii_whitespace() {
+                    if token.eq_ignore_ascii_case("stylesheet") {
+                        is_stylesheet = true;
+                    } else if token.eq_ignore_ascii_case("alternate") {
+                        is_alternate = true;
+                    }
+                }
+                if is_stylesheet
+                    && !is_alternate
+                    && let Some(href) = el.attr("href").map(str::trim).filter(|s| !s.is_empty())
+                {
+                    let media = el
+                        .attr("media")
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned);
+                    sources.push(StyleSource::Link {
+                        href: href.to_owned(),
+                        media,
+                    });
+                }
+            }
+        }
+        sources
+    }
+
+    /// Extracts all `<link rel="attachment" href="...">` elements in document order.
+    ///
+    /// Supports optional `type` (MIME type), `title` (human-readable description),
+    /// `download` (embedded filename override), and `data-relationship` (PDF `/AFRelationship`
+    /// such as `source`, `data`, `alternative`, `supplement`, or `unspecified`).
+    #[must_use]
+    pub fn attachment_links(&self) -> Vec<AttachmentLink> {
+        let mut links = Vec::new();
+        for id in self.descendants(self.root()) {
+            let Some(el) = self.element(id) else {
+                continue;
+            };
+            if el.tag.eq_ignore_ascii_case("link")
+                && let Some(rel) = el.attr("rel")
+                && rel
+                    .split_ascii_whitespace()
+                    .any(|t| t.eq_ignore_ascii_case("attachment"))
+                && let Some(href) = el.attr("href").map(str::trim).filter(|s| !s.is_empty())
+            {
+                links.push(AttachmentLink {
+                    href: href.to_owned(),
+                    mime_type: el
+                        .attr("type")
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned),
+                    description: el
+                        .attr("title")
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned),
+                    relationship: el
+                        .attr("data-relationship")
+                        .or_else(|| el.attr("relationship"))
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned),
+                    filename: el
+                        .attr("download")
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned),
+                });
+            }
+        }
+        links
     }
 
     /// Serializes an inline `<svg>` element subtree into standalone XML bytes suitable for

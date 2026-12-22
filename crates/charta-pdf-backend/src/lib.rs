@@ -19,12 +19,17 @@ use charta_paint::{DrawCommand, PageDisplayList};
 use krilla::action::LinkAction;
 use krilla::annotation::{Annotation, LinkAnnotation as KrillaLinkAnnotation, Target};
 use krilla::color::rgb;
-use krilla::configure::{Accessibility, Configuration, ConfigurationBuilder, ValidationError};
+use krilla::configure::{
+    Accessibility, Archival, Configuration, ConfigurationBuilder, ValidationError,
+};
 use krilla::destination::{NamedDestination, XyzDestination};
+use krilla::embed::{AssociationKind, EmbedError, EmbeddedFile, MimeType};
 use krilla::error::KrillaError;
 use krilla::geom::{Path, PathBuilder, Point, Rect as KrillaRect, Size as KrillaSize, Transform};
 use krilla::image::Image as KrillaImage;
-use krilla::metadata::{Metadata, TextDirection as KrillaTextDirection};
+use krilla::metadata::{
+    DateTime as KrillaDateTime, Metadata, TextDirection as KrillaTextDirection,
+};
 use krilla::num::NormalizedF32;
 use krilla::outline::{Outline, OutlineNode};
 use krilla::page::PageSettings;
@@ -43,7 +48,7 @@ use krilla::{Data, Document, SerializeSettings};
 use krilla_svg::{SurfaceExt, SvgSettings};
 use thiserror::Error;
 
-/// Target PDF conformance / accessibility profile.
+/// Target PDF conformance / accessibility / archival profile.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PdfStandard {
     /// Standard untagged PDF 1.7 (default; fastest and smallest output).
@@ -57,6 +62,14 @@ pub enum PdfStandard {
     /// `/Outlines`, `/Lang`, and rejects non-compliant documents (e.g., missing `<title>` or
     /// missing `alt` text on non-decorative figures).
     PdfUa1,
+    /// Strict PDF/A-2b (ISO 19005-2 Level B) archival conformance validated by `krilla`'s
+    /// `Archival::A2_B` validator: embeds sRGB `OutputIntent`, `pdfaid:part=2` / `conformance=B`
+    /// XMP metadata, creation date, disables image interpolation, and forbids embedded files.
+    PdfA2b,
+    /// Strict PDF/A-3b (ISO 19005-3 Level B) archival conformance validated by `krilla`'s
+    /// `Archival::A3_B` validator: everything in PDF/A-2b plus Associated File (`/AF`,
+    /// `/AFRelationship`) embedded attachments (e.g., Factur-X / `ZUGFeRD` electronic invoices).
+    PdfA3b,
 }
 
 impl PdfStandard {
@@ -65,19 +78,400 @@ impl PdfStandard {
     pub const fn enables_tagging(self) -> bool {
         matches!(self, Self::Tagged | Self::PdfUa1)
     }
+
+    /// Returns `true` for PDF/A archival profiles (`PdfA2b` or `PdfA3b`).
+    #[must_use]
+    pub const fn is_pdf_a(self) -> bool {
+        matches!(self, Self::PdfA2b | Self::PdfA3b)
+    }
+
+    /// Returns `true` when XMP `/Metadata` emission is required by this profile.
+    #[must_use]
+    pub const fn requires_xmp(self) -> bool {
+        self.enables_tagging() || self.is_pdf_a()
+    }
+}
+
+/// Deterministic PDF/XMP timestamp (no system clock dependency; identical across native and `wasm32`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PdfDateTime {
+    pub year: u16,
+    pub month: Option<u8>,
+    pub day: Option<u8>,
+    pub hour: Option<u8>,
+    pub minute: Option<u8>,
+    pub second: Option<u8>,
+    pub utc_offset_hour: Option<i8>,
+    pub utc_offset_minute: u8,
+}
+
+impl PdfDateTime {
+    /// Deterministic Unix epoch (`1970-01-01T00:00:00Z`) used as the fallback creation/modification
+    /// timestamp for PDF/A when no explicit timestamp is provided, preserving byte-for-byte
+    /// cross-platform determinism (`x86_64` == `wasm32`).
+    pub const EPOCH: Self = Self::utc(1970, 1, 1, 0, 0, 0);
+
+    /// Creates a minimal [`PdfDateTime`] with only the year specified.
+    #[must_use]
+    pub const fn new(year: u16) -> Self {
+        Self {
+            year,
+            month: None,
+            day: None,
+            hour: None,
+            minute: None,
+            second: None,
+            utc_offset_hour: None,
+            utc_offset_minute: 0,
+        }
+    }
+
+    /// Creates a full UTC [`PdfDateTime`].
+    #[must_use]
+    pub const fn utc(year: u16, month: u8, day: u8, hour: u8, minute: u8, second: u8) -> Self {
+        Self {
+            year,
+            month: Some(month),
+            day: Some(day),
+            hour: Some(hour),
+            minute: Some(minute),
+            second: Some(second),
+            utc_offset_hour: Some(0),
+            utc_offset_minute: 0,
+        }
+    }
+
+    /// Sets the month (`1..=12`).
+    #[must_use]
+    pub const fn month(mut self, month: u8) -> Self {
+        self.month = Some(month);
+        self
+    }
+
+    /// Sets the day of month (`1..=31`).
+    #[must_use]
+    pub const fn day(mut self, day: u8) -> Self {
+        self.day = Some(day);
+        self
+    }
+
+    /// Sets the hour (`0..=23`).
+    #[must_use]
+    pub const fn hour(mut self, hour: u8) -> Self {
+        self.hour = Some(hour);
+        self
+    }
+
+    /// Sets the minute (`0..=59`).
+    #[must_use]
+    pub const fn minute(mut self, minute: u8) -> Self {
+        self.minute = Some(minute);
+        self
+    }
+
+    /// Sets the second (`0..=59`).
+    #[must_use]
+    pub const fn second(mut self, second: u8) -> Self {
+        self.second = Some(second);
+        self
+    }
+
+    /// Sets the signed UTC hour offset (`-23..=23`).
+    #[must_use]
+    pub const fn utc_offset_hour(mut self, offset_hour: i8) -> Self {
+        self.utc_offset_hour = Some(offset_hour);
+        self
+    }
+
+    /// Sets the UTC minute offset (`0..=59`).
+    #[must_use]
+    pub const fn utc_offset_minute(mut self, offset_minute: u8) -> Self {
+        self.utc_offset_minute = offset_minute;
+        self
+    }
+
+    /// Parses an ISO 8601 / RFC 3339 date-time string such as `"2026-12-22"`,
+    /// `"2026-12-22T10:30:00Z"`, or `"2026-12-22T10:30:00+02:00"`.
+    #[must_use]
+    pub fn parse_iso8601(raw: &str) -> Option<Self> {
+        let s = raw.trim();
+        if s.len() < 4 {
+            return None;
+        }
+        let year = s.get(0..4)?.parse::<u16>().ok()?;
+        let mut dt = Self::new(year);
+        let rest = &s[4..];
+        if rest.is_empty() {
+            return Some(dt);
+        }
+        let rest = rest.strip_prefix('-')?;
+        let month = rest.get(0..2)?.parse::<u8>().ok()?;
+        if !(1..=12).contains(&month) {
+            return None;
+        }
+        dt.month = Some(month);
+        let rest = &rest[2..];
+        if rest.is_empty() {
+            return Some(dt);
+        }
+        let rest = rest.strip_prefix('-')?;
+        let day = rest.get(0..2)?.parse::<u8>().ok()?;
+        if !(1..=31).contains(&day) {
+            return None;
+        }
+        dt.day = Some(day);
+        let rest = &rest[2..];
+        if rest.is_empty() {
+            return Some(dt);
+        }
+        let rest = rest
+            .strip_prefix('T')
+            .or_else(|| rest.strip_prefix('t'))
+            .or_else(|| rest.strip_prefix(' '))?;
+        let hour = rest.get(0..2)?.parse::<u8>().ok()?;
+        if hour > 23 {
+            return None;
+        }
+        dt.hour = Some(hour);
+        let rest = rest.get(2..)?.strip_prefix(':')?;
+        let minute = rest.get(0..2)?.parse::<u8>().ok()?;
+        if minute > 59 {
+            return None;
+        }
+        dt.minute = Some(minute);
+        let mut rest = &rest[2..];
+        if let Some(after_colon) = rest.strip_prefix(':') {
+            let second = after_colon.get(0..2)?.parse::<u8>().ok()?;
+            if second > 59 {
+                return None;
+            }
+            dt.second = Some(second);
+            rest = &after_colon[2..];
+            // Skip optional fractional seconds (`.123456`).
+            if let Some(after_dot) = rest.strip_prefix('.') {
+                let digits = after_dot.bytes().take_while(u8::is_ascii_digit).count();
+                rest = &after_dot[digits..];
+            }
+        }
+        if rest.is_empty() {
+            return Some(dt);
+        }
+        if rest.eq_ignore_ascii_case("z") {
+            dt.utc_offset_hour = Some(0);
+            dt.utc_offset_minute = 0;
+            return Some(dt);
+        }
+        let (sign, tz_rest) = if let Some(r) = rest.strip_prefix('+') {
+            (1_i8, r)
+        } else {
+            let r = rest.strip_prefix('-')?;
+            (-1_i8, r)
+        };
+        let tz_h = tz_rest.get(0..2)?.parse::<i8>().ok()?;
+        if tz_h > 23 {
+            return None;
+        }
+        let tz_after_h = &tz_rest[2..];
+        let tz_m = if tz_after_h.is_empty() {
+            0
+        } else {
+            let m_str = tz_after_h.strip_prefix(':').unwrap_or(tz_after_h);
+            if m_str.len() != 2 {
+                return None;
+            }
+            let m = m_str.parse::<u8>().ok()?;
+            if m > 59 {
+                return None;
+            }
+            m
+        };
+        dt.utc_offset_hour = Some(sign * tz_h);
+        dt.utc_offset_minute = tz_m;
+        Some(dt)
+    }
+
+    fn to_krilla(self) -> KrillaDateTime {
+        let mut dt = KrillaDateTime::new(self.year);
+        if let Some(m) = self.month {
+            dt = dt.month(m);
+        }
+        if let Some(d) = self.day {
+            dt = dt.day(d);
+        }
+        if let Some(h) = self.hour {
+            dt = dt.hour(h);
+        }
+        if let Some(m) = self.minute {
+            dt = dt.minute(m);
+        }
+        if let Some(s) = self.second {
+            dt = dt.second(s);
+        }
+        if let Some(oh) = self.utc_offset_hour
+            && (oh != 0 || self.utc_offset_minute != 0)
+        {
+            dt = dt.utc_offset_hour(oh);
+            dt = dt.utc_offset_minute(self.utc_offset_minute);
+        }
+        dt
+    }
+}
+
+/// PDF Associated File relationship (`/AFRelationship`) describing how an embedded
+/// attachment relates to the enclosing PDF document (PDF/A-3 and PDF 2.0).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum AttachmentRelationship {
+    /// The PDF document was created from this source file.
+    Source,
+    /// Machine-readable data used to derive the visual presentation (e.g., Factur-X Minimum/BasicWL).
+    Data,
+    /// An alternative representation of this document (e.g., Factur-X / `ZUGFeRD` EN 16931 / Extended XML).
+    Alternative,
+    /// Additional supplemental resource accompanying the document.
+    Supplement,
+    /// No explicit relationship specified.
+    #[default]
+    Unspecified,
+}
+
+impl AttachmentRelationship {
+    /// Parses a case-insensitive relationship name (`source`, `data`, `alternative`, `supplement`, `unspecified`).
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        let s = raw.trim();
+        if s.eq_ignore_ascii_case("source") {
+            Some(Self::Source)
+        } else if s.eq_ignore_ascii_case("data") {
+            Some(Self::Data)
+        } else if s.eq_ignore_ascii_case("alternative") {
+            Some(Self::Alternative)
+        } else if s.eq_ignore_ascii_case("supplement") {
+            Some(Self::Supplement)
+        } else if s.eq_ignore_ascii_case("unspecified") {
+            Some(Self::Unspecified)
+        } else {
+            None
+        }
+    }
+
+    const fn to_krilla(self) -> AssociationKind {
+        match self {
+            Self::Source => AssociationKind::Source,
+            Self::Data => AssociationKind::Data,
+            Self::Alternative => AssociationKind::Alternative,
+            Self::Supplement => AssociationKind::Supplement,
+            Self::Unspecified => AssociationKind::Unspecified,
+        }
+    }
+}
+
+/// A file embedded inside the PDF document (`/EmbeddedFiles` and PDF/A-3 `/AF`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PdfAttachment {
+    /// Embedded filename displayed in PDF viewers (e.g., `"factur-x.xml"`).
+    pub filename: String,
+    /// Raw file payload bytes.
+    pub data: Vec<u8>,
+    /// MIME media type (e.g., `"text/xml"`, `"application/json"`). Required for PDF/A-3b.
+    pub mime_type: Option<String>,
+    /// Human-readable description of the attachment. Required for PDF/A-3b and PDF/UA-1.
+    pub description: Option<String>,
+    /// Associated File relationship (`/AFRelationship`) emitted in PDF/A-3b and PDF 2.0.
+    pub relationship: AttachmentRelationship,
+    /// Optional modification date. Under PDF/A-3b, defaults to the document creation date (or `PdfDateTime::EPOCH`) when `None`.
+    pub modification_date: Option<PdfDateTime>,
+    /// Optional explicit stream compression toggle (`None` = automatic).
+    pub compress: Option<bool>,
+}
+
+impl PdfAttachment {
+    /// Creates a new embedded file attachment with the given filename and payload bytes.
+    #[must_use]
+    pub fn new(filename: impl Into<String>, data: impl Into<Vec<u8>>) -> Self {
+        Self {
+            filename: filename.into(),
+            data: data.into(),
+            mime_type: None,
+            description: None,
+            relationship: AttachmentRelationship::Unspecified,
+            modification_date: None,
+            compress: None,
+        }
+    }
+
+    /// Creates a Factur-X / `ZUGFeRD` 2.x electronic invoice XML attachment (`factur-x.xml`,
+    /// MIME `text/xml`, `/AFRelationship /Alternative`).
+    #[must_use]
+    pub fn factur_x(xml: impl Into<Vec<u8>>) -> Self {
+        Self {
+            filename: String::from("factur-x.xml"),
+            data: xml.into(),
+            mime_type: Some(String::from("text/xml")),
+            description: Some(String::from("Factur-X / ZUGFeRD electronic invoice XML")),
+            relationship: AttachmentRelationship::Alternative,
+            modification_date: None,
+            compress: None,
+        }
+    }
+
+    /// Creates a `ZUGFeRD` 2.x electronic invoice XML attachment (alias for [`Self::factur_x`]).
+    #[must_use]
+    pub fn zugferd(xml: impl Into<Vec<u8>>) -> Self {
+        Self::factur_x(xml)
+    }
+
+    /// Sets the MIME type (e.g., `"text/xml"`, `"text/csv"`, `"application/json"`).
+    #[must_use]
+    pub fn with_mime_type(mut self, mime_type: impl Into<String>) -> Self {
+        self.mime_type = Some(mime_type.into());
+        self
+    }
+
+    /// Sets the human-readable description.
+    #[must_use]
+    pub fn with_description(mut self, description: impl Into<String>) -> Self {
+        self.description = Some(description.into());
+        self
+    }
+
+    /// Sets the PDF Associated File relationship (`/AFRelationship`).
+    #[must_use]
+    pub const fn with_relationship(mut self, relationship: AttachmentRelationship) -> Self {
+        self.relationship = relationship;
+        self
+    }
+
+    /// Sets an explicit modification timestamp.
+    #[must_use]
+    pub const fn with_modification_date(mut self, date: PdfDateTime) -> Self {
+        self.modification_date = Some(date);
+        self
+    }
+
+    /// Overrides whether the embedded file stream should be Flate-compressed.
+    #[must_use]
+    pub const fn with_compress(mut self, compress: bool) -> Self {
+        self.compress = Some(compress);
+        self
+    }
 }
 
 /// Document-level PDF metadata, accessibility structure tree, bookmarks (outline),
-/// and named anchor destinations.
+/// named anchor destinations, and embedded file attachments.
 #[derive(Debug, Clone, Default)]
 pub struct PdfDocumentMetadata {
     pub title: Option<String>,
     /// Rich PDF & XMP metadata extracted from HTML `<head>`/`<html>` (plus optional overrides).
     pub document_metadata: DocumentMetadata,
-    /// Target PDF conformance / accessibility standard.
+    /// Target PDF conformance / accessibility / archival standard.
     pub standard: PdfStandard,
     /// Explicitly emit XMP `/Metadata` stream even in [`PdfStandard::Standard`] mode.
     pub xmp_metadata: bool,
+    /// Explicit deterministic document creation/modification timestamp (required for PDF/A;
+    /// falls back to [`PdfDateTime::EPOCH`] when `None` under PDF/A profiles).
+    pub creation_date: Option<PdfDateTime>,
+    /// Embedded file attachments (`/EmbeddedFiles` and PDF/A-3 `/AF`).
+    pub attachments: Vec<PdfAttachment>,
     /// Logical PDF structure tree built during layout (used when `standard.enables_tagging()`).
     pub struct_tree: StructTree,
     pub bookmarks: Vec<BookmarkItem>,
@@ -102,7 +496,7 @@ pub enum PdfError {
     },
     #[error("failed to load embedded font (id={font_id}, index={index})")]
     FontLoadFailed { font_id: u64, index: u32 },
-    #[error("PDF/UA validation failed: {}", .0.join("; "))]
+    #[error("PDF conformance validation failed: {}", .0.join("; "))]
     Validation(Vec<String>),
     #[error("PDF serialization failed: {0}")]
     Serialization(String),
@@ -172,11 +566,23 @@ pub fn emit_pdf_with_metadata(
     }
 
     let tagging_enabled = metadata.standard.enables_tagging();
-    let emit_xmp = tagging_enabled || metadata.xmp_metadata;
+    let emit_xmp = metadata.standard.requires_xmp() || metadata.xmp_metadata;
+    let interpolate_images = !metadata.standard.is_pdf_a();
+    let effective_creation_date = metadata
+        .creation_date
+        .or_else(|| metadata.standard.is_pdf_a().then_some(PdfDateTime::EPOCH));
     let configuration = match metadata.standard {
         PdfStandard::Standard | PdfStandard::Tagged => Configuration::default(),
         PdfStandard::PdfUa1 => ConfigurationBuilder::new()
             .with_accessibility_validator(Accessibility::UA1)
+            .finish()
+            .map_err(|err| PdfError::Serialization(format!("{err:?}")))?,
+        PdfStandard::PdfA2b => ConfigurationBuilder::new()
+            .with_archival_validator(Archival::A2_B)
+            .finish()
+            .map_err(|err| PdfError::Serialization(format!("{err:?}")))?,
+        PdfStandard::PdfA3b => ConfigurationBuilder::new()
+            .with_archival_validator(Archival::A3_B)
             .finish()
             .map_err(|err| PdfError::Serialization(format!("{err:?}")))?,
     };
@@ -190,7 +596,7 @@ pub fn emit_pdf_with_metadata(
     };
 
     let mut document = Document::new_with(settings);
-    if let Some(krilla_meta) = build_krilla_metadata(metadata, emit_xmp) {
+    if let Some(krilla_meta) = build_krilla_metadata(metadata, emit_xmp, effective_creation_date) {
         document.set_metadata(krilla_meta);
     }
 
@@ -679,16 +1085,26 @@ pub fn emit_pdf_with_metadata(
 
                     match source {
                         ImageSource::Png(bytes) => {
-                            if let Ok(image) =
-                                KrillaImage::from_png(Data::from(Arc::clone(bytes)), true)
-                            {
+                            if let Ok(image) = KrillaImage::from_png(
+                                Data::from(Arc::clone(bytes)),
+                                interpolate_images,
+                            ) {
                                 surface.draw_image(image, size);
                             }
                         }
                         ImageSource::Jpeg(bytes) => {
-                            if let Ok(image) =
-                                KrillaImage::from_jpeg(Data::from(Arc::clone(bytes)), true)
-                            {
+                            if let Ok(image) = KrillaImage::from_jpeg(
+                                Data::from(Arc::clone(bytes)),
+                                interpolate_images,
+                            ) {
+                                surface.draw_image(image, size);
+                            }
+                        }
+                        ImageSource::Webp(bytes) => {
+                            if let Ok(image) = KrillaImage::from_webp(
+                                Data::from(Arc::clone(bytes)),
+                                interpolate_images,
+                            ) {
                                 surface.draw_image(image, size);
                             }
                         }
@@ -874,10 +1290,64 @@ pub fn emit_pdf_with_metadata(
         document.set_tag_tree(tag_tree);
     }
 
+    // Embed file attachments (`/EmbeddedFiles` and PDF/A-3 `/AF`).
+    for att in &metadata.attachments {
+        let filename = att.filename.trim();
+        if filename.is_empty() {
+            return Err(PdfError::Validation(vec![String::from(
+                "embedded file attachment has an empty filename",
+            )]));
+        }
+        let mime_type = match att
+            .mime_type
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(raw) => match MimeType::new(raw) {
+                Some(parsed) => Some(parsed),
+                None => {
+                    return Err(PdfError::Validation(vec![format!(
+                        "invalid MIME type {raw:?} for attachment {filename:?}"
+                    )]));
+                }
+            },
+            None => None,
+        };
+        let modification_date = att
+            .modification_date
+            .or(effective_creation_date)
+            .map(PdfDateTime::to_krilla);
+        let embedded = EmbeddedFile {
+            path: filename.to_owned(),
+            mime_type,
+            description: att
+                .description
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned),
+            association_kind: att.relationship.to_krilla(),
+            data: Data::from(att.data.clone()),
+            modification_date,
+            compress: att.compress,
+            location: None,
+        };
+        if document.embed_file(embedded).is_none() {
+            return Err(PdfError::Validation(vec![format!(
+                "duplicate embedded file attachment filename {filename:?}"
+            )]));
+        }
+    }
+
     document.finish().map_err(map_krilla_error)
 }
 
-fn build_krilla_metadata(metadata: &PdfDocumentMetadata, emit_xmp: bool) -> Option<Metadata> {
+fn build_krilla_metadata(
+    metadata: &PdfDocumentMetadata,
+    emit_xmp: bool,
+    creation_date: Option<PdfDateTime>,
+) -> Option<Metadata> {
     let doc = &metadata.document_metadata;
     let title = doc
         .title
@@ -891,6 +1361,7 @@ fn build_krilla_metadata(metadata: &PdfDocumentMetadata, emit_xmp: bool) -> Opti
         || doc.language.is_some()
         || doc.creator.is_some()
         || doc.text_direction.is_some()
+        || creation_date.is_some()
         || emit_xmp;
 
     if !has_any {
@@ -923,6 +1394,9 @@ fn build_krilla_metadata(metadata: &PdfDocumentMetadata, emit_xmp: bool) -> Opti
         meta = meta.creator(creator.clone());
     } else if emit_xmp {
         meta = meta.creator(String::from("Charta"));
+    }
+    if let Some(date) = creation_date {
+        meta = meta.creation_date(date.to_krilla());
     }
     if let Some(dir) = doc.text_direction {
         meta = meta.text_direction(match dir {
@@ -977,6 +1451,24 @@ fn format_validation_error(err: &ValidationError) -> String {
         }
         ValidationError::RestrictedLicense(_) => {
             String::from("font license forbids embedding for universal accessibility")
+        }
+        ValidationError::MissingDocumentDate => {
+            String::from("document is missing a creation date (required by PDF/A)")
+        }
+        ValidationError::ImageInterpolation(_) => {
+            String::from("image interpolation is forbidden by PDF/A")
+        }
+        ValidationError::EmbeddedFile(EmbedError::Existence, _) => String::from(
+            "embedded file attachments are forbidden by the selected PDF standard (use PDF/A-3b)",
+        ),
+        ValidationError::EmbeddedFile(EmbedError::MissingDate, _) => {
+            String::from("embedded file attachment is missing a modification date")
+        }
+        ValidationError::EmbeddedFile(EmbedError::MissingDescription, _) => {
+            String::from("embedded file attachment is missing a human-readable description")
+        }
+        ValidationError::EmbeddedFile(EmbedError::MissingMimeType, _) => {
+            String::from("embedded file attachment is missing a MIME type")
         }
         other => format!("{other:?}"),
     }

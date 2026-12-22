@@ -2225,7 +2225,12 @@ impl<'a> Paginator<'a> {
         }
 
         if let Some(marker) = &block.list_marker {
-            self.place_outside_list_marker(marker, content_x);
+            self.place_outside_list_marker(
+                marker,
+                content_x,
+                content_width,
+                block.style.direction == charta_css::Direction::Rtl,
+            );
         }
 
         if block.is_hr {
@@ -2410,7 +2415,13 @@ impl<'a> Paginator<'a> {
         Ok(())
     }
 
-    fn place_outside_list_marker(&mut self, marker: &ListMarker, content_x: Pt) {
+    fn place_outside_list_marker(
+        &mut self,
+        marker: &ListMarker,
+        content_x: Pt,
+        content_width: Pt,
+        is_rtl: bool,
+    ) {
         let (_, origin_y) = self.content_origin();
         let top_y = Pt(origin_y.raw() + self.cursor_y.raw());
         match marker {
@@ -2424,6 +2435,7 @@ impl<'a> Paginator<'a> {
                 }
                 let mut marker_style = (**style).clone();
                 marker_style.text_indent = charta_css::TextIndent::default();
+                marker_style.text_align = charta_css::TextAlign::Left;
                 let item = InlineItem::Text {
                     text: text.clone(),
                     style: marker_style.clone(),
@@ -2445,7 +2457,11 @@ impl<'a> Paginator<'a> {
                 if let Some(first_line) = lines.into_iter().next() {
                     let advance: f32 = first_line.runs.iter().map(|r| r.advance.raw()).sum();
                     let gap = (style.font_size.raw() * 0.45).max(3.5);
-                    let marker_x = Pt(content_x.raw() - gap - advance);
+                    let marker_x = if is_rtl {
+                        Pt(content_x.raw() + content_width.raw() + gap)
+                    } else {
+                        Pt(content_x.raw() - gap - advance)
+                    };
                     let tag = struct_node.map_or(
                         FragmentTag::Artifact(ArtifactKind::Layout),
                         FragmentTag::Struct,
@@ -2472,7 +2488,11 @@ impl<'a> Paginator<'a> {
                 tag,
             } => {
                 let gap = 4.0_f32;
-                let marker_x = Pt(content_x.raw() - gap - width.raw());
+                let marker_x = if is_rtl {
+                    Pt(content_x.raw() + content_width.raw() + gap)
+                } else {
+                    Pt(content_x.raw() - gap - width.raw())
+                };
                 self.current_page_mut().fragments.push(Fragment {
                     rect: Rect {
                         x: marker_x,
@@ -3740,7 +3760,14 @@ pub(crate) fn layout_tree(
             limit: max_nesting_depth,
         });
     }
-    let metadata = extract_document_metadata(doc);
+    let mut metadata = extract_document_metadata(doc);
+    if metadata.text_direction.is_none()
+        && doc
+            .body()
+            .is_some_and(|b| style_tree.get(b).direction == charta_css::Direction::Rtl)
+    {
+        metadata.text_direction = Some(crate::TextDirection::RightToLeft);
+    }
     let title = metadata.title.clone();
 
     let (struct_tree, tag_map) = if enable_tagging {

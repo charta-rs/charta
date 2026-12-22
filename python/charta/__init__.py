@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import IO, Iterable, Union, overload
 
 from ._charta import (
+    Attachment,
     ChartaError,
     Engine,
     RenderProfile,
@@ -24,6 +25,7 @@ from ._charta import (
 )
 
 __all__ = [
+    "Attachment",
     "CSS",
     "ChartaError",
     "Engine",
@@ -160,6 +162,8 @@ class HTML:
         language: str | None = None,
         author: str | None = None,
         description: str | None = None,
+        creation_date: str | None = None,
+        attachments: Iterable[Attachment] | None = None,
     ) -> bytes: ...
 
     @overload
@@ -177,6 +181,8 @@ class HTML:
         language: str | None = None,
         author: str | None = None,
         description: str | None = None,
+        creation_date: str | None = None,
+        attachments: Iterable[Attachment] | None = None,
     ) -> None: ...
 
     def write_pdf(
@@ -193,9 +199,12 @@ class HTML:
         language: str | None = None,
         author: str | None = None,
         description: str | None = None,
+        creation_date: str | None = None,
+        attachments: Iterable[Attachment] | None = None,
     ) -> bytes | None:
         """Render the HTML document to PDF bytes, a file path, or a binary file-like object."""
         extra_css = _normalize_stylesheets(stylesheets)
+        att_list = list(attachments) if attachments is not None else None
         if engine is not None:
             pdf_bytes = engine.render(
                 self.html,
@@ -209,6 +218,8 @@ class HTML:
                 language=language,
                 author=author,
                 description=description,
+                creation_date=creation_date,
+                attachments=att_list,
             )
         else:
             pdf_bytes = render(
@@ -223,6 +234,8 @@ class HTML:
                 language=language,
                 author=author,
                 description=description,
+                creation_date=creation_date,
+                attachments=att_list,
             )
 
         if target is None:
@@ -246,9 +259,12 @@ class HTML:
         language: str | None = None,
         author: str | None = None,
         description: str | None = None,
+        creation_date: str | None = None,
+        attachments: Iterable[Attachment] | None = None,
     ) -> tuple[bytes, RenderProfile]:
         """Render the HTML document and return ``(pdf_bytes, RenderProfile)``."""
         extra_css = _normalize_stylesheets(stylesheets)
+        att_list = list(attachments) if attachments is not None else None
         if engine is not None:
             return engine.render_profiled(
                 self.html,
@@ -262,6 +278,8 @@ class HTML:
                 language=language,
                 author=author,
                 description=description,
+                creation_date=creation_date,
+                attachments=att_list,
             )
         return render_profiled(
             self.html,
@@ -275,4 +293,6 @@ class HTML:
             language=language,
             author=author,
             description=description,
+            creation_date=creation_date,
+            attachments=att_list,
         )

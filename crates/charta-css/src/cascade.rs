@@ -28,8 +28,8 @@ use crate::visual::{
 };
 use crate::{
     BorderSide, BorderStyle, Borders, CalcSize, Color, ComputedStyle, ContentValue, CornerRadii,
-    Display, Edges, FloatMode, GridTrackBreadth, GridTrackEntry, GridTrackSize, InsetValue,
-    MarginBoxKind, PageStyle, Pt, SizeValue,
+    Direction, Display, Edges, FloatMode, GridTrackBreadth, GridTrackEntry, GridTrackSize,
+    InsetValue, MarginBoxKind, PageStyle, Pt, SizeValue, UnicodeBidi,
 };
 
 /// Minimal built-in User-Agent stylesheet providing print-sane HTML defaults.
@@ -38,7 +38,7 @@ head, style, script, title, meta, link, template { display: none; }
 html, body, div, p, h1, h2, h3, h4, h5, h6, ul, ol, blockquote, pre, hr,
 section, article, header, footer, main, nav, aside, figure, figcaption { display: block; }
 li { display: list-item; }
-ul, ol { margin: 6pt 0; padding-left: 24pt; }
+ul, ol { margin: 6pt 0; padding-inline-start: 24pt; }
 ul { list-style-type: disc; }
 ul ul { list-style-type: circle; }
 ul ul ul { list-style-type: square; }
@@ -53,7 +53,7 @@ col { display: table-column; }
 colgroup { display: table-column-group; }
 caption { display: table-caption; text-align: center; }
 img, svg { display: inline-block; }
-span, a, strong, b, em, i, small, code, br, u, s, del, ins, sub, sup, label { display: inline; }
+span, a, strong, b, em, i, small, code, br, u, s, del, ins, sub, sup, label, bdi, bdo { display: inline; }
 body { margin: 0; font-size: 12pt; line-height: 1.4; }
 a { color: #1d4ed8; }
 u, ins { text-decoration: underline; }
@@ -334,6 +334,7 @@ pub fn resolve_styles(
         match &doc.get(node_id).data {
             NodeData::Element(el) => {
                 let mut computed = inherit_from(parent_idx.map_or(&default_root, |p| &styles[p]));
+                apply_html_bidi_and_lang_hints(el, &mut computed);
                 let node_vars = if let Some(matched) = &matched_all[node_id.index()] {
                     apply_declarations(
                         &mut computed,
@@ -917,6 +918,48 @@ fn apply_page_deferred_vars(
     }
 }
 
+fn apply_html_bidi_and_lang_hints(el: &charta_dom::ElementData, computed: &mut ComputedStyle) {
+    if let Some(lang) = el
+        .attr("lang")
+        .or_else(|| el.attr("xml:lang"))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        computed.lang = Some(Arc::from(lang));
+    }
+
+    let is_isolate_tag = el.tag.eq_ignore_ascii_case("bdi");
+    let is_override_tag = el.tag.eq_ignore_ascii_case("bdo");
+
+    if is_isolate_tag {
+        computed.unicode_bidi = UnicodeBidi::Isolate;
+        computed.dir_auto = true;
+    } else if is_override_tag {
+        computed.unicode_bidi = UnicodeBidi::BidiOverride;
+    }
+
+    if let Some(dir) = el.attr("dir").map(str::trim) {
+        if dir.eq_ignore_ascii_case("rtl") {
+            computed.direction = Direction::Rtl;
+            computed.dir_auto = false;
+            if !is_override_tag {
+                computed.unicode_bidi = UnicodeBidi::Isolate;
+            }
+        } else if dir.eq_ignore_ascii_case("ltr") {
+            computed.direction = Direction::Ltr;
+            computed.dir_auto = false;
+            if !is_override_tag {
+                computed.unicode_bidi = UnicodeBidi::Isolate;
+            }
+        } else if dir.eq_ignore_ascii_case("auto") {
+            computed.dir_auto = true;
+            if !is_override_tag {
+                computed.unicode_bidi = UnicodeBidi::Isolate;
+            }
+        }
+    }
+}
+
 /// Creates a fresh [`ComputedStyle`] copying inherited properties from `parent`
 /// and resetting non-inherited properties to their CSS initial values.
 fn inherit_from(parent: &ComputedStyle) -> ComputedStyle {
@@ -929,6 +972,8 @@ fn inherit_from(parent: &ComputedStyle) -> ComputedStyle {
         font_style: parent.font_style,
         line_height: parent.line_height,
         letter_spacing: parent.letter_spacing,
+        direction: parent.direction,
+        lang: parent.lang.clone(),
         text_align: parent.text_align,
         text_transform: parent.text_transform,
         white_space: parent.white_space,
@@ -1257,7 +1302,9 @@ fn apply_declarations(
         }
     };
 
-    // Pass 1: resolve `font-size` and `color` first so `em` and `currentColor` resolve accurately.
+    // Pass 1: resolve `font-size`, `color`, and `direction` first so `em`, `currentColor`,
+    // and logical inline properties (`margin-inline-start`, `padding-inline-start`, etc.)
+    // resolve accurately.
     iter_props(&mut |prop| match prop {
         Property::FontSize(val) => {
             computed.font_size = match val {
@@ -1271,12 +1318,17 @@ fn apply_declarations(
         Property::Color(ColorValue::Color(c)) => {
             computed.color = *c;
         }
+        Property::Direction(d) => {
+            computed.direction = *d;
+            computed.dir_auto = false;
+        }
         _ => {}
     });
 
     let em = computed.font_size;
     let rem = root_font_size;
     let current_color = computed.color;
+    let is_rtl = computed.direction == Direction::Rtl;
     let mut pending_borders = PendingBorders::default();
 
     // Pass 2: apply all remaining properties in cascade order.
@@ -1292,8 +1344,15 @@ fn apply_declarations(
         Property::AspectRatio(ar) => computed.aspect_ratio = *ar,
         Property::Color(_)
         | Property::FontSize(_)
+        | Property::Direction(_)
         | Property::Custom { .. }
         | Property::DeferredVar { .. } => {}
+        Property::UnicodeBidi(ub) => {
+            computed.unicode_bidi = *ub;
+            if *ub == UnicodeBidi::Plaintext {
+                computed.dir_auto = true;
+            }
+        }
         Property::BackgroundColor(c) => {
             computed.background_color = resolve_color_val(*c, current_color);
         }
@@ -1467,7 +1526,7 @@ fn apply_declarations(
                 }
             }
         }
-        Property::MarginTop(l) => match l {
+        Property::MarginTop(l) | Property::MarginBlockStart(l) => match l {
             MarginLength::Auto => {
                 computed.margin.top = Pt::ZERO;
                 computed.margin_top_auto = true;
@@ -1487,7 +1546,7 @@ fn apply_declarations(
                 computed.margin_right_auto = false;
             }
         },
-        Property::MarginBottom(l) => match l {
+        Property::MarginBottom(l) | Property::MarginBlockEnd(l) => match l {
             MarginLength::Auto => {
                 computed.margin.bottom = Pt::ZERO;
                 computed.margin_bottom_auto = true;
@@ -1507,6 +1566,40 @@ fn apply_declarations(
                 computed.margin_left_auto = false;
             }
         },
+        Property::MarginInlineStart(l) => {
+            let (edge, auto_flag) = if is_rtl {
+                (&mut computed.margin.right, &mut computed.margin_right_auto)
+            } else {
+                (&mut computed.margin.left, &mut computed.margin_left_auto)
+            };
+            match l {
+                MarginLength::Auto => {
+                    *edge = Pt::ZERO;
+                    *auto_flag = true;
+                }
+                MarginLength::Length(len) => {
+                    *edge = len.resolve(em, rem, em);
+                    *auto_flag = false;
+                }
+            }
+        }
+        Property::MarginInlineEnd(l) => {
+            let (edge, auto_flag) = if is_rtl {
+                (&mut computed.margin.left, &mut computed.margin_left_auto)
+            } else {
+                (&mut computed.margin.right, &mut computed.margin_right_auto)
+            };
+            match l {
+                MarginLength::Auto => {
+                    *edge = Pt::ZERO;
+                    *auto_flag = true;
+                }
+                MarginLength::Length(len) => {
+                    *edge = len.resolve(em, rem, em);
+                    *auto_flag = false;
+                }
+            }
+        }
         Property::Padding(b) => {
             computed.padding = Edges {
                 top: b.top.resolve(em, rem, em),
@@ -1515,10 +1608,30 @@ fn apply_declarations(
                 left: b.left.resolve(em, rem, em),
             };
         }
-        Property::PaddingTop(l) => computed.padding.top = l.resolve(em, rem, em),
+        Property::PaddingTop(l) | Property::PaddingBlockStart(l) => {
+            computed.padding.top = l.resolve(em, rem, em);
+        }
         Property::PaddingRight(l) => computed.padding.right = l.resolve(em, rem, em),
-        Property::PaddingBottom(l) => computed.padding.bottom = l.resolve(em, rem, em),
+        Property::PaddingBottom(l) | Property::PaddingBlockEnd(l) => {
+            computed.padding.bottom = l.resolve(em, rem, em);
+        }
         Property::PaddingLeft(l) => computed.padding.left = l.resolve(em, rem, em),
+        Property::PaddingInlineStart(l) => {
+            let val = l.resolve(em, rem, em);
+            if is_rtl {
+                computed.padding.right = val;
+            } else {
+                computed.padding.left = val;
+            }
+        }
+        Property::PaddingInlineEnd(l) => {
+            let val = l.resolve(em, rem, em);
+            if is_rtl {
+                computed.padding.left = val;
+            } else {
+                computed.padding.right = val;
+            }
+        }
         Property::Border(sh) => {
             pending_borders.set_side(BorderSideSlot::Top, sh);
             pending_borders.set_side(BorderSideSlot::Right, sh);
@@ -1529,6 +1642,22 @@ fn apply_declarations(
         Property::BorderRight(sh) => pending_borders.set_side(BorderSideSlot::Right, sh),
         Property::BorderBottom(sh) => pending_borders.set_side(BorderSideSlot::Bottom, sh),
         Property::BorderLeft(sh) => pending_borders.set_side(BorderSideSlot::Left, sh),
+        Property::BorderInlineStart(sh) => pending_borders.set_side(
+            if is_rtl {
+                BorderSideSlot::Right
+            } else {
+                BorderSideSlot::Left
+            },
+            sh,
+        ),
+        Property::BorderInlineEnd(sh) => pending_borders.set_side(
+            if is_rtl {
+                BorderSideSlot::Left
+            } else {
+                BorderSideSlot::Right
+            },
+            sh,
+        ),
         Property::BorderWidth(b) => {
             pending_borders.top_width = Some(b.top.clone());
             pending_borders.right_width = Some(b.right.clone());
@@ -2016,7 +2145,7 @@ mod tests {
         assert_eq!(span_style.display, Display::Inline);
         assert_eq!(span_style.color, Color::rgb(255, 0, 0));
         assert_eq!(span_style.margin, Edges::default());
-        assert_eq!(span_style.text_align, TextAlign::Left);
+        assert_eq!(span_style.text_align, TextAlign::Start);
     }
 
     #[test]

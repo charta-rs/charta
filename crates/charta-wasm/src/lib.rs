@@ -12,7 +12,8 @@
 
 use charta_css::Pt;
 use charta_pdf::{
-    Edges, Engine, PageSize, PdfStandard, RenderOptions, RenderProfile, ResourceLimits,
+    Edges, Engine, PageSize, PdfAttachment, PdfDateTime, PdfStandard, RenderOptions, RenderProfile,
+    ResourceLimits,
 };
 
 /// Core system-font-free engine state shared by both `js` and `raw-abi` entry points.
@@ -81,9 +82,24 @@ impl CoreWasmEngine {
         };
     }
 
-    /// Configures target PDF conformance / accessibility standard (`Standard`, `Tagged`, or `PdfUa1`).
+    /// Configures target PDF conformance / accessibility / archival standard.
     pub fn set_pdf_standard(&mut self, standard: PdfStandard) {
         self.options.pdf_standard = standard;
+    }
+
+    /// Sets an explicit deterministic document creation date for PDF/A and XMP metadata.
+    pub fn set_creation_date(&mut self, date: Option<PdfDateTime>) {
+        self.options.creation_date = date;
+    }
+
+    /// Appends an embedded file attachment (for PDF 1.7 / PDF/A-3b / Factur-X).
+    pub fn add_attachment(&mut self, attachment: PdfAttachment) {
+        self.options.attachments.push(attachment);
+    }
+
+    /// Removes all queued embedded file attachments.
+    pub fn clear_attachments(&mut self) {
+        self.options.attachments.clear();
     }
 
     /// Configures optional PDF/XMP document metadata overrides.
@@ -231,7 +247,8 @@ mod js_api {
                 .set_limits(max_dom_nodes, max_pages, max_nesting_depth);
         }
 
-        /// Sets the target PDF conformance standard (`"standard"`, `"tagged"`, or `"pdf/ua-1"`).
+        /// Sets the target PDF conformance standard
+        /// (`"standard"`, `"tagged"`, `"pdf/ua-1"`, `"pdf/a-2b"`, or `"pdf/a-3b"`).
         ///
         /// # Errors
         /// Throws a JS `Error` string if `standard` is not a recognized profile name.
@@ -248,13 +265,92 @@ mod js_api {
                 || trimmed.eq_ignore_ascii_case("ua1")
             {
                 super::PdfStandard::PdfUa1
+            } else if trimmed.eq_ignore_ascii_case("pdf/a-2b")
+                || trimmed.eq_ignore_ascii_case("pdf-a-2b")
+                || trimmed.eq_ignore_ascii_case("pdfa2b")
+                || trimmed.eq_ignore_ascii_case("a2b")
+            {
+                super::PdfStandard::PdfA2b
+            } else if trimmed.eq_ignore_ascii_case("pdf/a-3b")
+                || trimmed.eq_ignore_ascii_case("pdf-a-3b")
+                || trimmed.eq_ignore_ascii_case("pdfa3b")
+                || trimmed.eq_ignore_ascii_case("a3b")
+            {
+                super::PdfStandard::PdfA3b
             } else {
                 return Err(JsValue::from_str(&format!(
-                    "unsupported pdf standard {standard:?}; expected 'standard', 'tagged', or 'pdf/ua-1'"
+                    "unsupported pdf standard {standard:?}; expected 'standard', 'tagged', 'pdf/ua-1', 'pdf/a-2b', or 'pdf/a-3b'"
                 )));
             };
             self.inner.set_pdf_standard(parsed);
             Ok(())
+        }
+
+        /// Sets an explicit ISO 8601 creation date (e.g. `"2026-12-22T09:00:00Z"`), or clears it when `null`/`undefined`.
+        ///
+        /// # Errors
+        /// Throws a JS `Error` string if the timestamp string cannot be parsed.
+        #[wasm_bindgen(js_name = setCreationDate)]
+        #[allow(clippy::needless_pass_by_value)]
+        pub fn set_creation_date(&mut self, iso8601: Option<String>) -> Result<(), JsValue> {
+            let parsed = match iso8601.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                None => None,
+                Some(raw) => Some(super::PdfDateTime::parse_iso8601(raw).ok_or_else(|| {
+                    JsValue::from_str(&format!("invalid ISO 8601 creation date {raw:?}"))
+                })?),
+            };
+            self.inner.set_creation_date(parsed);
+            Ok(())
+        }
+
+        /// Queues an embedded file attachment for PDF 1.7 / PDF/A-3b output.
+        ///
+        /// # Errors
+        /// Throws a JS `Error` string if `relationship` is not a recognized `/AFRelationship` value.
+        #[wasm_bindgen(js_name = addAttachment)]
+        #[allow(clippy::needless_pass_by_value)]
+        pub fn add_attachment(
+            &mut self,
+            filename: &str,
+            data: &[u8],
+            mime_type: Option<String>,
+            description: Option<String>,
+            relationship: Option<String>,
+        ) -> Result<(), JsValue> {
+            let rel = match relationship
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                None => charta_pdf::AttachmentRelationship::Unspecified,
+                Some(r) => charta_pdf::AttachmentRelationship::parse(r).ok_or_else(|| {
+                    JsValue::from_str(&format!(
+                        "unsupported attachment relationship {r:?}; expected 'source', 'data', 'alternative', 'supplement', or 'unspecified'"
+                    ))
+                })?,
+            };
+            let mut att = super::PdfAttachment::new(filename, data.to_vec()).with_relationship(rel);
+            if let Some(m) = mime_type {
+                att = att.with_mime_type(m);
+            }
+            if let Some(d) = description {
+                att = att.with_description(d);
+            }
+            self.inner.add_attachment(att);
+            Ok(())
+        }
+
+        /// Queues a Factur-X / `ZUGFeRD` 2.x invoice XML attachment (`factur-x.xml`, `text/xml`, `Alternative`).
+        #[wasm_bindgen(js_name = addFacturX)]
+        pub fn add_factur_x(&mut self, xml: &[u8]) {
+            self.inner
+                .add_attachment(super::PdfAttachment::factur_x(xml.to_vec()));
+        }
+
+        /// Clears all queued embedded file attachments.
+        #[wasm_bindgen(js_name = clearAttachments)]
+        pub fn clear_attachments(&mut self) {
+            self.inner.clear_attachments();
         }
 
         /// Sets optional PDF/XMP document metadata overrides (`title`, `language`, `description`, `author`).

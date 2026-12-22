@@ -1285,11 +1285,18 @@ fn to_taffy_style(
             top: LengthPercentage::length(bw.top.raw().max(0.0)),
             bottom: LengthPercentage::length(bw.bottom.raw().max(0.0)),
         },
-        flex_direction: match css.flex_direction {
-            CssFlexDirection::Row => tf::FlexDirection::Row,
-            CssFlexDirection::RowReverse => tf::FlexDirection::RowReverse,
-            CssFlexDirection::Column => tf::FlexDirection::Column,
-            CssFlexDirection::ColumnReverse => tf::FlexDirection::ColumnReverse,
+        flex_direction: match (
+            css.flex_direction,
+            css.direction == charta_css::Direction::Rtl,
+        ) {
+            (CssFlexDirection::Row, false) | (CssFlexDirection::RowReverse, true) => {
+                tf::FlexDirection::Row
+            }
+            (CssFlexDirection::Row, true) | (CssFlexDirection::RowReverse, false) => {
+                tf::FlexDirection::RowReverse
+            }
+            (CssFlexDirection::Column, _) => tf::FlexDirection::Column,
+            (CssFlexDirection::ColumnReverse, _) => tf::FlexDirection::ColumnReverse,
         },
         flex_wrap: match css.flex_wrap {
             CssFlexWrap::NoWrap => tf::FlexWrap::NoWrap,
