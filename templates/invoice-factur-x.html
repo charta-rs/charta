@@ -1,0 +1,434 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Invoice INV-2026-0842 — Charta Document Systems GmbH</title>
+  <meta name="author" content="Charta Document Systems GmbH" />
+  <meta name="description" content="Factur-X / PDF/A-3b commercial invoice INV-2026-0842 for Nordwind Logistics AG" />
+  <meta name="dcterms.created" content="2026-12-22T10:00:00Z" />
+  <link
+    rel="attachment"
+    href="invoice-factur-x.xml"
+    download="factur-x.xml"
+    type="text/xml"
+    title="Factur-X 1.07 EN 16931 Electronic Invoice XML"
+    data-relationship="alternative"
+  />
+  <style>
+    :root {
+      --ink: #0f172a;
+      --muted: #475569;
+      --subtle: #64748b;
+      --accent: #1d4ed8;
+      --accent-soft: #eff6ff;
+      --border: #cbd5e1;
+      --surface: #f8fafc;
+    }
+
+    @page {
+      size: A4;
+      margin: 18mm 18mm 22mm 18mm;
+      @bottom-left {
+        content: "Charta Document Systems GmbH · VAT DE345678901 · Invoice INV-2026-0842";
+        font-family: "DejaVu Sans", "Liberation Sans", sans-serif;
+        font-size: 7.5pt;
+        color: #64748b;
+      }
+      @bottom-right {
+        content: "Page " counter(page) " of " counter(pages);
+        font-family: "DejaVu Sans", "Liberation Sans", sans-serif;
+        font-size: 7.5pt;
+        color: #64748b;
+      }
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    body {
+      margin: 0;
+      font-family: "DejaVu Sans", "Liberation Sans", sans-serif;
+      font-size: 9.5pt;
+      line-height: 1.45;
+      color: var(--ink);
+    }
+
+    .topbar {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      padding-bottom: 14pt;
+      border-bottom: 2pt solid var(--ink);
+      margin-bottom: 16pt;
+    }
+
+    .brand-group {
+      display: flex;
+      align-items: center;
+      gap: 10pt;
+    }
+
+    .brand-name {
+      margin: 0;
+      font-size: 16pt;
+      font-weight: 700;
+      letter-spacing: -0.2pt;
+      color: var(--ink);
+    }
+
+    .brand-tagline {
+      margin: 2pt 0 0 0;
+      font-size: 8.5pt;
+      color: var(--muted);
+    }
+
+    .invoice-badge {
+      text-align: right;
+    }
+
+    .invoice-badge .label {
+      display: inline-block;
+      padding: 2pt 8pt;
+      background: var(--accent-soft);
+      color: var(--accent);
+      font-size: 7.5pt;
+      font-weight: 700;
+      letter-spacing: 0.6pt;
+      text-transform: uppercase;
+      border-radius: 3pt;
+      margin-bottom: 4pt;
+    }
+
+    .invoice-number {
+      font-size: 14pt;
+      font-weight: 700;
+      color: var(--ink);
+    }
+
+    .invoice-dates {
+      margin-top: 3pt;
+      font-size: 8.5pt;
+      color: var(--muted);
+    }
+
+    .parties {
+      display: flex;
+      justify-content: space-between;
+      gap: 18pt;
+      margin-bottom: 18pt;
+    }
+
+    .party-box {
+      flex: 1;
+      padding: 10pt 12pt;
+      background: var(--surface);
+      border: 0.75pt solid var(--border);
+      border-radius: 4pt;
+    }
+
+    .party-box h2 {
+      margin: 0 0 5pt 0;
+      font-size: 8pt;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.5pt;
+      color: var(--subtle);
+    }
+
+    .party-box p {
+      margin: 0;
+      font-size: 9pt;
+    }
+
+    .party-name {
+      font-weight: 700;
+      color: var(--ink);
+    }
+
+    .meta-strip {
+      display: flex;
+      justify-content: space-between;
+      gap: 10pt;
+      margin-bottom: 16pt;
+      padding: 8pt 12pt;
+      border: 0.75pt solid var(--border);
+      border-radius: 4pt;
+      font-size: 8.5pt;
+    }
+
+    .meta-item strong {
+      display: block;
+      font-size: 7.5pt;
+      text-transform: uppercase;
+      letter-spacing: 0.4pt;
+      color: var(--subtle);
+      margin-bottom: 2pt;
+    }
+
+    table.items {
+      width: 100%;
+      border-collapse: collapse;
+      margin-bottom: 14pt;
+    }
+
+    table.items caption {
+      text-align: left;
+      font-size: 8pt;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.5pt;
+      color: var(--subtle);
+      margin-bottom: 6pt;
+    }
+
+    table.items th {
+      background: var(--ink);
+      color: #ffffff;
+      font-size: 8pt;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.4pt;
+      padding: 7pt 8pt;
+      text-align: left;
+    }
+
+    table.items td {
+      padding: 8pt;
+      border-bottom: 0.75pt solid #e2e8f0;
+      vertical-align: top;
+      font-size: 9pt;
+    }
+
+    table.items tbody tr:nth-child(even) td {
+      background: #f8fafc;
+    }
+
+    .item-desc {
+      font-weight: 700;
+      color: var(--ink);
+    }
+
+    .item-sub {
+      display: block;
+      font-size: 8pt;
+      color: var(--muted);
+      margin-top: 2pt;
+    }
+
+    .num {
+      text-align: right;
+      white-space: nowrap;
+    }
+
+    .summary-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      gap: 18pt;
+      break-inside: avoid;
+      margin-top: 6pt;
+    }
+
+    .payment-box {
+      flex: 1.15;
+      padding: 10pt 12pt;
+      background: var(--accent-soft);
+      border-left: 3pt solid var(--accent);
+      border-radius: 0 4pt 4pt 0;
+      font-size: 8.5pt;
+    }
+
+    .payment-box h2 {
+      margin: 0 0 4pt 0;
+      font-size: 8.5pt;
+      font-weight: 700;
+      color: var(--accent);
+      text-transform: uppercase;
+      letter-spacing: 0.4pt;
+    }
+
+    .payment-box p {
+      margin: 2pt 0;
+      color: var(--ink);
+    }
+
+    table.totals {
+      flex: 0.85;
+      border-collapse: collapse;
+    }
+
+    table.totals td,
+    table.totals th {
+      padding: 5pt 8pt;
+      font-size: 9pt;
+      border-bottom: 0.75pt solid #e2e8f0;
+    }
+
+    table.totals th {
+      text-align: left;
+      font-weight: 400;
+      color: var(--muted);
+      white-space: nowrap;
+    }
+
+    table.totals tr.grand th,
+    table.totals tr.grand td {
+      border-top: 1.5pt solid var(--ink);
+      border-bottom: none;
+      padding-top: 8pt;
+      font-size: 11pt;
+      font-weight: 700;
+      color: var(--ink);
+    }
+
+    .compliance-note {
+      margin-top: 18pt;
+      padding-top: 10pt;
+      border-top: 0.75pt solid var(--border);
+      font-size: 8pt;
+      color: var(--muted);
+      break-inside: avoid;
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand-group">
+      <svg width="34" height="34" viewBox="0 0 36 36" xmlns="http://www.w3.org/2000/svg">
+        <title>Charta Document Systems Emblem</title>
+        <rect x="2" y="2" width="32" height="32" rx="6" fill="#0f172a" />
+        <path d="M11 10 H24 V14 H15 V22 H24 V26 H11 Z" fill="#ffffff" />
+        <rect x="20" y="16" width="5" height="4" rx="1" fill="#3b82f6" />
+      </svg>
+      <div>
+        <h1 class="brand-name">Charta Document Systems GmbH</h1>
+        <p class="brand-tagline">Pure-Rust Paged Media &amp; Archival Document Infrastructure</p>
+      </div>
+    </div>
+    <div class="invoice-badge">
+      <div class="label">Tax Invoice · Factur-X EN 16931</div>
+      <div class="invoice-number">INV-2026-0842</div>
+      <div class="invoice-dates">Issued: 2026-12-22 · Due: 2027-01-21</div>
+    </div>
+  </header>
+
+  <section class="parties">
+    <div class="party-box">
+      <h2>Supplier</h2>
+      <p class="party-name">Charta Document Systems GmbH</p>
+      <p>Friedrichstrasse 114A</p>
+      <p>10117 Berlin, Germany</p>
+      <p>VAT ID: DE345678901 · billing@charta.dev</p>
+    </div>
+    <div class="party-box">
+      <h2>Bill To</h2>
+      <p class="party-name">Nordwind Logistics AG</p>
+      <p>Am Sandtorkai 48</p>
+      <p>20457 Hamburg, Germany</p>
+      <p>VAT ID: DE912345678 · ap@nordwind-logistics.example</p>
+    </div>
+  </section>
+
+  <section class="meta-strip">
+    <div class="meta-item">
+      <strong>Purchase Order</strong>
+      PO-NW-2026-991
+    </div>
+    <div class="meta-item">
+      <strong>Delivery Date</strong>
+      2026-12-22
+    </div>
+    <div class="meta-item">
+      <strong>Payment Terms</strong>
+      Net 30 Days (SEPA)
+    </div>
+    <div class="meta-item">
+      <strong>Currency</strong>
+      EUR (€)
+    </div>
+  </section>
+
+  <table class="items">
+    <caption>Invoice Line Items</caption>
+    <thead>
+      <tr>
+        <th scope="col">Pos</th>
+        <th scope="col">Description</th>
+        <th scope="col" class="num">Qty</th>
+        <th scope="col" class="num">Unit Price</th>
+        <th scope="col" class="num">VAT</th>
+        <th scope="col" class="num">Net Total</th>
+      </tr>
+    </thead>
+    <tbody>
+      <tr>
+        <td>01</td>
+        <td>
+          <span class="item-desc">Charta Enterprise PDF Engine License (Annual)</span>
+          <span class="item-sub">Deterministic Rust, Python PyO3, and WebAssembly production runtime</span>
+        </td>
+        <td class="num">1</td>
+        <td class="num">€6,400.00</td>
+        <td class="num">19%</td>
+        <td class="num">€6,400.00</td>
+      </tr>
+      <tr>
+        <td>02</td>
+        <td>
+          <span class="item-desc">Paged Media Template Engineering &amp; WeasyPrint Migration</span>
+          <span class="item-sub">20 hours consulting: invoice templates, repeating tables, and CI regression setup</span>
+        </td>
+        <td class="num">20 h</td>
+        <td class="num">€175.00</td>
+        <td class="num">19%</td>
+        <td class="num">€3,500.00</td>
+      </tr>
+      <tr>
+        <td>03</td>
+        <td>
+          <span class="item-desc">PDF/UA-1 &amp; PDF/A-3b Archival Validation Package</span>
+          <span class="item-sub">Automated ISO 14289-1 accessibility &amp; Factur-X EN 16931 compliance verification</span>
+        </td>
+        <td class="num">1</td>
+        <td class="num">€1,550.00</td>
+        <td class="num">19%</td>
+        <td class="num">€1,550.00</td>
+      </tr>
+    </tbody>
+  </table>
+
+  <section class="summary-row">
+    <div class="payment-box">
+      <h2>SEPA Bank Transfer Instructions</h2>
+      <p><strong>Beneficiary:</strong> Charta Document Systems GmbH</p>
+      <p><strong>IBAN:</strong> DE89 3704 0044 0532 0130 00</p>
+      <p><strong>BIC:</strong> COBADEFFXXX</p>
+      <p><strong>Reference:</strong> INV-2026-0842 / PO-NW-2026-991</p>
+    </div>
+
+    <table class="totals">
+      <tbody>
+        <tr>
+          <th scope="row">Net Subtotal</th>
+          <td class="num">€11,450.00</td>
+        </tr>
+        <tr>
+          <th scope="row">VAT (19.0% Standard Rate)</th>
+          <td class="num">€2,175.50</td>
+        </tr>
+        <tr class="grand">
+          <th scope="row">Total Amount Due</th>
+          <td class="num">€13,625.50</td>
+        </tr>
+      </tbody>
+    </table>
+  </section>
+
+  <footer class="compliance-note">
+    <strong>Hybrid Electronic Invoice Notice:</strong> When rendered with PDF/A-3b conformance, this PDF embeds a
+    machine-readable <code>factur-x.xml</code> (EN 16931 / ZUGFeRD 2.x) payload as an associated file
+    (<code>/AFRelationship /Alternative</code>) for automated ERP ingestion.
+  </footer>
+</body>
+</html>

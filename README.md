@@ -1,6 +1,7 @@
 # Charta
 
 [![CI](https://github.com/charta-rs/charta/actions/workflows/ci.yml/badge.svg)](https://github.com/charta-rs/charta/actions/workflows/ci.yml)
+[![Playground](https://img.shields.io/badge/WASM%20Playground-Live%20Demo-0f4c81.svg)](https://charta-rs.github.io/charta/)
 [![crates.io](https://img.shields.io/crates/v/charta-pdf.svg)](https://crates.io/crates/charta-pdf)
 [![docs.rs](https://docs.rs/charta-pdf/badge.svg)](https://docs.rs/charta-pdf)
 [![PyPI](https://img.shields.io/pypi/v/charta-pdf.svg)](https://pypi.org/project/charta-pdf/)
@@ -9,7 +10,9 @@
 
 **Pure-Rust, fragmentation-first HTML+CSS Paged Media to PDF engine.**
 
-> *Charta* (Latin: sheet, paper, document) is built from the ground up for crisp multi-page documents—invoices, financial reports, contracts, and books—with zero headless browsers or GTK/Pango/Cairo dependencies, byte-for-byte deterministic PDF output, ISO 14289-1 PDF/UA-1 accessibility tagging, and strict untrusted-input resource budgets.
+> *Charta* (Latin: sheet, paper, document) is built from the ground up for crisp multi-page documents—invoices, financial reports, contracts, and books—with zero headless browsers or GTK/Pango/Cairo dependencies, byte-for-byte deterministic PDF output, ISO 14289-1 PDF/UA-1 accessibility tagging, ISO 19005 PDF/A-2b/3b (Factur-X) archival conformance, and strict untrusted-input resource budgets.
+
+**[Try the Live WASM Playground](https://charta-rs.github.io/charta/)** · **[WeasyPrint Migration Guide & Benchmarks](docs/weasyprint-migration.md)** · **[Real-World Templates](templates/README.md)**
 
 ## Packages
 
@@ -114,6 +117,12 @@ const pdfBytes = engine.renderHtml(
 - **Bundlers (Vite / Webpack / Cloudflare Workers):** `import { ChartaEngine } from "charta-pdf/bundler";`
 - **Node.js (CommonJS):** `const { ChartaEngine } = require("charta-pdf");`
 - See [`crates/charta-wasm/README.md`](crates/charta-wasm/README.md) for browser, Cloudflare Worker, and zero-import `raw-abi` examples.
+
+## Guides, Templates & Live Playground
+
+- **[Interactive WASM Playground](https://charta-rs.github.io/charta/):** Edit HTML, extra CSS, and Factur-X XML directly in your browser with zero server round-trips, toggle `PDF/UA-1` / `PDF/A-2b` / `PDF/A-3b`, register custom fonts, and verify 2x SHA-256 determinism locally via `python scripts/build_playground.py`.
+- **[WeasyPrint Migration Guide & Benchmarks](docs/weasyprint-migration.md):** Drop-in Python API parity table, CSS Paged Media compatibility matrix, safe remote-asset patterns, and reproducible head-to-head benchmarks (`benchmarks/weasyprint_compare.py`).
+- **[Real-World Templates](templates/README.md):** Production HTML+CSS Paged Media templates for Factur-X/PDF/A-3b invoices, multi-page reports (ToC leaders, footnotes, repeating tables, SVG charts), CSS Grid resumes, and RTL/i18n documents.
 
 ## Design Pillars
 

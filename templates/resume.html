@@ -1,0 +1,323 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Elena Rostova — Staff Systems Engineer Resume</title>
+  <meta name="author" content="Elena Rostova" />
+  <meta name="description" content="Two-column CSS Grid resume template for Staff Systems Engineer" />
+  <meta name="dcterms.created" content="2026-12-22T10:00:00Z" />
+  <style>
+    :root {
+      --ink: #0f172a;
+      --body: #1e293b;
+      --muted: #475569;
+      --accent: #0f766e;
+      --accent-bg: #f0fdfa;
+      --border: #cbd5e1;
+      --sidebar-bg: #f8fafc;
+    }
+
+    @page {
+      size: A4;
+      margin: 14mm 15mm 16mm 15mm;
+      @bottom-right {
+        content: "Elena Rostova · Curriculum Vitae · Page " counter(page) " of " counter(pages);
+        font-family: "DejaVu Sans", "Liberation Sans", sans-serif;
+        font-size: 7.5pt;
+        color: #64748b;
+      }
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    body {
+      margin: 0;
+      font-family: "DejaVu Sans", "Liberation Sans", sans-serif;
+      font-size: 9pt;
+      line-height: 1.45;
+      color: var(--body);
+    }
+
+    .resume-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-end;
+      padding-bottom: 12pt;
+      margin-bottom: 14pt;
+      border-bottom: 2pt solid var(--ink);
+    }
+
+    .resume-header h1 {
+      margin: 0;
+      font-size: 20pt;
+      letter-spacing: -0.3pt;
+      color: var(--ink);
+    }
+
+    .role-title {
+      margin: 3pt 0 0 0;
+      font-size: 10.5pt;
+      font-weight: 700;
+      color: var(--accent);
+    }
+
+    .contact-list {
+      text-align: right;
+      font-size: 8.2pt;
+      color: var(--muted);
+      line-height: 1.5;
+    }
+
+    .layout-grid {
+      display: grid;
+      grid-template-columns: 162pt 1fr;
+      gap: 18pt;
+      align-items: start;
+    }
+
+    .sidebar {
+      padding: 12pt;
+      background: var(--sidebar-bg);
+      border: 0.75pt solid var(--border);
+      border-radius: 5pt;
+    }
+
+    .sidebar h2 {
+      margin: 12pt 0 6pt 0;
+      font-size: 8.5pt;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.6pt;
+      color: var(--accent);
+      border-bottom: 0.75pt solid var(--border);
+      padding-bottom: 3pt;
+    }
+
+    .sidebar h2:first-child {
+      margin-top: 0;
+    }
+
+    .chip-group {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4pt;
+      margin-bottom: 6pt;
+    }
+
+    .chip {
+      display: inline-block;
+      padding: 2pt 6pt;
+      background: var(--accent-bg);
+      border: 0.6pt solid #99f6e4;
+      border-radius: 3pt;
+      font-size: 7.8pt;
+      font-weight: 700;
+      color: #115e59;
+    }
+
+    .sidebar p {
+      margin: 0 0 6pt 0;
+      font-size: 8.3pt;
+    }
+
+    .sidebar ul {
+      margin: 0;
+      padding-left: 13pt;
+      font-size: 8.2pt;
+    }
+
+    .sidebar li {
+      margin-bottom: 3.5pt;
+    }
+
+    .main-column h2 {
+      margin: 14pt 0 7pt 0;
+      font-size: 9.5pt;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.6pt;
+      color: var(--ink);
+      border-bottom: 1.2pt solid var(--ink);
+      padding-bottom: 3pt;
+    }
+
+    .main-column h2:first-child {
+      margin-top: 0;
+    }
+
+    .summary {
+      margin: 0 0 10pt 0;
+      font-size: 9pt;
+      color: var(--body);
+    }
+
+    .job {
+      margin-bottom: 11pt;
+      break-inside: avoid;
+    }
+
+    .job-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      gap: 8pt;
+    }
+
+    .job h3 {
+      margin: 0;
+      font-size: 10pt;
+      color: var(--ink);
+    }
+
+    .job-dates {
+      font-size: 8pt;
+      font-weight: 700;
+      color: var(--accent);
+      white-space: nowrap;
+    }
+
+    .job-org {
+      margin: 1pt 0 5pt 0;
+      font-size: 8.5pt;
+      color: var(--muted);
+      font-weight: 700;
+    }
+
+    .job ul {
+      margin: 0;
+      padding-left: 14pt;
+      font-size: 8.6pt;
+    }
+
+    .job li {
+      margin-bottom: 3pt;
+    }
+
+    .edu-item {
+      margin-bottom: 7pt;
+    }
+
+    .edu-degree {
+      font-weight: 700;
+      color: var(--ink);
+      font-size: 8.4pt;
+    }
+
+    .edu-school {
+      font-size: 8pt;
+      color: var(--muted);
+    }
+  </style>
+</head>
+<body>
+  <header class="resume-header">
+    <div>
+      <h1>Elena Rostova</h1>
+      <p class="role-title">Staff Systems Engineer · Rust, Compilers &amp; Document Engines</p>
+    </div>
+    <div class="contact-list">
+      <div>Zurich, Switzerland</div>
+      <div>elena.rostova@example.dev</div>
+      <div>github.com/erostova · linkedin.com/in/erostova</div>
+    </div>
+  </header>
+
+  <main class="layout-grid">
+    <aside class="sidebar">
+      <h2>Core Stack</h2>
+      <div class="chip-group">
+        <span class="chip">Rust</span>
+        <span class="chip">WebAssembly</span>
+        <span class="chip">Python / PyO3</span>
+        <span class="chip">TypeScript</span>
+        <span class="chip">CSS Paged Media</span>
+        <span class="chip">PDF/UA &amp; PDF/A</span>
+        <span class="chip">Rayon</span>
+        <span class="chip">LLVM</span>
+      </div>
+
+      <h2>Specialties</h2>
+      <ul>
+        <li>Deterministic layout &amp; text shaping</li>
+        <li>Arena data structures &amp; cache-friendly engines</li>
+        <li>Multi-tenant resource sandboxing</li>
+        <li>Fuzzing &amp; cross-architecture CI</li>
+      </ul>
+
+      <h2>Education</h2>
+      <div class="edu-item">
+        <div class="edu-degree">M.Sc. Computer Science</div>
+        <div class="edu-school">ETH Zurich · 2016 – 2018</div>
+      </div>
+      <div class="edu-item">
+        <div class="edu-degree">B.Sc. Software Engineering</div>
+        <div class="edu-school">TU Munich · 2013 – 2016</div>
+      </div>
+
+      <h2>Languages</h2>
+      <ul>
+        <li>English — Fluent</li>
+        <li>German — Professional</li>
+        <li>French — Conversational</li>
+      </ul>
+    </aside>
+
+    <div class="main-column">
+      <h2>Executive Summary</h2>
+      <p class="summary">
+        Systems engineer with 8+ years designing high-throughput, memory-safe layout engines, compilers, and
+        distributed document pipelines. Track record of replacing brittle headless-browser infrastructure with
+        deterministic Rust and WebAssembly runtimes serving 40M+ documents monthly.
+      </p>
+
+      <h2>Professional Experience</h2>
+
+      <section class="job">
+        <div class="job-header">
+          <h3>Staff Systems Engineer — Document Platform</h3>
+          <span class="job-dates">2023 – Present</span>
+        </div>
+        <div class="job-org">Helvetia Cloud Systems · Zurich</div>
+        <ul>
+          <li>Architected a pure-Rust HTML+CSS Paged Media renderer with flat arena storage, cutting P99 invoice latency from 210 ms to 12 ms.</li>
+          <li>Shipped ISO 14289-1 (PDF/UA-1) accessibility tagging and PDF/A-3b Factur-X invoice generation verified bit-identical across Linux x86_64 and wasm32.</li>
+          <li>Built PyO3 abi3 Python wheels enabling drop-in migration from WeasyPrint across 14 microservice repositories with zero GTK/Pango dependencies.</li>
+        </ul>
+      </section>
+
+      <section class="job">
+        <div class="job-header">
+          <h3>Senior Infrastructure Engineer</h3>
+          <span class="job-dates">2020 – 2023</span>
+        </div>
+        <div class="job-org">Alpine FinTech AG · Zurich</div>
+        <ul>
+          <li>Led a 6-engineer team operating regulatory PDF statement pipelines handling 18M multi-page statements per month.</li>
+          <li>Introduced continuous cargo-fuzz and visual-diff regression gates, eliminating pagination regressions before production releases.</li>
+          <li>Reduced container memory footprint by 78% by migrating worker nodes off Chromium headless fleets.</li>
+        </ul>
+      </section>
+
+      <section class="job">
+        <div class="job-header">
+          <h3>Software Engineer — Compiler &amp; Runtime Tools</h3>
+          <span class="job-dates">2018 – 2020</span>
+        </div>
+        <div class="job-org">Bavaria Compute Labs · Munich</div>
+        <ul>
+          <li>Implemented parallel static analysis passes and flamegraph profiling tooling in Rust, improving incremental build throughput by 2.4x.</li>
+          <li>Maintained zero-import WebAssembly plugin ABI runtimes embedded inside customer edge gateways.</li>
+        </ul>
+      </section>
+
+      <h2>Selected Publications &amp; Open Source</h2>
+      <ul>
+        <li><strong>Fragmentation-First Pagination in Pure Rust</strong> — EuroRust Conference Talk, 2026.</li>
+        <li><strong>Deterministic PDF/A-3b at the Edge</strong> — Systems Engineering Journal, Vol. 14, 2025.</li>
+      </ul>
+    </div>
+  </main>
+</body>
+</html>

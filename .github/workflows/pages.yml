@@ -1,0 +1,77 @@
+name: Deploy WASM Playground to GitHub Pages
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "playground/**"
+      - "templates/**"
+      - "crates/charta-wasm/**"
+      - "crates/charta/**"
+      - "crates/charta-dom/**"
+      - "crates/charta-css/**"
+      - "crates/charta-layout/**"
+      - "crates/charta-paint/**"
+      - "crates/charta-pdf-backend/**"
+      - "scripts/build_playground.py"
+      - ".github/workflows/pages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build Charta WASM Playground
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install bundled open-source fonts (DejaVu) and binaryen
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends fonts-dejavu-core binaryen
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/charta-wasm
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install wasm-pack
+        run: curl https://rustwasm.github.io/wasm-pack/installer/init.sh -sSf | sh
+
+      - name: Assemble static playground site
+        run: python scripts/build_playground.py --out dist/playground
+
+      - name: Setup GitHub Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: dist/playground
+
+  deploy:
+    name: Deploy to GitHub Pages
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    needs: build
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

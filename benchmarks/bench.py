@@ -27,16 +27,22 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 CORPUS_DIR = ROOT / "benchmarks" / "corpus"
+TEMPLATES_DIR = ROOT / "templates"
 OUT_DIR = ROOT / "benchmarks" / "out"
 DIFF_DIR = OUT_DIR / "diff"
 
 
-def ensure_generated_fixtures() -> list[Path]:
-    report = CORPUS_DIR / "02_financial_report.html"
-    if not report.exists():
-        gen_script = CORPUS_DIR / "02_financial_report_gen.py"
-        subprocess.run([sys.executable, str(gen_script)], check=True)
-    return sorted(CORPUS_DIR.glob("*.html"))
+def ensure_generated_fixtures(suite: str = "corpus") -> list[Path]:
+    fixtures: list[Path] = []
+    if suite in ("corpus", "all"):
+        report = CORPUS_DIR / "02_financial_report.html"
+        if not report.exists():
+            gen_script = CORPUS_DIR / "02_financial_report_gen.py"
+            subprocess.run([sys.executable, str(gen_script)], check=True)
+        fixtures.extend(sorted(CORPUS_DIR.glob("*.html")))
+    if suite in ("templates", "all") and TEMPLATES_DIR.is_dir():
+        fixtures.extend(sorted(TEMPLATES_DIR.glob("*.html")))
+    return fixtures
 
 
 def sha256_file(path: Path) -> str:
@@ -449,6 +455,12 @@ def main() -> int:
         choices=["weasyprint", "charta", "charta-py", "chromium", "both", "all"],
         default="both",
     )
+    parser.add_argument(
+        "--suite",
+        choices=["corpus", "templates", "all"],
+        default="corpus",
+        help="Document set to benchmark: benchmarks/corpus (default), templates/, or both",
+    )
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--pdf-ua", action="store_true", help="Render Charta PDFs with ISO 14289-1 PDF/UA-1 tagging")
     parser.add_argument(
@@ -473,7 +485,7 @@ def main() -> int:
     args = parser.parse_args()
 
     OUT_DIR.mkdir(parents=True, exist_ok=True)
-    fixtures = ensure_generated_fixtures()
+    fixtures = ensure_generated_fixtures(args.suite)
 
     run_wp = args.engine in ("weasyprint", "both", "all")
     run_charta = args.engine in ("charta", "both", "all")

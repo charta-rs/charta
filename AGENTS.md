@@ -30,5 +30,5 @@ Pure-Rust, fragmentation-first HTML+CSS Paged Media to PDF engine (`charta-pdf` 
 - **Release preflight:** `python scripts/check_release.py`
 - **Milestone hygiene:** 1 chat = 1 milestone. When finishing a milestone, run tests/clippy/fmt, record shipped changes in `CHANGELOG.md`, remove completed bullets from the roadmap below (keep this file under ~60 lines), and commit.
 
-## Active Roadmap (`v0.2.0` — `v0.1.1` shipped; Milestones 11–13 complete)
-- [ ] **Milestone 14 — Ecosystem & Adoption:** Real-world template test suite, WeasyPrint migration guide + benchmarks, interactive GitHub Pages WASM playground.
+## Active Roadmap (`v0.2.0` — `v0.1.1` shipped; Milestones 11–14 complete)
+- All planned `v0.2.0` milestones (11–14) are complete and ready for release tagging (`v0.2.0`).

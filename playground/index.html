@@ -1,0 +1,210 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Charta WASM Playground — Live HTML+CSS Paged Media to PDF</title>
+  <meta
+    name="description"
+    content="Interactive browser-based HTML and CSS Paged Media to PDF playground powered by pure-Rust Charta WebAssembly, with PDF/UA-1, PDF/A-2b, PDF/A-3b Factur-X, and byte-for-byte determinism verification."
+  />
+  <link
+    rel="icon"
+    type="image/svg+xml"
+    href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 36 36'%3E%3Crect x='2' y='2' width='32' height='32' rx='7' fill='%23141923'/%3E%3Cpath d='M11 10 H24 V14 H15 V22 H24 V26 H11 Z' fill='%23ffffff'/%3E%3Crect x='20' y='16' width='5' height='4' rx='1' fill='%230f4c81'/%3E%3C/svg%3E"
+  />
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <svg class="brand-mark" width="26" height="26" viewBox="0 0 36 36" aria-hidden="true">
+        <rect x="2" y="2" width="32" height="32" rx="7" fill="currentColor" />
+        <path d="M11 10 H24 V14 H15 V22 H24 V26 H11 Z" fill="var(--brand-fg)" />
+        <rect x="20" y="16" width="5" height="4" rx="1" fill="var(--accent)" />
+      </svg>
+      <div class="brand-text">
+        <h1>Charta Playground</h1>
+        <span id="wasmVersionBadge" class="version-pill">WASM</span>
+      </div>
+    </div>
+
+    <div class="toolbar-controls">
+      <label class="control-group" for="presetSelect">
+        <span class="control-label">Preset</span>
+        <select id="presetSelect" aria-label="Select template preset"></select>
+      </label>
+
+      <label class="control-group" for="standardSelect">
+        <span class="control-label">Profile</span>
+        <select id="standardSelect" aria-label="Select PDF conformance profile">
+          <option value="standard">Standard PDF 1.7</option>
+          <option value="tagged">Tagged PDF</option>
+          <option value="pdf/ua-1">PDF/UA-1 (Accessible)</option>
+          <option value="pdf/a-2b">PDF/A-2b (Archival)</option>
+          <option value="pdf/a-3b">PDF/A-3b (Archival + Factur-X)</option>
+        </select>
+      </label>
+
+      <button id="optionsToggle" type="button" class="btn btn-secondary" aria-expanded="false" aria-controls="optionsDrawer">
+        Options
+      </button>
+
+      <button id="renderBtn" type="button" class="btn btn-primary" disabled title="Render PDF (Ctrl/Cmd + Enter)">
+        Render PDF
+      </button>
+
+      <button id="downloadBtn" type="button" class="btn btn-secondary" disabled>
+        Download
+      </button>
+
+      <button id="themeToggle" type="button" class="btn btn-icon" aria-label="Toggle color theme" title="Toggle light/dark theme">
+        <span id="themeIcon" aria-hidden="true">☾</span>
+      </button>
+
+      <a
+        class="btn btn-ghost"
+        href="https://github.com/charta-rs/charta"
+        target="_blank"
+        rel="noopener noreferrer"
+      >
+        GitHub
+      </a>
+    </div>
+  </header>
+
+  <section id="optionsDrawer" class="options-drawer" hidden>
+    <div class="options-grid">
+      <label class="option-toggle">
+        <input id="autoRenderCheckbox" type="checkbox" checked />
+        <span>Auto-render while typing</span>
+      </label>
+
+      <label class="option-toggle">
+        <input id="attachFacturXCheckbox" type="checkbox" />
+        <span>Attach Factur-X XML (<code>factur-x.xml</code>)</span>
+      </label>
+
+      <label class="option-field">
+        <span>Creation Date (ISO 8601)</span>
+        <input id="creationDateInput" type="text" value="2026-12-22T10:00:00Z" placeholder="YYYY-MM-DDTHH:MM:SSZ" />
+      </label>
+
+      <label class="option-field">
+        <span>Override Title</span>
+        <input id="metaTitleInput" type="text" placeholder="Optional XMP title override" />
+      </label>
+
+      <label class="option-field option-field-sm">
+        <span>Override Lang</span>
+        <input id="metaLangInput" type="text" placeholder="e.g. en" />
+      </label>
+
+      <div class="option-field">
+        <span>Register Custom Font</span>
+        <label class="file-upload-btn" for="fontUploadInput">
+          Load .ttf / .otf / .woff2
+          <input id="fontUploadInput" type="file" accept=".ttf,.otf,.ttc,.woff,.woff2" multiple />
+        </label>
+      </div>
+    </div>
+
+    <div class="fonts-bar">
+      <span class="fonts-label">Loaded In-Memory Fonts:</span>
+      <div id="fontChips" class="font-chips"></div>
+    </div>
+  </section>
+
+  <main class="workbench" id="workbench">
+    <section class="pane editor-pane" id="editorPane" aria-label="HTML and CSS Editor">
+      <div class="pane-header">
+        <div class="tabs" role="tablist">
+          <button id="tabHtml" class="tab is-active" type="button" role="tab" aria-selected="true" data-tab="html">
+            HTML
+          </button>
+          <button id="tabCss" class="tab" type="button" role="tab" aria-selected="false" data-tab="css">
+            Extra CSS
+          </button>
+          <button id="tabXml" class="tab" type="button" role="tab" aria-selected="false" data-tab="xml">
+            Factur-X XML
+            <span id="xmlActiveDot" class="tab-dot" hidden title="Attached to PDF"></span>
+          </button>
+        </div>
+
+        <div class="pane-actions">
+          <button id="copyCodeBtn" type="button" class="btn-mini">Copy</button>
+          <button id="resetPresetBtn" type="button" class="btn-mini">Reset Preset</button>
+        </div>
+      </div>
+
+      <div class="editor-wrap">
+        <textarea
+          id="codeEditor"
+          class="code-editor"
+          spellcheck="false"
+          autocapitalize="off"
+          autocomplete="off"
+          aria-label="Document source editor"
+        ></textarea>
+      </div>
+
+      <div class="pane-footer">
+        <span id="presetDescription" class="preset-desc">Loading presets...</span>
+        <span id="editorStats" class="mono-stat">0 lines</span>
+      </div>
+    </section>
+
+    <div
+      id="splitter"
+      class="splitter"
+      role="separator"
+      aria-orientation="vertical"
+      aria-label="Resize editor and preview panes"
+      tabindex="0"
+    ></div>
+
+    <section class="pane preview-pane" id="previewPane" aria-label="Live PDF Preview">
+      <div class="pane-header preview-header">
+        <div class="telemetry-row">
+          <span id="statusPill" class="status-pill is-loading">Loading WASM...</span>
+          <span class="metric"><strong id="metricPages">-</strong> pages</span>
+          <span class="metric"><strong id="metricTime">-</strong> ms</span>
+          <span class="metric"><strong id="metricSize">-</strong></span>
+          <span class="metric"><strong id="metricNodes">-</strong> nodes</span>
+        </div>
+
+        <div class="pane-actions">
+          <button id="verifyDetBtn" type="button" class="btn-mini" disabled title="Render twice and compare SHA-256 hashes">
+            Verify Determinism
+          </button>
+          <a id="openNewTabLink" class="btn-mini" href="#" target="_blank" rel="noopener noreferrer" aria-disabled="true">
+            Open PDF ↗
+          </a>
+        </div>
+      </div>
+
+      <div id="errorBanner" class="error-banner" role="alert" hidden>
+        <div class="error-title">PDF Conformance / Render Error</div>
+        <pre id="errorMessage" class="error-message"></pre>
+      </div>
+
+      <div class="preview-stage">
+        <iframe id="pdfPreview" class="pdf-frame" title="Rendered PDF Document"></iframe>
+        <div id="previewEmpty" class="preview-empty">
+          <p>Initializing pure-Rust WebAssembly engine and registering fonts...</p>
+        </div>
+      </div>
+
+      <div class="pane-footer preview-footer">
+        <div id="profileBadges" class="badge-list"></div>
+        <div class="sha-group">
+          <span id="metricSha" class="mono-stat">sha256: —</span>
+          <span id="detResult" class="det-badge" hidden></span>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>
