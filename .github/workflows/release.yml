@@ -77,16 +77,6 @@ jobs:
             archive: tar.gz
             bin: charta
             native_smoke: true
-          - target: x86_64-apple-darwin
-            os: macos-latest
-            archive: tar.gz
-            bin: charta
-            native_smoke: false
-          - target: aarch64-apple-darwin
-            os: macos-latest
-            archive: tar.gz
-            bin: charta
-            native_smoke: true
           - target: x86_64-pc-windows-msvc
             os: windows-latest
             archive: zip
@@ -139,6 +129,36 @@ jobs:
             dist/*.tar.gz
             dist/*.zip
 
+  cli-macos:
+    name: CLI (macOS universal targets)
+    needs: preflight
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+      - name: Build & package macOS CLI binaries (arm64 + x86_64)
+        shell: bash
+        run: |
+          TAG="${{ needs.preflight.outputs.tag }}"
+          for TARGET in aarch64-apple-darwin x86_64-apple-darwin; do
+            cargo build --release -p charta-cli --target "$TARGET"
+            if [[ "$TARGET" == "aarch64-apple-darwin" ]]; then
+              "target/${TARGET}/release/charta" --version
+            fi
+            NAME="charta-${TAG}-${TARGET}"
+            mkdir -p "dist/${NAME}"
+            cp "target/${TARGET}/release/charta" "dist/${NAME}/"
+            cp README.md LICENSE-MIT LICENSE-APACHE "dist/${NAME}/"
+            tar -C dist -czf "dist/${NAME}.tar.gz" "${NAME}"
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cli-macos
+          path: dist/*.tar.gz
+
   python-wheels:
     name: Python Wheel (${{ matrix.label }})
     needs: preflight
@@ -157,16 +177,6 @@ jobs:
             target: aarch64
             manylinux: auto
             before_linux: "dnf install -y fontconfig-devel || yum install -y fontconfig-devel"
-          - label: macos-x86_64
-            os: macos-latest
-            target: x86_64
-            manylinux: ""
-            before_linux: ""
-          - label: macos-aarch64
-            os: macos-latest
-            target: aarch64
-            manylinux: ""
-            before_linux: ""
           - label: windows-x64
             os: windows-latest
             target: x64
@@ -187,6 +197,30 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: wheel-${{ matrix.label }}
+          path: dist/*.whl
+
+  python-wheels-macos:
+    name: Python Wheel (macOS arm64 + x86_64)
+    needs: preflight
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build macOS aarch64 wheel
+        uses: PyO3/maturin-action@v1
+        with:
+          target: aarch64
+          args: --release --out dist
+      - name: Build macOS x86_64 wheel
+        uses: PyO3/maturin-action@v1
+        with:
+          target: x86_64
+          args: --release --out dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheel-macos
           path: dist/*.whl
 
   python-wheels-musl:
@@ -236,7 +270,7 @@ jobs:
 
   publish-pypi:
     name: Publish to PyPI
-    needs: [preflight, python-wheels, python-wheels-musl, python-sdist]
+    needs: [preflight, python-wheels, python-wheels-macos, python-wheels-musl, python-sdist]
     if: needs.preflight.outputs.is_dry_run == 'false'
     runs-on: ubuntu-latest
     environment:
@@ -388,7 +422,7 @@ jobs:
 
   github-release:
     name: Create GitHub Release
-    needs: [preflight, cli-binaries, wasm-npm]
+    needs: [preflight, cli-binaries, cli-macos, wasm-npm]
     if: needs.preflight.outputs.is_dry_run == 'false'
     runs-on: ubuntu-latest
     steps:
