@@ -210,7 +210,7 @@ jobs:
             curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
             export PATH="$HOME/.cargo/bin:$PATH"
             for d in /opt/python/cp312-*/bin; do PYBIN="$d"; break; done
-            "$PYBIN/pip" install --no-cache-dir maturin
+            "$PYBIN/pip" install --no-cache-dir "maturin>=1.16,<1.17"
             "$PYBIN/maturin" build --release --compatibility musllinux_1_2 -i "$PYBIN/python" --out dist
           '
       - uses: actions/upload-artifact@v4
