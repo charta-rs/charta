@@ -627,11 +627,11 @@ fn complex_scripts_arabic_hebrew_and_cjk_shape_wrap_and_render_deterministically
     <style>
       @page { size: 220pt 500pt; margin: 20pt; }
       body { font-size: 11pt; line-height: 1.5; }
-      .ar { font-family: "DejaVu Sans", "FreeSerif", "Unifont", sans-serif; }
-      .he { font-family: "DejaVu Sans", "Liberation Sans", "FreeSans", "Unifont", sans-serif; }
-      .zh { font-family: "Noto Serif CJK SC", "Noto Sans Mono CJK SC", "Unifont", sans-serif; }
-      .ja { font-family: "Noto Serif CJK JP", "IPAPGothic", "Unifont", sans-serif; }
-      .ko { font-family: "Noto Serif CJK KR", "Unifont", sans-serif; }
+      .ar { font-family: "DejaVu Sans", "Segoe UI", "Arial", "Geeza Pro", "FreeSerif", sans-serif; }
+      .he { font-family: "DejaVu Sans", "Segoe UI", "Arial", "Liberation Sans", "FreeSans", sans-serif; }
+      .zh { font-family: "Noto Sans CJK SC", "Noto Serif CJK SC", "WenQuanYi Zen Hei", "Microsoft YaHei", "SimSun", "PingFang SC", sans-serif; }
+      .ja { font-family: "Noto Sans CJK JP", "Noto Serif CJK JP", "WenQuanYi Zen Hei", "Yu Gothic", "Meiryo", "MS Gothic", "Hiragino Sans", "IPAPGothic", sans-serif; }
+      .ko { font-family: "Noto Sans CJK KR", "Noto Serif CJK KR", "WenQuanYi Zen Hei", "Malgun Gothic", "Apple SD Gothic Neo", sans-serif; }
     </style>
   </head>
   <body>
