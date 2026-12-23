@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-23
+
 ### Added
 - **Ecosystem & Adoption (Milestone 14):**
   - Real-world HTML+CSS Paged Media template suite (`templates/`) covering commercial B2B invoices with Factur-X / EN 16931 XML (`invoice-factur-x.html` + `invoice-factur-x.xml`), multi-page executive reports with named cover pages, `target-counter()`/`leader()` Tables of Contents, CSS GCPM footnotes, repeating `<thead>`/`<tfoot>` tables, and inline SVG charts (`multipage-report.html`), two-column CSS Grid resumes (`resume.html`), and RTL/BiDi Arabic, Hebrew, and CJK multilingual notices (`rtl-i18n-document.html`), verified end-to-end in `crates/charta/tests/real_world_templates.rs` for layout geometry, PDF/UA-1, PDF/A-2b/3b, and byte-for-byte determinism.
