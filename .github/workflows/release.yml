@@ -129,10 +129,10 @@ jobs:
             dist/*.tar.gz
             dist/*.zip
 
-  cli-macos:
-    name: CLI (macOS universal targets)
+  macos-release:
+    name: macOS CLI & Python Wheels (arm64 + x86_64)
     needs: preflight
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -149,15 +149,32 @@ jobs:
               "target/${TARGET}/release/charta" --version
             fi
             NAME="charta-${TAG}-${TARGET}"
-            mkdir -p "dist/${NAME}"
-            cp "target/${TARGET}/release/charta" "dist/${NAME}/"
-            cp README.md LICENSE-MIT LICENSE-APACHE "dist/${NAME}/"
-            tar -C dist -czf "dist/${NAME}.tar.gz" "${NAME}"
+            mkdir -p "dist-cli/${NAME}"
+            cp "target/${TARGET}/release/charta" "dist-cli/${NAME}/"
+            cp README.md LICENSE-MIT LICENSE-APACHE "dist-cli/${NAME}/"
+            tar -C dist-cli -czf "dist-cli/${NAME}.tar.gz" "${NAME}"
           done
       - uses: actions/upload-artifact@v4
         with:
           name: cli-macos
-          path: dist/*.tar.gz
+          path: dist-cli/*.tar.gz
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Build macOS aarch64 wheel
+        uses: PyO3/maturin-action@v1
+        with:
+          target: aarch64
+          args: --release --out dist-wheels
+      - name: Build macOS x86_64 wheel
+        uses: PyO3/maturin-action@v1
+        with:
+          target: x86_64
+          args: --release --out dist-wheels
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheel-macos
+          path: dist-wheels/*.whl
 
   python-wheels:
     name: Python Wheel (${{ matrix.label }})
@@ -197,30 +214,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: wheel-${{ matrix.label }}
-          path: dist/*.whl
-
-  python-wheels-macos:
-    name: Python Wheel (macOS arm64 + x86_64)
-    needs: preflight
-    runs-on: macos-15
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - name: Build macOS aarch64 wheel
-        uses: PyO3/maturin-action@v1
-        with:
-          target: aarch64
-          args: --release --out dist
-      - name: Build macOS x86_64 wheel
-        uses: PyO3/maturin-action@v1
-        with:
-          target: x86_64
-          args: --release --out dist
-      - uses: actions/upload-artifact@v4
-        with:
-          name: wheel-macos
           path: dist/*.whl
 
   python-wheels-musl:
@@ -270,7 +263,7 @@ jobs:
 
   publish-pypi:
     name: Publish to PyPI
-    needs: [preflight, python-wheels, python-wheels-macos, python-wheels-musl, python-sdist]
+    needs: [preflight, python-wheels, macos-release, python-wheels-musl, python-sdist]
     if: needs.preflight.outputs.is_dry_run == 'false'
     runs-on: ubuntu-latest
     environment:
@@ -422,7 +415,7 @@ jobs:
 
   github-release:
     name: Create GitHub Release
-    needs: [preflight, cli-binaries, cli-macos, wasm-npm]
+    needs: [preflight, cli-binaries, macos-release, wasm-npm]
     if: needs.preflight.outputs.is_dry_run == 'false'
     runs-on: ubuntu-latest
     steps:
