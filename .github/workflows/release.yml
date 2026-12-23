@@ -132,7 +132,7 @@ jobs:
   macos-release:
     name: macOS CLI & Python Wheels (arm64 + x86_64)
     needs: preflight
-    runs-on: macos-15
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -143,9 +143,9 @@ jobs:
         shell: bash
         run: |
           TAG="${{ needs.preflight.outputs.tag }}"
-          for TARGET in aarch64-apple-darwin x86_64-apple-darwin; do
+          for TARGET in x86_64-apple-darwin aarch64-apple-darwin; do
             cargo build --release -p charta-cli --target "$TARGET"
-            if [[ "$TARGET" == "aarch64-apple-darwin" ]]; then
+            if [[ "$TARGET" == "x86_64-apple-darwin" ]]; then
               "target/${TARGET}/release/charta" --version
             fi
             NAME="charta-${TAG}-${TARGET}"
