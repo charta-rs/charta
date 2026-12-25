@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-25
+
 ### Added
 - **Modern CSS Selectors, Cascade & Nesting (`charta-css`):**
   - Selectors Level 4 pseudo-classes `:not(<selector-list>)`, `:is(<selector-list>)`, `:where(<selector-list>)` with exact W3C specificity (`:where()` = `(0,0,0)`, `:is()`/`:not()` = max argument specificity, forgiving lists for `:is`/`:where`, unforgiving for `:not`, nesting capped at 32); structural pseudo-classes `:only-child`, `:first-of-type`, `:last-of-type`, `:only-of-type`, `:empty`, `:nth-last-child(An+B)`, `:nth-of-type(An+B)`, `:nth-last-of-type(An+B)`; and `::first-letter` / `::first-line` pseudo-elements (`StyleTree::first_letter_style`, `StyleTree::first_line_style`).
@@ -15,7 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Multi-Column Layout, `box-decoration-break: clone` & Form Controls (`charta-css`, `charta-layout`):**
   - CSS Multi-column Layout Level 1 (`crates/charta-layout/src/multicol.rs`): `column-count`, `column-width`, `columns` shorthand, `column-gap`, `column-rule` (width/style/color incl. CMYK), `column-span: all` segmentation, `column-fill: auto | balance` (binary-search height balancing), RTL column ordering, and cross-page fragmentation.
   - `box-decoration-break: slice | clone` repeating borders, padding, corner radii, and backgrounds cleanly on each fragmented page/column slice.
-  - Static print rendering for HTML form controls (`crates/charta-layout/src/forms.rs`): `<input>` (`text`, `email`, `url`, `tel`, `search`, `number`, `date`, `time`, `password` masked with `•`, `checkbox`, `radio`, `submit`/`button`/`reset`, `range`, `hidden` omitted), `<textarea>`, `<select>`, `<button>`, `<progress>`, `<meter>`, and `<fieldset>`/`<legend>` print defaults.
+  - Static print rendering for HTML form controls (`crates/charta-layout/src/forms.rs`): `<input>` (`text`, `email`, `url`, `tel`, `search`, `number`, `date`, `time`, `password` masked with pure vector dots, `checkbox` with pure vector checkmark, `radio`, `submit`/`button`/`reset`, `range`, `hidden` omitted), `<textarea>`, `<select>` (with pure vector dropdown triangle), `<button>`, `<progress>`, `<meter>`, and `<fieldset>`/`<legend>` print defaults, plus font-coverage fallbacks for synthesized list markers and ellipses under PDF/UA-1.
 - **Pure-Rust Hyphenation & Inline Typography (`charta-layout`, `charta-css`):**
   - Self-contained Knuth-Liang hyphenation engine (`crates/charta-layout/src/hyphenation.rs`, zero new dependencies, `wasm32`-compatible via `OnceLock`) with embedded English (`en`/`en-US`/`en-GB`), German (`de`), and French (`fr`) pattern tables, `HyphensMode::{None, Manual, Auto}`, `\u{00AD}`/`&shy;` handling, `strip_soft_hyphens`, and `split_at_best_hyphen`.
   - Wired `hyphens`, `font-feature-settings`, `font-variant-numeric` (`tnum`/`pnum`/`lnum`/`onum`/`frac`/`afrc`/`zero`), `word-spacing`, `text-overflow: ellipsis` (`…` with `...` fallback), and `::first-letter` / `::first-line` styling into `parley` inline shaping (`shape_inline_entries_with_pseudos`).
