@@ -5,6 +5,7 @@
 //! elements) using `compute_layout_with_measure`, and paginates multi-row / multi-column
 //! flex and grid containers cleanly across page breaks.
 
+use std::collections::HashMap;
 use std::path::Path;
 
 use charta_css::{
@@ -31,18 +32,17 @@ use taffy::{
 use crate::accessibility::DomTagMap;
 use crate::block::{
     BlockChild, BlockNode, CounterEnv, Paginator, build_block_element, build_pseudo_block,
-    has_active_layer, has_visible_box, layout_replaced_unpaginated,
-    measure_replaced_intrinsic_widths, wrap_unpaginated_box,
+    collapse_margins, has_active_layer, has_visible_box, layout_replaced_unpaginated,
+    measure_replaced_intrinsic_widths, resolve_block_target_height, wrap_unpaginated_box,
 };
-use crate::inline::{ActiveDecorations, InlineItem, TextBrush};
+use crate::inline::{ActiveDecorations, InlineItem, PreparedInline, TextBrush};
 use crate::media::{
     ReplacedNode, build_img_node, build_svg_node, resolve_background_layers,
     resolve_replaced_content_size,
 };
 use crate::table::{
-    TableNode, build_table_node, layout_table_paginated, layout_unpaginated_children,
-    layout_unpaginated_table, measure_block_intrinsic_widths, measure_table_intrinsic_widths,
-    translate_fragments,
+    TableNode, build_table_node, layout_table_paginated, layout_unpaginated_table,
+    measure_table_intrinsic_widths, translate_fragments,
 };
 use crate::{Fragment, FragmentKind, FragmentTag, LayoutError, Rect, ResolvedBackgroundLayer};
 
@@ -247,7 +247,8 @@ fn flush_anonymous_text_item(
         InlineItem::LineBreak { .. }
         | InlineItem::TargetCounter { .. }
         | InlineItem::Leader { .. }
-        | InlineItem::FootnoteCall(_) => true,
+        | InlineItem::FootnoteCall(_)
+        | InlineItem::ListMarker { .. } => true,
         InlineItem::Text {
             text,
             preserve_whitespace,
@@ -272,6 +273,7 @@ fn flush_anonymous_text_item(
         anon_style.display = CssDisplay::Block;
         out.push(FlexGridItem::Block(BlockNode {
             id: None,
+            node_id: None,
             tag: container_tag,
             style: anon_style.clone(),
             background_layers: Vec::new(),
@@ -306,10 +308,136 @@ struct ComputedTaffy<'a> {
     direct_children: Vec<TaffyNodeId>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum AvailKey {
+    Definite(u32),
+    MinContent,
+    MaxContent,
+}
+
+impl AvailKey {
+    fn from_space(space: AvailableSpace) -> Self {
+        match space {
+            AvailableSpace::Definite(v) => Self::Definite(f32_bits(v)),
+            AvailableSpace::MinContent => Self::MinContent,
+            AvailableSpace::MaxContent => Self::MaxContent,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct MeasureKey {
+    kind: u8,
+    node_ptr: usize,
+    known_w: Option<u32>,
+    known_h: Option<u32>,
+    avail_w: AvailKey,
+    avail_h: AvailKey,
+}
+
+#[inline]
+fn f32_bits(v: f32) -> u32 {
+    if v == 0.0 {
+        0.0_f32.to_bits()
+    } else if v.is_nan() {
+        f32::NAN.to_bits()
+    } else {
+        v.to_bits()
+    }
+}
+
+/// Pure memoization cache scoped to a single immutable borrowed layout call.
+///
+/// Keys are immutable node addresses and normalized IEEE-754 bit patterns.
+/// Maps are only queried by exact key and never iterated, preserving 100%
+/// deterministic output across platforms (`x86_64` and `wasm32`).
+#[derive(Default)]
+struct TaffySession {
+    measure_cache: HashMap<MeasureKey, Size<f32>>,
+    prepared_inlines: HashMap<usize, PreparedInline>,
+    inline_intrinsic_widths: HashMap<usize, (f32, f32)>,
+    inline_height_cache: HashMap<(usize, u32), Option<f32>>,
+    block_content_intrinsic_widths: HashMap<usize, (f32, f32)>,
+    block_intrinsic_widths: HashMap<usize, (f32, f32)>,
+    fg_intrinsic_widths: HashMap<usize, (f32, f32)>,
+    table_intrinsic_widths: HashMap<usize, (f32, f32)>,
+    block_children_height_cache: HashMap<(usize, u32), f32>,
+    table_height_cache: HashMap<(usize, u32), f32>,
+    fg_height_cache: HashMap<(usize, u32), f32>,
+}
+
+impl TaffySession {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn take_or_prepare_inline(
+        &mut self,
+        child_ptr: usize,
+        items: &[InlineItem],
+        style: &ComputedStyle,
+        font_cx: &mut ParleyFontContext,
+        layout_cx: &mut LayoutContext<TextBrush>,
+    ) -> PreparedInline {
+        if let Some(prepared) = self.prepared_inlines.remove(&child_ptr) {
+            return prepared;
+        }
+        PreparedInline::prepare(items, style, font_cx, layout_cx)
+    }
+
+    fn inline_widths(
+        &mut self,
+        child_ptr: usize,
+        items: &[InlineItem],
+        style: &ComputedStyle,
+        font_cx: &mut ParleyFontContext,
+        layout_cx: &mut LayoutContext<TextBrush>,
+    ) -> (f32, f32) {
+        if let Some(&cached) = self.inline_intrinsic_widths.get(&child_ptr) {
+            return cached;
+        }
+        let prepared = self.take_or_prepare_inline(child_ptr, items, style, font_cx, layout_cx);
+        let widths = prepared.content_widths();
+        self.prepared_inlines.insert(child_ptr, prepared);
+        self.inline_intrinsic_widths.insert(child_ptr, widths);
+        widths
+    }
+
+    fn inline_height(
+        &mut self,
+        child_ptr: usize,
+        items: &[InlineItem],
+        style: &ComputedStyle,
+        width: Pt,
+        font_cx: &mut ParleyFontContext,
+        layout_cx: &mut LayoutContext<TextBrush>,
+    ) -> Option<f32> {
+        let wrap_w = width.raw().max(1.0);
+        let key = (child_ptr, f32_bits(wrap_w));
+        if let Some(&cached) = self.inline_height_cache.get(&key) {
+            return cached;
+        }
+        let mut prepared = self.take_or_prepare_inline(child_ptr, items, style, font_cx, layout_cx);
+        self.inline_intrinsic_widths
+            .entry(child_ptr)
+            .or_insert_with(|| prepared.content_widths());
+        let lines = prepared.break_lines(width);
+        let result = if lines.is_empty() {
+            None
+        } else {
+            Some(lines.iter().map(|l| l.height.raw()).sum::<f32>())
+        };
+        self.prepared_inlines.insert(child_ptr, prepared);
+        self.inline_height_cache.insert(key, result);
+        result
+    }
+}
+
 /// Builds a `TaffyTree` for `node` and computes layout at `border_box_width` (with unconstrained height).
 fn compute_taffy_tree<'a>(
     node: &'a FlexGridNode,
     border_box_width: Pt,
+    session: &mut TaffySession,
     font_cx: &mut ParleyFontContext,
     layout_cx: &mut LayoutContext<TextBrush>,
 ) -> ComputedTaffy<'a> {
@@ -330,7 +458,14 @@ fn compute_taffy_tree<'a>(
             let Some(ctx) = node_context else {
                 return Size::ZERO;
             };
-            measure_taffy_leaf(ctx, known_dimensions, available_space, font_cx, layout_cx)
+            measure_taffy_leaf(
+                ctx,
+                known_dimensions,
+                available_space,
+                session,
+                font_cx,
+                layout_cx,
+            )
         },
     );
 
@@ -415,14 +550,46 @@ fn measure_taffy_leaf(
     ctx: &TaffyItemCtx<'_>,
     known_dimensions: Size<Option<f32>>,
     available_space: Size<AvailableSpace>,
+    session: &mut TaffySession,
     font_cx: &mut ParleyFontContext,
     layout_cx: &mut LayoutContext<TextBrush>,
 ) -> Size<f32> {
-    match ctx {
+    let key = match ctx {
+        TaffyItemCtx::Container(_) => return Size::ZERO,
+        TaffyItemCtx::Block(block) => MeasureKey {
+            kind: 0,
+            node_ptr: std::ptr::from_ref(*block) as usize,
+            known_w: known_dimensions.width.map(f32_bits),
+            known_h: known_dimensions.height.map(f32_bits),
+            avail_w: AvailKey::from_space(available_space.width),
+            avail_h: AvailKey::from_space(available_space.height),
+        },
+        TaffyItemCtx::Table(table) => MeasureKey {
+            kind: 1,
+            node_ptr: std::ptr::from_ref(*table) as usize,
+            known_w: known_dimensions.width.map(f32_bits),
+            known_h: known_dimensions.height.map(f32_bits),
+            avail_w: AvailKey::from_space(available_space.width),
+            avail_h: AvailKey::from_space(available_space.height),
+        },
+        TaffyItemCtx::Replaced(replaced) => MeasureKey {
+            kind: 2,
+            node_ptr: std::ptr::from_ref(*replaced) as usize,
+            known_w: known_dimensions.width.map(f32_bits),
+            known_h: known_dimensions.height.map(f32_bits),
+            avail_w: AvailKey::from_space(available_space.width),
+            avail_h: AvailKey::from_space(available_space.height),
+        },
+    };
+    if let Some(&cached) = session.measure_cache.get(&key) {
+        return cached;
+    }
+
+    let size = match ctx {
         TaffyItemCtx::Container(_) => Size::ZERO,
         TaffyItemCtx::Block(block) => {
             let (raw_min, raw_max) =
-                measure_block_content_intrinsic_widths(block, font_cx, layout_cx);
+                measure_block_content_intrinsic_widths_cached(block, session, font_cx, layout_cx);
             let content_w = match available_space.width {
                 AvailableSpace::MinContent => raw_min,
                 AvailableSpace::MaxContent => raw_max,
@@ -441,14 +608,13 @@ fn measure_taffy_leaf(
             } else if block.is_hr {
                 1.0
             } else {
-                let (h, _) = layout_unpaginated_children(
-                    &block.children,
-                    Pt::ZERO,
+                measure_block_children_height_cached(
+                    block,
                     Pt(content_w.max(1.0)),
+                    session,
                     font_cx,
                     layout_cx,
-                );
-                h
+                )
             };
             Size {
                 width: content_w.max(0.0),
@@ -456,7 +622,15 @@ fn measure_taffy_leaf(
             }
         }
         TaffyItemCtx::Table(table) => {
-            let (raw_min, raw_max) = measure_table_intrinsic_widths(table, font_cx, layout_cx);
+            let table_ptr = std::ptr::from_ref(*table) as usize;
+            let (raw_min, raw_max) =
+                if let Some(&cached) = session.table_intrinsic_widths.get(&table_ptr) {
+                    cached
+                } else {
+                    let widths = measure_table_intrinsic_widths(table, font_cx, layout_cx);
+                    session.table_intrinsic_widths.insert(table_ptr, widths);
+                    widths
+                };
             let bw = table.style.borders.widths();
             let h_chrome = table.style.margin.horizontal().raw()
                 + bw.horizontal().raw()
@@ -476,13 +650,16 @@ fn measure_taffy_leaf(
                     }
                 }
             };
-            let (h, _) = layout_unpaginated_table(
-                table,
-                Pt::ZERO,
-                Pt(content_w.max(1.0)),
-                font_cx,
-                layout_cx,
-            );
+            let clamped_w = content_w.max(1.0);
+            let h_key = (table_ptr, f32_bits(clamped_w));
+            let h = if let Some(&cached_h) = session.table_height_cache.get(&h_key) {
+                cached_h
+            } else {
+                let (computed_h, _) =
+                    layout_unpaginated_table(table, Pt::ZERO, Pt(clamped_w), font_cx, layout_cx);
+                session.table_height_cache.insert(h_key, computed_h);
+                computed_h
+            };
             Size {
                 width: content_w.max(0.0),
                 height: h.max(0.0),
@@ -532,35 +709,90 @@ fn measure_taffy_leaf(
                 height: h.max(0.0),
             }
         }
-    }
+    };
+
+    session.measure_cache.insert(key, size);
+    size
 }
 
 /// Computes content-box `(min_content, max_content)` width of a `BlockNode`'s children
 /// (excluding the block's own margin/border/padding, because Taffy adds those).
-fn measure_block_content_intrinsic_widths(
+fn measure_block_content_intrinsic_widths_cached(
     block: &BlockNode,
+    session: &mut TaffySession,
     font_cx: &mut ParleyFontContext,
     layout_cx: &mut LayoutContext<TextBrush>,
 ) -> (f32, f32) {
+    let block_ptr = std::ptr::from_ref(block) as usize;
+    if let Some(&cached) = session.block_content_intrinsic_widths.get(&block_ptr) {
+        return cached;
+    }
+
     let mut min_w = 0.0_f32;
     let mut max_w = 0.0_f32;
     for child in &block.children {
         let (c_min, c_max) = match child {
             BlockChild::Inline { items, style, .. } => {
-                let prepared =
-                    crate::inline::PreparedInline::prepare(items, style, font_cx, layout_cx);
-                prepared.content_widths()
+                let child_ptr = std::ptr::from_ref(child) as usize;
+                session.inline_widths(child_ptr, items, style, font_cx, layout_cx)
             }
-            BlockChild::Block(b) => measure_block_intrinsic_widths(b, font_cx, layout_cx),
-            BlockChild::Table(t) => measure_table_intrinsic_widths(t, font_cx, layout_cx),
-            BlockChild::FlexGrid(fg) => measure_flex_grid_intrinsic_widths(fg, font_cx, layout_cx),
+            BlockChild::Block(b) => {
+                measure_block_intrinsic_widths_cached(b, session, font_cx, layout_cx)
+            }
+            BlockChild::Table(t) => {
+                let t_ptr = std::ptr::from_ref(t) as usize;
+                if let Some(&cached) = session.table_intrinsic_widths.get(&t_ptr) {
+                    cached
+                } else {
+                    let widths = measure_table_intrinsic_widths(t, font_cx, layout_cx);
+                    session.table_intrinsic_widths.insert(t_ptr, widths);
+                    widths
+                }
+            }
+            BlockChild::FlexGrid(fg) => {
+                measure_flex_grid_intrinsic_widths_cached(fg, session, font_cx, layout_cx)
+            }
             BlockChild::Replaced(r) => measure_replaced_intrinsic_widths(r),
             BlockChild::RunningElement { .. } => (0.0, 0.0),
         };
         min_w = min_w.max(c_min);
         max_w = max_w.max(c_max);
     }
-    (min_w, max_w)
+
+    let res = (min_w, max_w);
+    session
+        .block_content_intrinsic_widths
+        .insert(block_ptr, res);
+    res
+}
+
+fn measure_block_intrinsic_widths_cached(
+    block: &BlockNode,
+    session: &mut TaffySession,
+    font_cx: &mut ParleyFontContext,
+    layout_cx: &mut LayoutContext<TextBrush>,
+) -> (f32, f32) {
+    let block_ptr = std::ptr::from_ref(block) as usize;
+    if let Some(&cached) = session.block_intrinsic_widths.get(&block_ptr) {
+        return cached;
+    }
+
+    let bw = block.style.borders.widths();
+    let chrome = block.style.margin.horizontal().raw()
+        + bw.horizontal().raw()
+        + block.style.padding.horizontal().raw();
+
+    let res = if let SizeValue::Length(pt) = block.style.width {
+        let w = pt.raw().max(0.0) + chrome;
+        (w, w)
+    } else {
+        let (min_w, max_w) =
+            measure_block_content_intrinsic_widths_cached(block, session, font_cx, layout_cx);
+        (min_w + chrome, max_w + chrome)
+    };
+
+    session.block_intrinsic_widths.insert(block_ptr, res);
+    res
 }
 
 /// Computes outer `(min_content, max_content)` width of a [`FlexGridNode`] (for tables or nested containers).
@@ -569,57 +801,484 @@ pub(crate) fn measure_flex_grid_intrinsic_widths(
     font_cx: &mut ParleyFontContext,
     layout_cx: &mut LayoutContext<TextBrush>,
 ) -> (f32, f32) {
+    let mut session = TaffySession::new();
+    measure_flex_grid_intrinsic_widths_cached(node, &mut session, font_cx, layout_cx)
+}
+
+fn measure_flex_grid_intrinsic_widths_cached(
+    node: &FlexGridNode,
+    session: &mut TaffySession,
+    font_cx: &mut ParleyFontContext,
+    layout_cx: &mut LayoutContext<TextBrush>,
+) -> (f32, f32) {
+    let fg_ptr = std::ptr::from_ref(node) as usize;
+    if let Some(&cached) = session.fg_intrinsic_widths.get(&fg_ptr) {
+        return cached;
+    }
+
     let bw = node.style.borders.widths();
     let chrome = node.style.margin.horizontal().raw()
         + bw.horizontal().raw()
         + node.style.padding.horizontal().raw();
 
-    if let SizeValue::Length(pt) = node.style.width {
+    let res = if let SizeValue::Length(pt) = node.style.width {
         let w = match node.style.box_sizing {
             CssBoxSizing::BorderBox => pt.raw().max(0.0) + node.style.margin.horizontal().raw(),
             CssBoxSizing::ContentBox => pt.raw().max(0.0) + chrome,
         };
-        return (w, w);
-    }
+        (w, w)
+    } else {
+        let is_row = matches!(
+            node.style.display,
+            CssDisplay::Grid | CssDisplay::InlineGrid
+        ) || matches!(
+            node.style.flex_direction,
+            CssFlexDirection::Row | CssFlexDirection::RowReverse
+        );
 
-    let is_row = matches!(
-        node.style.display,
-        CssDisplay::Grid | CssDisplay::InlineGrid
-    ) || matches!(
-        node.style.flex_direction,
-        CssFlexDirection::Row | CssFlexDirection::RowReverse
-    );
+        let gap_x = match &node.style.column_gap {
+            SizeValue::Length(pt) => pt.raw().max(0.0),
+            SizeValue::Calc(expr) if expr.is_percent_free() => {
+                expr.evaluate(Pt::ZERO).raw().max(0.0)
+            }
+            SizeValue::Auto | SizeValue::Percent(_) | SizeValue::Calc(_) => 0.0,
+        };
 
-    let gap_x = match &node.style.column_gap {
-        SizeValue::Length(pt) => pt.raw().max(0.0),
-        SizeValue::Calc(expr) if expr.is_percent_free() => expr.evaluate(Pt::ZERO).raw().max(0.0),
-        SizeValue::Auto | SizeValue::Percent(_) | SizeValue::Calc(_) => 0.0,
+        let mut min_w = 0.0_f32;
+        let mut max_w = 0.0_f32;
+        for (idx, item) in node.children.iter().enumerate() {
+            let (c_min, c_max) = match item {
+                FlexGridItem::FlexGrid(fg) => {
+                    measure_flex_grid_intrinsic_widths_cached(fg, session, font_cx, layout_cx)
+                }
+                FlexGridItem::Block(b) => {
+                    measure_block_intrinsic_widths_cached(b, session, font_cx, layout_cx)
+                }
+                FlexGridItem::Table(t) => {
+                    let t_ptr = std::ptr::from_ref(t) as usize;
+                    if let Some(&cached) = session.table_intrinsic_widths.get(&t_ptr) {
+                        cached
+                    } else {
+                        let widths = measure_table_intrinsic_widths(t, font_cx, layout_cx);
+                        session.table_intrinsic_widths.insert(t_ptr, widths);
+                        widths
+                    }
+                }
+                FlexGridItem::Replaced(r) => measure_replaced_intrinsic_widths(r),
+            };
+            if is_row {
+                min_w = min_w.max(c_min);
+                if idx > 0 {
+                    max_w += gap_x;
+                }
+                max_w += c_max;
+            } else {
+                min_w = min_w.max(c_min);
+                max_w = max_w.max(c_max);
+            }
+        }
+
+        (min_w + chrome, max_w + chrome)
     };
 
-    let mut min_w = 0.0_f32;
-    let mut max_w = 0.0_f32;
-    for (idx, item) in node.children.iter().enumerate() {
-        let (c_min, c_max) = match item {
-            FlexGridItem::FlexGrid(fg) => {
-                measure_flex_grid_intrinsic_widths(fg, font_cx, layout_cx)
+    session.fg_intrinsic_widths.insert(fg_ptr, res);
+    res
+}
+
+/// Computes unpaginated height of a `BlockNode`'s children without allocating `Fragment`s.
+#[allow(clippy::too_many_lines)]
+fn measure_block_children_height_cached(
+    block: &BlockNode,
+    width: Pt,
+    session: &mut TaffySession,
+    font_cx: &mut ParleyFontContext,
+    layout_cx: &mut LayoutContext<TextBrush>,
+) -> f32 {
+    let block_ptr = std::ptr::from_ref(block) as usize;
+    let key = (block_ptr, f32_bits(width.raw()));
+    if let Some(&cached) = session.block_children_height_cache.get(&key) {
+        return cached;
+    }
+
+    let mut cursor_y = 0.0_f32;
+    let mut pending_margin = Pt::ZERO;
+    let mut has_prev = false;
+
+    for child in &block.children {
+        match child {
+            BlockChild::RunningElement { .. } => {}
+            BlockChild::Inline { items, style, .. } => {
+                let child_ptr = std::ptr::from_ref(child) as usize;
+                let Some(h) =
+                    session.inline_height(child_ptr, items, style, width, font_cx, layout_cx)
+                else {
+                    continue;
+                };
+                if has_prev && pending_margin.raw() > 0.0 {
+                    cursor_y += pending_margin.raw();
+                    pending_margin = Pt::ZERO;
+                }
+                cursor_y += h;
+                has_prev = true;
             }
-            FlexGridItem::Block(b) => measure_block_intrinsic_widths(b, font_cx, layout_cx),
-            FlexGridItem::Table(t) => measure_table_intrinsic_widths(t, font_cx, layout_cx),
-            FlexGridItem::Replaced(r) => measure_replaced_intrinsic_widths(r),
-        };
-        if is_row {
-            min_w = min_w.max(c_min);
-            if idx > 0 {
-                max_w += gap_x;
+            BlockChild::Block(child_block) => {
+                if matches!(
+                    child_block.style.position,
+                    charta_css::Position::Absolute | charta_css::Position::Fixed
+                ) {
+                    continue;
+                }
+                if has_prev {
+                    cursor_y +=
+                        collapse_margins(pending_margin, child_block.style.margin.top).raw();
+                } else {
+                    cursor_y += child_block.style.margin.top.raw();
+                }
+
+                let bw_box =
+                    Pt((width.raw() - child_block.style.margin.horizontal().raw()).max(1.0));
+                let b_edges = child_block.style.borders.widths();
+                let inner_w = Pt((bw_box.raw()
+                    - b_edges.horizontal().raw()
+                    - child_block.style.padding.horizontal().raw())
+                .max(1.0));
+                let top_chrome = b_edges.top.raw() + child_block.style.padding.top.raw();
+                let bottom_chrome = b_edges.bottom.raw() + child_block.style.padding.bottom.raw();
+
+                let inner_h = if child_block.is_hr {
+                    1.0
+                } else {
+                    measure_block_children_height_cached(
+                        child_block,
+                        inner_w,
+                        session,
+                        font_cx,
+                        layout_cx,
+                    )
+                };
+                let natural_box_h = top_chrome + inner_h + bottom_chrome;
+                let box_h = resolve_block_target_height(
+                    &child_block.style,
+                    natural_box_h,
+                    top_chrome + bottom_chrome,
+                );
+
+                cursor_y += box_h;
+                pending_margin = child_block.style.margin.bottom;
+                has_prev = true;
             }
-            max_w += c_max;
-        } else {
-            min_w = min_w.max(c_min);
-            max_w = max_w.max(c_max);
+            BlockChild::FlexGrid(fg) => {
+                if has_prev {
+                    cursor_y += collapse_margins(pending_margin, fg.style.margin.top).raw();
+                } else {
+                    cursor_y += fg.style.margin.top.raw();
+                }
+
+                let fg_h =
+                    measure_flex_grid_height_with_session(fg, width, session, font_cx, layout_cx);
+                cursor_y += fg_h;
+                pending_margin = fg.style.margin.bottom;
+                has_prev = true;
+            }
+            BlockChild::Table(nested_table) => {
+                if has_prev {
+                    cursor_y +=
+                        collapse_margins(pending_margin, nested_table.style.margin.top).raw();
+                } else {
+                    cursor_y += nested_table.style.margin.top.raw();
+                }
+
+                let t_ptr = std::ptr::from_ref(nested_table) as usize;
+                let h_key = (t_ptr, f32_bits(width.raw()));
+                let t_h = if let Some(&cached_h) = session.table_height_cache.get(&h_key) {
+                    cached_h
+                } else {
+                    let (computed_h, _) =
+                        layout_unpaginated_table(nested_table, Pt::ZERO, width, font_cx, layout_cx);
+                    session.table_height_cache.insert(h_key, computed_h);
+                    computed_h
+                };
+                cursor_y += t_h;
+                pending_margin = nested_table.style.margin.bottom;
+                has_prev = true;
+            }
+            BlockChild::Replaced(replaced) => {
+                if has_prev {
+                    cursor_y += collapse_margins(pending_margin, replaced.style.margin.top).raw();
+                } else {
+                    cursor_y += replaced.style.margin.top.raw();
+                }
+
+                let (r_h, _) = layout_replaced_unpaginated(replaced, Pt::ZERO, width);
+                cursor_y += r_h;
+                pending_margin = replaced.style.margin.bottom;
+                has_prev = true;
+            }
         }
     }
 
-    (min_w + chrome, max_w + chrome)
+    session.block_children_height_cache.insert(key, cursor_y);
+    cursor_y
+}
+
+fn measure_flex_grid_height_with_session(
+    node: &FlexGridNode,
+    container_width: Pt,
+    session: &mut TaffySession,
+    font_cx: &mut ParleyFontContext,
+    layout_cx: &mut LayoutContext<TextBrush>,
+) -> f32 {
+    let (border_box_w, _) = resolve_outer_flex_grid_box(&node.style, Pt::ZERO, container_width);
+    let key = (
+        std::ptr::from_ref(node) as usize,
+        f32_bits(border_box_w.raw()),
+    );
+    if let Some(&cached) = session.fg_height_cache.get(&key) {
+        return cached;
+    }
+
+    let computed = compute_taffy_tree(node, border_box_w, session, font_cx, layout_cx);
+    let h = computed
+        .tree
+        .layout(computed.root)
+        .map_or(0.0, |l| l.size.height.max(0.0));
+    session.fg_height_cache.insert(key, h);
+    h
+}
+
+/// Unpaginated block/inline/nested-table/flex-grid flow relative to `(origin_x, 0.0)`,
+/// reusing cached `PreparedInline`s and nested `FlexGrid` measurements from `session`.
+#[allow(clippy::too_many_lines)]
+fn layout_children_cached(
+    children: &[BlockChild],
+    origin_x: Pt,
+    width: Pt,
+    session: &mut TaffySession,
+    font_cx: &mut ParleyFontContext,
+    layout_cx: &mut LayoutContext<TextBrush>,
+) -> (f32, Vec<Fragment>) {
+    let mut cursor_y = 0.0_f32;
+    let mut pending_margin = Pt::ZERO;
+    let mut has_prev = false;
+    let mut out = Vec::new();
+
+    for child in children {
+        match child {
+            BlockChild::RunningElement { .. } => {}
+            BlockChild::Inline {
+                items, style, tag, ..
+            } => {
+                let child_ptr = std::ptr::from_ref(child) as usize;
+                let mut prepared =
+                    session.take_or_prepare_inline(child_ptr, items, style, font_cx, layout_cx);
+                let lines = prepared.break_lines(width);
+                session.prepared_inlines.insert(child_ptr, prepared);
+                if lines.is_empty() {
+                    continue;
+                }
+                if has_prev && pending_margin.raw() > 0.0 {
+                    cursor_y += pending_margin.raw();
+                    pending_margin = Pt::ZERO;
+                }
+                for line in lines {
+                    let h = line.height.raw();
+                    out.push(Fragment {
+                        rect: Rect {
+                            x: origin_x,
+                            y: Pt(cursor_y),
+                            width,
+                            height: line.height,
+                        },
+                        kind: FragmentKind::TextLine {
+                            runs: line.runs,
+                            baseline: line.baseline,
+                        },
+                        tag: *tag,
+                    });
+                    cursor_y += h;
+                }
+                has_prev = true;
+            }
+            BlockChild::Block(block) => {
+                if matches!(
+                    block.style.position,
+                    charta_css::Position::Absolute | charta_css::Position::Fixed
+                ) {
+                    continue;
+                }
+                if has_prev {
+                    cursor_y += collapse_margins(pending_margin, block.style.margin.top).raw();
+                } else {
+                    cursor_y += block.style.margin.top.raw();
+                }
+
+                let bx = Pt(origin_x.raw() + block.style.margin.left.raw());
+                let bw_box = Pt((width.raw() - block.style.margin.horizontal().raw()).max(1.0));
+                let b_edges = block.style.borders.widths();
+                let inner_x = Pt(bx.raw() + b_edges.left.raw() + block.style.padding.left.raw());
+                let inner_w = Pt((bw_box.raw()
+                    - b_edges.horizontal().raw()
+                    - block.style.padding.horizontal().raw())
+                .max(1.0));
+                let top_chrome = b_edges.top.raw() + block.style.padding.top.raw();
+                let bottom_chrome = b_edges.bottom.raw() + block.style.padding.bottom.raw();
+
+                let box_top = cursor_y;
+                let (inner_h, mut inner_frags) = if block.is_hr {
+                    (1.0, Vec::new())
+                } else {
+                    layout_children_cached(
+                        &block.children,
+                        inner_x,
+                        inner_w,
+                        session,
+                        font_cx,
+                        layout_cx,
+                    )
+                };
+                let natural_box_h = top_chrome + inner_h + bottom_chrome;
+                let box_h = resolve_block_target_height(
+                    &block.style,
+                    natural_box_h,
+                    top_chrome + bottom_chrome,
+                );
+
+                translate_fragments(&mut inner_frags, 0.0, box_top + top_chrome);
+
+                // Resolve `position: absolute` children if this unpaginated block is `position: relative`.
+                if block.style.position == charta_css::Position::Relative {
+                    let abs_children: Vec<(usize, &BlockChild)> = block
+                        .children
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, c)| {
+                            crate::positioned::child_style(c)
+                                .is_some_and(|s| s.position == charta_css::Position::Absolute)
+                        })
+                        .collect();
+                    if !abs_children.is_empty() {
+                        let pad_box = Rect {
+                            x: Pt(bx.raw() + b_edges.left.raw()),
+                            y: Pt(box_top + b_edges.top.raw()),
+                            width: Pt((bw_box.raw() - b_edges.horizontal().raw()).max(0.0)),
+                            height: Pt((box_h - b_edges.vertical().raw()).max(0.0)),
+                        };
+                        let mut neg_g = Vec::new();
+                        let mut pos_g = Vec::new();
+                        for (ord, abs_ch) in abs_children {
+                            let (z, frags, _) = crate::positioned::layout_out_of_flow_box(
+                                abs_ch,
+                                pad_box,
+                                inner_x,
+                                Pt(box_top + top_chrome),
+                                font_cx,
+                                layout_cx,
+                            );
+                            let grp = crate::positioned::LayeredGroup {
+                                z_index: z,
+                                dom_order: ord,
+                                fragments: frags,
+                            };
+                            if z < 0 {
+                                neg_g.push(grp);
+                            } else {
+                                pos_g.push(grp);
+                            }
+                        }
+                        neg_g.sort_by_key(|g| (g.z_index, g.dom_order));
+                        pos_g.sort_by_key(|g| (g.z_index, g.dom_order));
+                        let mut combined = Vec::new();
+                        for g in neg_g {
+                            combined.extend(g.fragments);
+                        }
+                        combined.extend(inner_frags);
+                        for g in pos_g {
+                            combined.extend(g.fragments);
+                        }
+                        inner_frags = combined;
+                    }
+                }
+
+                let box_rect = Rect {
+                    x: bx,
+                    y: Pt(box_top),
+                    width: bw_box,
+                    height: Pt(box_h),
+                };
+                let mut box_frags = Vec::new();
+                wrap_unpaginated_box(
+                    box_rect,
+                    &block.style,
+                    &block.background_layers,
+                    inner_frags,
+                    &mut box_frags,
+                );
+                if block.style.position == charta_css::Position::Relative {
+                    let (dx, dy) =
+                        crate::positioned::resolve_relative_offset(&block.style, width, Pt(box_h));
+                    if dx != 0.0 || dy != 0.0 {
+                        translate_fragments(&mut box_frags, dx, dy);
+                    }
+                }
+                out.extend(box_frags);
+
+                cursor_y += box_h;
+                pending_margin = block.style.margin.bottom;
+                has_prev = true;
+            }
+            BlockChild::FlexGrid(fg) => {
+                if has_prev {
+                    cursor_y += collapse_margins(pending_margin, fg.style.margin.top).raw();
+                } else {
+                    cursor_y += fg.style.margin.top.raw();
+                }
+
+                let (fg_h, mut fg_frags) = layout_unpaginated_flex_grid_with_session(
+                    fg, origin_x, width, session, font_cx, layout_cx,
+                );
+                translate_fragments(&mut fg_frags, 0.0, cursor_y);
+                out.extend(fg_frags);
+
+                cursor_y += fg_h;
+                pending_margin = fg.style.margin.bottom;
+                has_prev = true;
+            }
+            BlockChild::Table(nested_table) => {
+                if has_prev {
+                    cursor_y +=
+                        collapse_margins(pending_margin, nested_table.style.margin.top).raw();
+                } else {
+                    cursor_y += nested_table.style.margin.top.raw();
+                }
+
+                let (t_h, mut t_frags) =
+                    layout_unpaginated_table(nested_table, origin_x, width, font_cx, layout_cx);
+                translate_fragments(&mut t_frags, 0.0, cursor_y);
+                out.extend(t_frags);
+
+                cursor_y += t_h;
+                pending_margin = nested_table.style.margin.bottom;
+                has_prev = true;
+            }
+            BlockChild::Replaced(replaced) => {
+                if has_prev {
+                    cursor_y += collapse_margins(pending_margin, replaced.style.margin.top).raw();
+                } else {
+                    cursor_y += replaced.style.margin.top.raw();
+                }
+
+                let (r_h, mut r_frags) = layout_replaced_unpaginated(replaced, origin_x, width);
+                translate_fragments(&mut r_frags, 0.0, cursor_y);
+                out.extend(r_frags);
+
+                cursor_y += r_h;
+                pending_margin = replaced.style.margin.bottom;
+                has_prev = true;
+            }
+        }
+    }
+
+    (cursor_y, out)
 }
 
 /// Measures the full unsplit height of a [`FlexGridNode`] at `container_width`.
@@ -629,12 +1288,8 @@ pub(crate) fn measure_flex_grid_height(
     font_cx: &mut ParleyFontContext,
     layout_cx: &mut LayoutContext<TextBrush>,
 ) -> f32 {
-    let (border_box_w, _) = resolve_outer_flex_grid_box(&node.style, Pt::ZERO, container_width);
-    let computed = compute_taffy_tree(node, border_box_w, font_cx, layout_cx);
-    computed
-        .tree
-        .layout(computed.root)
-        .map_or(0.0, |l| l.size.height.max(0.0))
+    let mut session = TaffySession::new();
+    measure_flex_grid_height_with_session(node, container_width, &mut session, font_cx, layout_cx)
 }
 
 /// Measures the minimum starting height of a [`FlexGridNode`] (its first row/band + top chrome).
@@ -645,7 +1300,8 @@ pub(crate) fn measure_flex_grid_min_start_height(
     layout_cx: &mut LayoutContext<TextBrush>,
 ) -> f32 {
     let (border_box_w, _) = resolve_outer_flex_grid_box(&node.style, Pt::ZERO, container_width);
-    let computed = compute_taffy_tree(node, border_box_w, font_cx, layout_cx);
+    let mut session = TaffySession::new();
+    let computed = compute_taffy_tree(node, border_box_w, &mut session, font_cx, layout_cx);
     let root_h = computed
         .tree
         .layout(computed.root)
@@ -666,9 +1322,28 @@ pub(crate) fn layout_unpaginated_flex_grid(
     font_cx: &mut ParleyFontContext,
     layout_cx: &mut LayoutContext<TextBrush>,
 ) -> (f32, Vec<Fragment>) {
+    let mut session = TaffySession::new();
+    layout_unpaginated_flex_grid_with_session(
+        node,
+        container_x,
+        container_width,
+        &mut session,
+        font_cx,
+        layout_cx,
+    )
+}
+
+fn layout_unpaginated_flex_grid_with_session(
+    node: &FlexGridNode,
+    container_x: Pt,
+    container_width: Pt,
+    session: &mut TaffySession,
+    font_cx: &mut ParleyFontContext,
+    layout_cx: &mut LayoutContext<TextBrush>,
+) -> (f32, Vec<Fragment>) {
     let (border_box_w, border_box_x) =
         resolve_outer_flex_grid_box(&node.style, container_x, container_width);
-    let computed = compute_taffy_tree(node, border_box_w, font_cx, layout_cx);
+    let computed = compute_taffy_tree(node, border_box_w, session, font_cx, layout_cx);
     let total_h = computed
         .tree
         .layout(computed.root)
@@ -680,6 +1355,7 @@ pub(crate) fn layout_unpaginated_flex_grid(
         computed.root,
         border_box_x.raw(),
         0.0,
+        session,
         font_cx,
         layout_cx,
         &mut out,
@@ -723,9 +1399,11 @@ pub(crate) fn layout_flex_grid_paginated(
     let (border_box_w, border_box_x) =
         resolve_outer_flex_grid_box(style, container_x, container_width);
 
+    let mut session = TaffySession::new();
     let computed = compute_taffy_tree(
         node,
         border_box_w,
+        &mut session,
         paginator.font_cx,
         &mut paginator.layout_cx,
     );
@@ -759,6 +1437,7 @@ pub(crate) fn layout_flex_grid_paginated(
             computed.root,
             border_box_x.raw(),
             top_y,
+            &mut session,
             paginator.font_cx,
             &mut paginator.layout_cx,
             &mut frags,
@@ -802,13 +1481,25 @@ pub(crate) fn layout_flex_grid_paginated(
         if inter_gap + band_h <= paginator.remaining_height() + 0.05 {
             // Whole band fits on the current page.
             paginator.cursor_y = Pt(paginator.cursor_y.raw() + inter_gap);
-            emit_band_unsplit(paginator, &computed.tree, band, border_box_x.raw());
+            emit_band_unsplit(
+                paginator,
+                &computed.tree,
+                band,
+                border_box_x.raw(),
+                &mut session,
+            );
             paginator.cursor_y = Pt(paginator.cursor_y.raw() + band_h);
             paginator.page_has_content = true;
         } else if band_h <= page_h + 0.05 && paginator.page_has_content {
             // Whole band fits cleanly on a fresh page (inter-band gap truncates at break).
             paginator.new_page()?;
-            emit_band_unsplit(paginator, &computed.tree, band, border_box_x.raw());
+            emit_band_unsplit(
+                paginator,
+                &computed.tree,
+                band,
+                border_box_x.raw(),
+                &mut session,
+            );
             paginator.cursor_y = Pt(paginator.cursor_y.raw() + band_h);
             paginator.page_has_content = true;
         } else {
@@ -979,6 +1670,7 @@ fn emit_band_unsplit(
     tree: &TaffyTree<TaffyItemCtx<'_>>,
     band: &VisualBand,
     container_x: f32,
+    session: &mut TaffySession,
 ) {
     let (_, origin_y) = paginator.content_origin();
     let band_origin_y = origin_y.raw() + paginator.cursor_y.raw();
@@ -992,6 +1684,7 @@ fn emit_band_unsplit(
                 child_id,
                 abs_x,
                 abs_y,
+                session,
                 paginator.font_cx,
                 &mut paginator.layout_cx,
                 &mut frags,
@@ -1001,24 +1694,29 @@ fn emit_band_unsplit(
     paginator.current_page_mut().fragments.extend(frags);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_taffy_node_unsplit(
     tree: &TaffyTree<TaffyItemCtx<'_>>,
     node_id: TaffyNodeId,
     abs_x: f32,
     abs_y: f32,
+    session: &mut TaffySession,
     font_cx: &mut ParleyFontContext,
     layout_cx: &mut LayoutContext<TextBrush>,
     out: &mut Vec<Fragment>,
 ) {
-    emit_taffy_node_unsplit_at(tree, node_id, abs_x, abs_y, font_cx, layout_cx, out);
+    emit_taffy_node_unsplit_at(
+        tree, node_id, abs_x, abs_y, session, font_cx, layout_cx, out,
+    );
 }
 
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 fn emit_taffy_node_unsplit_at(
     tree: &TaffyTree<TaffyItemCtx<'_>>,
     node_id: TaffyNodeId,
     abs_x: f32,
     abs_y: f32,
+    session: &mut TaffySession,
     font_cx: &mut ParleyFontContext,
     layout_cx: &mut LayoutContext<TextBrush>,
     out: &mut Vec<Fragment>,
@@ -1044,6 +1742,7 @@ fn emit_taffy_node_unsplit_at(
                             child_id,
                             abs_x + cl.location.x,
                             abs_y + cl.location.y,
+                            session,
                             font_cx,
                             layout_cx,
                             &mut inner,
@@ -1069,10 +1768,11 @@ fn emit_taffy_node_unsplit_at(
                     - bw.horizontal().raw()
                     - block.style.padding.horizontal().raw())
                 .max(1.0));
-                let (_, mut inner_frags) = layout_unpaginated_children(
+                let (_, mut inner_frags) = layout_children_cached(
                     &block.children,
                     inner_x,
                     inner_w,
+                    session,
                     font_cx,
                     layout_cx,
                 );
@@ -1491,3 +2191,228 @@ fn to_taffy_grid_placement(p: CssGridLinePlacement) -> GridPlacement<String> {
 
 #[allow(dead_code)]
 fn _unused_radii_marker(_: CornerRadii) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::FontContext;
+    use charta_css::{PageStyle, Stylesheet, parser::parse_stylesheet_into, resolve_styles};
+
+    fn parse_first_flex_grid(html: &str) -> FlexGridNode {
+        let doc = Document::parse_html(html).unwrap();
+        let mut sheet = Stylesheet::default();
+        for css in doc.style_sheets() {
+            parse_stylesheet_into(&css, &mut sheet);
+        }
+        let style_tree = resolve_styles(&doc, &sheet, PageStyle::default());
+        let tag_map = DomTagMap::disabled();
+        let mut stack = vec![doc.root()];
+        while let Some(id) = stack.pop() {
+            if matches!(doc.get(id).data, NodeData::Element(_))
+                && is_flex_or_grid(style_tree.get(id).display)
+            {
+                return build_flex_grid_node(&doc, &style_tree, id, false, None, None, &tag_map);
+            }
+            let children: Vec<_> = doc.children(id).collect();
+            for child in children.into_iter().rev() {
+                stack.push(child);
+            }
+        }
+        panic!("no flex or grid container found in test HTML");
+    }
+
+    #[test]
+    fn f32_bits_normalizes_signed_zero_and_nan() {
+        assert_eq!(f32_bits(-0.0), f32_bits(0.0));
+        assert_eq!(f32_bits(f32::NAN), f32_bits(-f32::NAN));
+        assert_ne!(f32_bits(120.0), f32_bits(120.5));
+    }
+
+    #[test]
+    fn taffy_session_returns_distinct_heights_for_different_widths() {
+        let html = r"
+            <style>
+              .wrap { display: flex; }
+              .text { font-size: 10pt; line-height: 1.4; }
+            </style>
+            <div class='wrap'>
+              <div class='text'>
+                Fragmentation-first HTML and CSS Paged Media layout engine written in pure Rust
+                with deterministic cross-platform PDF output across x86_64 and WebAssembly targets.
+              </div>
+            </div>
+        ";
+        let node = parse_first_flex_grid(html);
+        let mut font_cx = FontContext::new();
+        let mut layout_cx = LayoutContext::new();
+        let mut session = TaffySession::new();
+
+        let FlexGridItem::Block(ref text_block) = node.children[0] else {
+            panic!("expected block child");
+        };
+        let ctx = TaffyItemCtx::Block(text_block);
+
+        let wide = measure_taffy_leaf(
+            &ctx,
+            Size {
+                width: Some(420.0),
+                height: None,
+            },
+            Size {
+                width: AvailableSpace::Definite(420.0),
+                height: AvailableSpace::MaxContent,
+            },
+            &mut session,
+            font_cx.as_parley_mut(),
+            &mut layout_cx,
+        );
+        let narrow = measure_taffy_leaf(
+            &ctx,
+            Size {
+                width: Some(110.0),
+                height: None,
+            },
+            Size {
+                width: AvailableSpace::Definite(110.0),
+                height: AvailableSpace::MaxContent,
+            },
+            &mut session,
+            font_cx.as_parley_mut(),
+            &mut layout_cx,
+        );
+        let fixed_h = measure_taffy_leaf(
+            &ctx,
+            Size {
+                width: Some(110.0),
+                height: Some(37.5),
+            },
+            Size {
+                width: AvailableSpace::Definite(110.0),
+                height: AvailableSpace::Definite(37.5),
+            },
+            &mut session,
+            font_cx.as_parley_mut(),
+            &mut layout_cx,
+        );
+
+        assert!(
+            narrow.height > wide.height * 2.0,
+            "narrow height ({}) should be much taller than wide height ({})",
+            narrow.height,
+            wide.height
+        );
+        assert!((fixed_h.height - 37.5).abs() < 0.01);
+        assert_eq!(session.prepared_inlines.len(), 1);
+        assert_eq!(session.inline_height_cache.len(), 2);
+        assert_eq!(session.measure_cache.len(), 3);
+    }
+
+    #[test]
+    fn taffy_session_caches_nested_grid_and_flex_and_is_deterministic() {
+        let html = r"
+            <style>
+              .grid { display: grid; grid-template-columns: 150pt 1fr; gap: 16pt; align-items: start; }
+              .sidebar { padding: 8pt; }
+              .chips { display: flex; flex-wrap: wrap; gap: 4pt; }
+              .chip { display: inline-block; padding: 2pt 6pt; font-size: 8pt; }
+              .job-header { display: flex; justify-content: space-between; gap: 8pt; }
+            </style>
+            <div class='grid'>
+              <aside class='sidebar'>
+                <div class='chips'>
+                  <span class='chip'>Rust</span>
+                  <span class='chip'>WebAssembly</span>
+                  <span class='chip'>Typography</span>
+                  <span class='chip'>CSS Grid</span>
+                </div>
+              </aside>
+              <main>
+                <div class='job-header'>
+                  <span>Staff Systems Engineer</span>
+                  <span>2023-2026</span>
+                </div>
+                <p>Built a deterministic pure-Rust layout engine with cached intrinsic sizing.</p>
+              </main>
+            </div>
+        ";
+        let node = parse_first_flex_grid(html);
+        let mut font_cx = FontContext::new();
+        let mut layout_cx = LayoutContext::new();
+
+        let mut session = TaffySession::new();
+        let computed = compute_taffy_tree(
+            &node,
+            Pt(500.0),
+            &mut session,
+            font_cx.as_parley_mut(),
+            &mut layout_cx,
+        );
+
+        let left_layout = *computed.tree.layout(computed.direct_children[0]).unwrap();
+        let right_layout = *computed.tree.layout(computed.direct_children[1]).unwrap();
+        assert!((left_layout.location.x - 0.0).abs() < 0.01);
+        assert!((left_layout.size.width - 150.0).abs() < 0.01);
+        assert!((right_layout.location.x - 166.0).abs() < 0.01);
+        assert!((right_layout.size.width - 334.0).abs() < 0.01);
+
+        assert!(!session.measure_cache.is_empty());
+        assert!(!session.prepared_inlines.is_empty());
+        assert!(
+            session.fg_height_cache.len() >= 2,
+            "expected nested .chips and .job-header heights to be cached"
+        );
+
+        let (h1, f1) = layout_unpaginated_flex_grid(
+            &node,
+            Pt(10.0),
+            Pt(500.0),
+            font_cx.as_parley_mut(),
+            &mut layout_cx,
+        );
+        let (h2, f2) = layout_unpaginated_flex_grid(
+            &node,
+            Pt(10.0),
+            Pt(500.0),
+            font_cx.as_parley_mut(),
+            &mut layout_cx,
+        );
+
+        assert_eq!(h1.to_bits(), h2.to_bits());
+        assert_eq!(f1.len(), f2.len());
+        for (a, b) in f1.iter().zip(&f2) {
+            assert_eq!(a.rect.x.raw().to_bits(), b.rect.x.raw().to_bits());
+            assert_eq!(a.rect.y.raw().to_bits(), b.rect.y.raw().to_bits());
+            assert_eq!(a.rect.width.raw().to_bits(), b.rect.width.raw().to_bits());
+            assert_eq!(a.rect.height.raw().to_bits(), b.rect.height.raw().to_bits());
+        }
+    }
+
+    #[test]
+    fn taffy_layout_flex_wrap_and_empty_inline_behavior() {
+        let html = r"
+            <style>
+              .chips { display: flex; flex-wrap: wrap; gap: 4pt; }
+              .chip { padding: 2pt 6pt; font-size: 9pt; }
+            </style>
+            <div class='chips'>
+              <div class='chip'></div>
+              <div class='chip'>Alpha</div>
+              <div class='chip'>Beta</div>
+              <div class='chip'>Gamma</div>
+              <div class='chip'>Delta</div>
+            </div>
+        ";
+        let node = parse_first_flex_grid(html);
+        let mut font_cx = FontContext::new();
+        let mut layout_cx = LayoutContext::new();
+
+        let h_wide =
+            measure_flex_grid_height(&node, Pt(400.0), font_cx.as_parley_mut(), &mut layout_cx);
+        let h_narrow =
+            measure_flex_grid_height(&node, Pt(65.0), font_cx.as_parley_mut(), &mut layout_cx);
+        assert!(
+            h_narrow > h_wide * 2.0,
+            "wrapped chips ({h_narrow}) should stack taller than single row ({h_wide})"
+        );
+    }
+}

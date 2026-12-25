@@ -11,8 +11,11 @@ mod block;
 mod book;
 mod floats;
 mod fonts;
+pub mod forms;
+pub mod hyphenation;
 mod inline;
 mod media;
+pub mod multicol;
 mod paged;
 mod positioned;
 mod table;
@@ -27,9 +30,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use charta_css::{
-    BackgroundPosition, BackgroundRepeat, BackgroundSize, Borders, BoxShadow, Color, CornerRadii,
-    GradientDirection, GradientStop, PageStyle, Pt, RadialShape, RadialSize, StyleTree,
-    TextDecorationStyle,
+    BackgroundPosition, BackgroundRepeat, BackgroundSize, BorderCmykColors, BorderSide, Borders,
+    BoxShadow, ClipPath, CmykColor, Color, CornerRadii, GradientDirection, GradientStop, PageMarks,
+    PageSize, PageStyle, Pt, RadialShape, RadialSize, StyleTree, TextDecorationStyle,
 };
 use charta_dom::Document;
 use parley::fontique::{Blob, Collection, CollectionOptions, FamilyId, GenericFamily, SourceCache};
@@ -410,6 +413,8 @@ pub struct ShapedGlyphRun {
     pub decorations: RunDecorations,
     /// Whether this run is visually painted (`false` for `visibility: hidden` while preserving advance/layout).
     pub visible: bool,
+    /// Optional exact `DeviceCMYK` text color (when authored with `device-cmyk(...)`).
+    pub cmyk_color: Option<CmykColor>,
     /// Optional `<a href="...">` target covering this glyph run.
     pub link_href: Option<String>,
     /// Optional logical structure element owning this glyph run (for Tagged PDF / PDF/UA).
@@ -481,8 +486,24 @@ pub enum FragmentKind {
     },
     /// Pushes a rectangular or rounded-rectangle clipping region (`fragment.rect` + `radii`).
     PushClip { radii: CornerRadii },
+    /// Pushes a CSS `clip-path` basic shape clipped against `fragment.rect` (popped by [`Self::PopClip`]).
+    PushClipPath { shape: ClipPath },
     /// Pops the most recently pushed clipping region.
     PopClip,
+    /// Pushes exact `DeviceCMYK` overrides for the following box/rule fill and borders.
+    PushBoxCmyk {
+        background: Option<CmykColor>,
+        borders: BorderCmykColors,
+    },
+    /// Pops the most recently pushed box `DeviceCMYK` override.
+    PopBoxCmyk,
+    /// Stroked CSS `outline` drawn outside `fragment.rect` (border box) with zero layout impact.
+    Outline {
+        side: BorderSide,
+        offset: Pt,
+        border_radius: CornerRadii,
+        cmyk: Option<CmykColor>,
+    },
     /// Pushes an isolated opacity group (`0.0..=1.0`).
     PushOpacity(f32),
     /// Pops the most recently pushed opacity group.
@@ -546,6 +567,43 @@ pub struct BookmarkItem {
     pub open: bool,
 }
 
+/// Pre-press page box and printer mark settings resolved from `@page`.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct PrepressSettings {
+    /// Effective bleed extent around the finished trim page (PDF points).
+    pub bleed: Pt,
+    /// Printer marks requested (`crop`, `cross`).
+    pub marks: PageMarks,
+    /// Optional exact `DeviceCMYK` color for the `@page` background.
+    pub background_cmyk: Option<CmykColor>,
+}
+
+impl PrepressSettings {
+    /// Returns `true` when no bleed expansion or printer marks are active.
+    #[must_use]
+    pub fn is_empty(self) -> bool {
+        self.bleed.raw() <= 0.0 && self.marks.is_none()
+    }
+
+    /// Returns `(offset_x, offset_y, media_width, media_height)` placing the logical
+    /// trim page at `(offset_x, offset_y)` inside the expanded PDF `MediaBox`.
+    #[must_use]
+    pub fn page_geometry(self, trim_size: PageSize) -> (f32, f32, f32, f32) {
+        let tw = trim_size.width.raw();
+        let th = trim_size.height.raw();
+        if self.is_empty() {
+            return (0.0, 0.0, tw, th);
+        }
+        let bleed = self.bleed.raw().max(0.0);
+        let margin = if self.marks.is_none() {
+            bleed
+        } else {
+            bleed.max(18.0) + 12.0
+        };
+        (margin, margin, tw + 2.0 * margin, th + 2.0 * margin)
+    }
+}
+
 /// A single paginated page containing its resolved fragments and link annotations.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PageFragment {
@@ -553,6 +611,7 @@ pub struct PageFragment {
     pub page_name: Option<String>,
     pub is_blank: bool,
     pub style: PageStyle,
+    pub prepress: PrepressSettings,
     pub fragments: Vec<Fragment>,
     pub links: Vec<LinkAnnotation>,
 }

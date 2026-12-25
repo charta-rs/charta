@@ -134,6 +134,53 @@ impl CoreWasmEngine {
             .render_html_profiled(html, &opts)
             .map_err(|err| err.to_string())
     }
+
+    /// Parses, styles, lays out, and paints HTML into an inspectable, sliceable [`charta_pdf::Document`].
+    ///
+    /// # Errors
+    /// Returns a human-readable error message if parsing or layout fails.
+    pub fn layout_document(
+        &self,
+        html: &str,
+        extra_stylesheets: Vec<String>,
+    ) -> Result<charta_pdf::Document, String> {
+        let mut opts = self.options.clone();
+        opts.extra_stylesheets = extra_stylesheets;
+        self.engine
+            .render_document_with(html, &opts)
+            .map_err(|err| err.to_string())
+    }
+
+    /// Renders a sliced and/or reordered subset of pages from an HTML document directly to PDF bytes.
+    ///
+    /// # Errors
+    /// Returns a human-readable error message if layout, page indexing, or PDF serialization fails.
+    pub fn render_html_pages(
+        &self,
+        html: &str,
+        extra_stylesheets: Vec<String>,
+        page_indices: &[usize],
+    ) -> Result<Vec<u8>, String> {
+        self.layout_document(html, extra_stylesheets)?
+            .to_pdf_pages(page_indices)
+            .map_err(|err| err.to_string())
+    }
+
+    /// Renders and merges multiple HTML documents into a single deterministic PDF.
+    ///
+    /// # Errors
+    /// Returns a human-readable error message if any document fails layout, merging, or PDF emission.
+    pub fn merge_htmls(
+        &self,
+        htmls: &[String],
+        extra_stylesheets: Vec<String>,
+    ) -> Result<Vec<u8>, String> {
+        let mut opts = self.options.clone();
+        opts.extra_stylesheets = extra_stylesheets;
+        self.engine
+            .merge_htmls(htmls, &opts)
+            .map_err(|err| err.to_string())
+    }
 }
 
 #[cfg(feature = "js")]
@@ -179,6 +226,103 @@ mod js_api {
         #[must_use]
         pub fn pdf_bytes(&self) -> usize {
             self.pdf_bytes
+        }
+    }
+
+    /// Laid-out multi-page document handle supporting page inspection, slicing, and merging.
+    #[wasm_bindgen]
+    pub struct WasmDocument {
+        inner: charta_pdf::Document,
+    }
+
+    #[wasm_bindgen]
+    impl WasmDocument {
+        /// Total number of paginated pages in this document.
+        #[wasm_bindgen(getter, js_name = pageCount)]
+        #[must_use]
+        pub fn page_count(&self) -> usize {
+            self.inner.page_count()
+        }
+
+        /// Total number of outline bookmarks in this document.
+        #[wasm_bindgen(getter, js_name = bookmarkCount)]
+        #[must_use]
+        pub fn bookmark_count(&self) -> usize {
+            self.inner.bookmarks().len()
+        }
+
+        /// Effective document title, if set.
+        #[wasm_bindgen(getter)]
+        #[must_use]
+        pub fn title(&self) -> Option<String> {
+            self.inner.title().map(ToOwned::to_owned)
+        }
+
+        /// Target PDF conformance standard string (e.g., `"standard"`, `"pdf/a-3a"`, `"pdf/a-4"`).
+        #[wasm_bindgen(getter, js_name = pdfStandard)]
+        #[must_use]
+        pub fn pdf_standard(&self) -> String {
+            self.inner.pdf_standard().as_str().to_owned()
+        }
+
+        /// Physical width in PDF points of the zero-based page at `index`.
+        #[wasm_bindgen(js_name = pageWidth)]
+        #[must_use]
+        pub fn page_width(&self, index: usize) -> Option<f32> {
+            self.inner.pages().get(index).map(|p| p.width)
+        }
+
+        /// Physical height in PDF points of the zero-based page at `index`.
+        #[wasm_bindgen(js_name = pageHeight)]
+        #[must_use]
+        pub fn page_height(&self, index: usize) -> Option<f32> {
+            self.inner.pages().get(index).map(|p| p.height)
+        }
+
+        /// Serializes the entire document into deterministic PDF bytes (`Uint8Array`).
+        ///
+        /// # Errors
+        /// Throws a JS `Error` string if validation or serialization fails.
+        #[wasm_bindgen(js_name = toPdf)]
+        pub fn to_pdf(&self) -> Result<Vec<u8>, JsValue> {
+            self.inner
+                .to_pdf()
+                .map_err(|err| JsValue::from_str(&err.to_string()))
+        }
+
+        /// Serializes a sliced and/or reordered subset of zero-based page indices to PDF bytes.
+        ///
+        /// # Errors
+        /// Throws a JS `Error` string if `page_indices` is empty, out of range, or PDF emission fails.
+        #[wasm_bindgen(js_name = renderPages)]
+        pub fn render_pages(&self, page_indices: &[usize]) -> Result<Vec<u8>, JsValue> {
+            self.inner
+                .to_pdf_pages(page_indices)
+                .map_err(|err| JsValue::from_str(&err.to_string()))
+        }
+
+        /// Returns a new [`WasmDocument`] containing the sliced and/or reordered pages.
+        ///
+        /// # Errors
+        /// Throws a JS `Error` string if `page_indices` is empty or out of range.
+        #[wasm_bindgen(js_name = slicePages)]
+        pub fn slice_pages(&self, page_indices: &[usize]) -> Result<Self, JsValue> {
+            let sliced = self
+                .inner
+                .slice_pages(page_indices)
+                .map_err(|err| JsValue::from_str(&err.to_string()))?;
+            Ok(Self { inner: sliced })
+        }
+
+        /// Returns a new [`WasmDocument`] merging `self` followed by `other`.
+        ///
+        /// # Errors
+        /// Throws a JS `Error` string if merging fails.
+        #[wasm_bindgen(js_name = mergeWith)]
+        pub fn merge_with(&self, other: &Self) -> Result<Self, JsValue> {
+            let merged = charta_pdf::Document::merge(&[&self.inner, &other.inner])
+                .map_err(|err| JsValue::from_str(&err.to_string()))?;
+            Ok(Self { inner: merged })
         }
     }
 
@@ -248,40 +392,18 @@ mod js_api {
         }
 
         /// Sets the target PDF conformance standard
-        /// (`"standard"`, `"tagged"`, `"pdf/ua-1"`, `"pdf/a-2b"`, or `"pdf/a-3b"`).
+        /// (`"standard"`, `"tagged"`, `"pdf/ua-1"`, `"pdf/a-2b"`, `"pdf/a-2a"`, `"pdf/a-3b"`,
+        /// `"pdf/a-3a"`, `"pdf/a-4"`, `"pdf/a-4f"`, or `"pdf/a-4e"`).
         ///
         /// # Errors
         /// Throws a JS `Error` string if `standard` is not a recognized profile name.
         #[wasm_bindgen(js_name = setPdfStandard)]
         pub fn set_pdf_standard(&mut self, standard: &str) -> Result<(), JsValue> {
-            let trimmed = standard.trim();
-            let parsed = if trimmed.eq_ignore_ascii_case("standard") || trimmed.is_empty() {
-                super::PdfStandard::Standard
-            } else if trimmed.eq_ignore_ascii_case("tagged") {
-                super::PdfStandard::Tagged
-            } else if trimmed.eq_ignore_ascii_case("pdf/ua-1")
-                || trimmed.eq_ignore_ascii_case("pdf-ua-1")
-                || trimmed.eq_ignore_ascii_case("pdfua1")
-                || trimmed.eq_ignore_ascii_case("ua1")
-            {
-                super::PdfStandard::PdfUa1
-            } else if trimmed.eq_ignore_ascii_case("pdf/a-2b")
-                || trimmed.eq_ignore_ascii_case("pdf-a-2b")
-                || trimmed.eq_ignore_ascii_case("pdfa2b")
-                || trimmed.eq_ignore_ascii_case("a2b")
-            {
-                super::PdfStandard::PdfA2b
-            } else if trimmed.eq_ignore_ascii_case("pdf/a-3b")
-                || trimmed.eq_ignore_ascii_case("pdf-a-3b")
-                || trimmed.eq_ignore_ascii_case("pdfa3b")
-                || trimmed.eq_ignore_ascii_case("a3b")
-            {
-                super::PdfStandard::PdfA3b
-            } else {
-                return Err(JsValue::from_str(&format!(
-                    "unsupported pdf standard {standard:?}; expected 'standard', 'tagged', 'pdf/ua-1', 'pdf/a-2b', or 'pdf/a-3b'"
-                )));
-            };
+            let parsed = super::PdfStandard::parse(standard).ok_or_else(|| {
+                JsValue::from_str(&format!(
+                    "unsupported pdf standard {standard:?}; expected 'standard', 'tagged', 'pdf/ua-1', 'pdf/a-2b', 'pdf/a-2a', 'pdf/a-3b', 'pdf/a-3a', 'pdf/a-4', 'pdf/a-4f', or 'pdf/a-4e'"
+                ))
+            })?;
             self.inner.set_pdf_standard(parsed);
             Ok(())
         }
@@ -303,7 +425,7 @@ mod js_api {
             Ok(())
         }
 
-        /// Queues an embedded file attachment for PDF 1.7 / PDF/A-3b output.
+        /// Queues an embedded file attachment for PDF 1.7 / PDF/A-3 / PDF/A-4f / PDF/A-4e output.
         ///
         /// # Errors
         /// Throws a JS `Error` string if `relationship` is not a recognized `/AFRelationship` value.
@@ -396,6 +518,55 @@ mod js_api {
             Ok(pdf)
         }
 
+        /// Lays out HTML (plus optional extra CSS) into an inspectable, sliceable [`WasmDocument`].
+        ///
+        /// # Errors
+        /// Throws a JS `Error` string if parsing or layout fails.
+        #[wasm_bindgen(js_name = layoutHtml)]
+        pub fn layout_html(
+            &self,
+            html: &str,
+            extra_css: Vec<String>,
+        ) -> Result<WasmDocument, JsValue> {
+            let inner = self
+                .inner
+                .layout_document(html, extra_css)
+                .map_err(|msg| JsValue::from_str(&msg))?;
+            Ok(WasmDocument { inner })
+        }
+
+        /// Renders a sliced and/or reordered subset of zero-based page indices from HTML directly to PDF bytes.
+        ///
+        /// # Errors
+        /// Throws a JS `Error` string if layout, page indexing, or PDF emission fails.
+        #[wasm_bindgen(js_name = renderPages)]
+        pub fn render_pages(
+            &self,
+            html: &str,
+            extra_css: Vec<String>,
+            page_indices: &[usize],
+        ) -> Result<Vec<u8>, JsValue> {
+            self.inner
+                .render_html_pages(html, extra_css, page_indices)
+                .map_err(|msg| JsValue::from_str(&msg))
+        }
+
+        /// Renders and merges multiple HTML documents into a single deterministic PDF.
+        ///
+        /// # Errors
+        /// Throws a JS `Error` string if merging or rendering fails.
+        #[wasm_bindgen(js_name = mergeHtmls)]
+        #[allow(clippy::needless_pass_by_value)]
+        pub fn merge_htmls(
+            &self,
+            htmls: Vec<String>,
+            extra_css: Vec<String>,
+        ) -> Result<Vec<u8>, JsValue> {
+            self.inner
+                .merge_htmls(&htmls, extra_css)
+                .map_err(|msg| JsValue::from_str(&msg))
+        }
+
         /// Renders an HTML string (with optional extra CSS) and returns both PDF bytes and stats.
         ///
         /// # Errors
@@ -442,7 +613,7 @@ mod js_api {
 }
 
 #[cfg(feature = "js")]
-pub use js_api::{ChartaEngine, WasmRenderResult, render, version};
+pub use js_api::{ChartaEngine, WasmDocument, WasmRenderResult, render, version};
 
 #[cfg(feature = "raw-abi")]
 #[allow(unsafe_code)]
@@ -571,7 +742,9 @@ mod raw_abi {
         engine.set_limits(max_dom_nodes, max_pages, max_nesting_depth);
     }
 
-    /// Sets target PDF standard on a [`CoreWasmEngine`] (`0` = Standard, `1` = Tagged, `2` = PDF/UA-1).
+    /// Sets target PDF standard on a [`CoreWasmEngine`]:
+    /// `0` = Standard, `1` = Tagged, `2` = PDF/UA-1, `3` = PDF/A-2b, `4` = PDF/A-2a,
+    /// `5` = PDF/A-3b, `6` = PDF/A-3a, `7` = PDF/A-4, `8` = PDF/A-4f, `9` = PDF/A-4e.
     ///
     /// # Safety
     /// `engine` must be null or a live engine pointer.
@@ -588,6 +761,13 @@ mod raw_abi {
         let standard = match standard_code {
             1 => super::PdfStandard::Tagged,
             2 => super::PdfStandard::PdfUa1,
+            3 => super::PdfStandard::PdfA2b,
+            4 => super::PdfStandard::PdfA2a,
+            5 => super::PdfStandard::PdfA3b,
+            6 => super::PdfStandard::PdfA3a,
+            7 => super::PdfStandard::PdfA4,
+            8 => super::PdfStandard::PdfA4f,
+            9 => super::PdfStandard::PdfA4e,
             _ => super::PdfStandard::Standard,
         };
         engine.set_pdf_standard(standard);
@@ -817,6 +997,32 @@ mod tests {
         assert!(lossy.contains("pdfuaid:part>1</pdfuaid:part"));
         assert!(lossy.contains("/StructTreeRoot"));
         assert!(lossy.contains("WASM Accessible Doc"));
+    }
+
+    #[test]
+    fn core_wasm_engine_document_slicing_merging_and_pdf_a4() {
+        let mut engine = CoreWasmEngine::new();
+        engine.set_pdf_standard(PdfStandard::PdfA4);
+        engine.set_creation_date(Some(PdfDateTime::utc(2026, 12, 23, 12, 0, 0)));
+        let html = "<div style='width:80pt;height:20pt;background:#1d4ed8;'></div><div style='break-before:page;width:80pt;height:20pt;background:#dc2626;'></div>";
+
+        let doc = engine.layout_document(html, Vec::new()).unwrap();
+        assert_eq!(doc.page_count(), 2);
+        let sliced = engine.render_html_pages(html, Vec::new(), &[1]).unwrap();
+        assert!(sliced.starts_with(b"%PDF-2.0"));
+        assert!(String::from_utf8_lossy(&sliced).contains("/Count 1"));
+
+        let merged = engine
+            .merge_htmls(
+                &[
+                    String::from("<div style='width:50pt;height:20pt;background:#111;'></div>"),
+                    String::from("<div style='width:50pt;height:20pt;background:#222;'></div>"),
+                ],
+                Vec::new(),
+            )
+            .unwrap();
+        assert!(merged.starts_with(b"%PDF-2.0"));
+        assert!(String::from_utf8_lossy(&merged).contains("/Count 2"));
     }
 
     #[test]

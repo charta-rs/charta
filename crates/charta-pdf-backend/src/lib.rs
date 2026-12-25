@@ -9,7 +9,9 @@ use std::num::{NonZeroU16, NonZeroU32};
 use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 
-use charta_css::{BorderStyle, Color, CornerRadii};
+use charta_css::{
+    BorderStyle, ClipFillRule, ClipPath, CmykColor, Color, CornerRadii, Pt, ShapeRadius,
+};
 use charta_layout::{
     ArtifactKind, BookmarkItem, DocumentMetadata, FontRef, FragmentTag, ImageSource, LinkTarget,
     ListNumbering as LayoutListNumbering, NamedAnchor, Rect, ShapedGlyph, StructNodeId, StructRole,
@@ -18,7 +20,7 @@ use charta_layout::{
 use charta_paint::{DrawCommand, PageDisplayList};
 use krilla::action::LinkAction;
 use krilla::annotation::{Annotation, LinkAnnotation as KrillaLinkAnnotation, Target};
-use krilla::color::rgb;
+use krilla::color::{cmyk as krilla_cmyk, rgb};
 use krilla::configure::{
     Accessibility, Archival, Configuration, ConfigurationBuilder, ValidationError,
 };
@@ -66,29 +68,146 @@ pub enum PdfStandard {
     /// `Archival::A2_B` validator: embeds sRGB `OutputIntent`, `pdfaid:part=2` / `conformance=B`
     /// XMP metadata, creation date, disables image interpolation, and forbids embedded files.
     PdfA2b,
+    /// Strict PDF/A-2a (ISO 19005-2 Level A) accessible archival conformance validated by
+    /// `krilla`'s `Archival::A2_A` validator: combines PDF/A-2b archival guarantees with Charta's
+    /// logical structure tree (`/StructTreeRoot`), language tags, Unicode mappings, and alt text.
+    PdfA2a,
     /// Strict PDF/A-3b (ISO 19005-3 Level B) archival conformance validated by `krilla`'s
     /// `Archival::A3_B` validator: everything in PDF/A-2b plus Associated File (`/AF`,
     /// `/AFRelationship`) embedded attachments (e.g., Factur-X / `ZUGFeRD` electronic invoices).
     PdfA3b,
+    /// Strict PDF/A-3a (ISO 19005-3 Level A) accessible archival conformance validated by
+    /// `krilla`'s `Archival::A3_A` validator: everything in PDF/A-2a plus Associated File (`/AF`,
+    /// `/AFRelationship`) embedded attachments (e.g., Factur-X / `ZUGFeRD` electronic invoices).
+    PdfA3a,
+    /// Strict PDF/A-4 (ISO 19005-4, PDF 2.0) archival conformance validated by `krilla`'s
+    /// `Archival::A4` validator: emits PDF 2.0 without `/Info`, `pdfaid:part=4` / `rev=2020`,
+    /// sRGB `OutputIntent`, creation date, disables image interpolation, and forbids embedded files.
+    PdfA4,
+    /// Strict PDF/A-4f (ISO 19005-4, PDF 2.0) archival conformance validated by `krilla`'s
+    /// `Archival::A4F` validator: PDF/A-4 with Associated File (`/AF`) embedded attachments.
+    PdfA4f,
+    /// Strict PDF/A-4e (ISO 19005-4, PDF 2.0) engineering archival conformance validated by
+    /// `krilla`'s `Archival::A4E` validator: PDF/A-4 permitting embedded engineering files.
+    PdfA4e,
 }
 
 impl PdfStandard {
-    /// Returns `true` when logical structure tagging is enabled (`Tagged` or `PdfUa1`).
+    /// Returns `true` when logical structure tagging is enabled
+    /// (`Tagged`, `PdfUa1`, `PdfA2a`, or `PdfA3a`).
     #[must_use]
     pub const fn enables_tagging(self) -> bool {
-        matches!(self, Self::Tagged | Self::PdfUa1)
+        matches!(
+            self,
+            Self::Tagged | Self::PdfUa1 | Self::PdfA2a | Self::PdfA3a
+        )
     }
 
-    /// Returns `true` for PDF/A archival profiles (`PdfA2b` or `PdfA3b`).
+    /// Returns `true` for PDF/A archival profiles (`PdfA2b`, `PdfA2a`, `PdfA3b`, `PdfA3a`,
+    /// `PdfA4`, `PdfA4f`, or `PdfA4e`).
     #[must_use]
     pub const fn is_pdf_a(self) -> bool {
-        matches!(self, Self::PdfA2b | Self::PdfA3b)
+        matches!(
+            self,
+            Self::PdfA2b
+                | Self::PdfA2a
+                | Self::PdfA3b
+                | Self::PdfA3a
+                | Self::PdfA4
+                | Self::PdfA4f
+                | Self::PdfA4e
+        )
+    }
+
+    /// Returns `true` for profiles that serialize as PDF 2.0 (`PdfA4`, `PdfA4f`, or `PdfA4e`).
+    #[must_use]
+    pub const fn is_pdf_2_0(self) -> bool {
+        matches!(self, Self::PdfA4 | Self::PdfA4f | Self::PdfA4e)
     }
 
     /// Returns `true` when XMP `/Metadata` emission is required by this profile.
     #[must_use]
     pub const fn requires_xmp(self) -> bool {
         self.enables_tagging() || self.is_pdf_a()
+    }
+
+    /// Returns the canonical human-readable / CLI identifier for this PDF standard.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::Tagged => "tagged",
+            Self::PdfUa1 => "pdf/ua-1",
+            Self::PdfA2b => "pdf/a-2b",
+            Self::PdfA2a => "pdf/a-2a",
+            Self::PdfA3b => "pdf/a-3b",
+            Self::PdfA3a => "pdf/a-3a",
+            Self::PdfA4 => "pdf/a-4",
+            Self::PdfA4f => "pdf/a-4f",
+            Self::PdfA4e => "pdf/a-4e",
+        }
+    }
+
+    /// Parses a case-insensitive PDF standard identifier (e.g., `"pdf/a-2a"`, `"pdf-a-3a"`,
+    /// `"pdfa4"`, `"pdf/a-4f"`, `"pdf/a-4e"`, `"pdf/ua-1"`, `"tagged"`, `"standard"`).
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        let s = raw.trim();
+        if s.is_empty() || s.eq_ignore_ascii_case("standard") {
+            Some(Self::Standard)
+        } else if s.eq_ignore_ascii_case("tagged") {
+            Some(Self::Tagged)
+        } else if s.eq_ignore_ascii_case("pdf/ua-1")
+            || s.eq_ignore_ascii_case("pdf-ua-1")
+            || s.eq_ignore_ascii_case("pdfua1")
+            || s.eq_ignore_ascii_case("ua1")
+        {
+            Some(Self::PdfUa1)
+        } else if s.eq_ignore_ascii_case("pdf/a-2b")
+            || s.eq_ignore_ascii_case("pdf-a-2b")
+            || s.eq_ignore_ascii_case("pdfa2b")
+            || s.eq_ignore_ascii_case("a2b")
+        {
+            Some(Self::PdfA2b)
+        } else if s.eq_ignore_ascii_case("pdf/a-2a")
+            || s.eq_ignore_ascii_case("pdf-a-2a")
+            || s.eq_ignore_ascii_case("pdfa2a")
+            || s.eq_ignore_ascii_case("a2a")
+        {
+            Some(Self::PdfA2a)
+        } else if s.eq_ignore_ascii_case("pdf/a-3b")
+            || s.eq_ignore_ascii_case("pdf-a-3b")
+            || s.eq_ignore_ascii_case("pdfa3b")
+            || s.eq_ignore_ascii_case("a3b")
+        {
+            Some(Self::PdfA3b)
+        } else if s.eq_ignore_ascii_case("pdf/a-3a")
+            || s.eq_ignore_ascii_case("pdf-a-3a")
+            || s.eq_ignore_ascii_case("pdfa3a")
+            || s.eq_ignore_ascii_case("a3a")
+        {
+            Some(Self::PdfA3a)
+        } else if s.eq_ignore_ascii_case("pdf/a-4")
+            || s.eq_ignore_ascii_case("pdf-a-4")
+            || s.eq_ignore_ascii_case("pdfa4")
+            || s.eq_ignore_ascii_case("a4")
+        {
+            Some(Self::PdfA4)
+        } else if s.eq_ignore_ascii_case("pdf/a-4f")
+            || s.eq_ignore_ascii_case("pdf-a-4f")
+            || s.eq_ignore_ascii_case("pdfa4f")
+            || s.eq_ignore_ascii_case("a4f")
+        {
+            Some(Self::PdfA4f)
+        } else if s.eq_ignore_ascii_case("pdf/a-4e")
+            || s.eq_ignore_ascii_case("pdf-a-4e")
+            || s.eq_ignore_ascii_case("pdfa4e")
+            || s.eq_ignore_ascii_case("a4e")
+        {
+            Some(Self::PdfA4e)
+        } else {
+            None
+        }
     }
 }
 
@@ -581,8 +700,28 @@ pub fn emit_pdf_with_metadata(
             .with_archival_validator(Archival::A2_B)
             .finish()
             .map_err(|err| PdfError::Serialization(format!("{err:?}")))?,
+        PdfStandard::PdfA2a => ConfigurationBuilder::new()
+            .with_archival_validator(Archival::A2_A)
+            .finish()
+            .map_err(|err| PdfError::Serialization(format!("{err:?}")))?,
         PdfStandard::PdfA3b => ConfigurationBuilder::new()
             .with_archival_validator(Archival::A3_B)
+            .finish()
+            .map_err(|err| PdfError::Serialization(format!("{err:?}")))?,
+        PdfStandard::PdfA3a => ConfigurationBuilder::new()
+            .with_archival_validator(Archival::A3_A)
+            .finish()
+            .map_err(|err| PdfError::Serialization(format!("{err:?}")))?,
+        PdfStandard::PdfA4 => ConfigurationBuilder::new()
+            .with_archival_validator(Archival::A4)
+            .finish()
+            .map_err(|err| PdfError::Serialization(format!("{err:?}")))?,
+        PdfStandard::PdfA4f => ConfigurationBuilder::new()
+            .with_archival_validator(Archival::A4F)
+            .finish()
+            .map_err(|err| PdfError::Serialization(format!("{err:?}")))?,
+        PdfStandard::PdfA4e => ConfigurationBuilder::new()
+            .with_archival_validator(Archival::A4E)
             .finish()
             .map_err(|err| PdfError::Serialization(format!("{err:?}")))?,
     };
@@ -609,20 +748,36 @@ pub fn emit_pdf_with_metadata(
     let mut custom_svg_fontdb: Option<Arc<usvg::fontdb::Database>> = None;
     let page_count = pages.len();
 
+    let allow_device_cmyk = !metadata.standard.is_pdf_a();
+
     for page_dl in pages {
         let w = page_dl.size.width.raw();
         let h = page_dl.size.height.raw();
-        let page_settings = PageSettings::from_wh(w, h).ok_or(PdfError::InvalidPageDimensions {
-            page_number: page_dl.page_number,
-            width: w,
-            height: h,
-        })?;
+        let mut page_settings =
+            PageSettings::from_wh(w, h).ok_or(PdfError::InvalidPageDimensions {
+                page_number: page_dl.page_number,
+                width: w,
+                height: h,
+            })?;
+        if let Some(tb) = page_dl.trim_box
+            && let Some(krect) =
+                KrillaRect::from_xywh(tb.x.raw(), tb.y.raw(), tb.width.raw(), tb.height.raw())
+        {
+            page_settings = page_settings.with_trim_box(Some(krect));
+        }
+        if let Some(bb) = page_dl.bleed_box
+            && let Some(krect) =
+                KrillaRect::from_xywh(bb.x.raw(), bb.y.raw(), bb.width.raw(), bb.height.raw())
+        {
+            page_settings = page_settings.with_bleed_box(Some(krect));
+        }
 
         let mut page = document.start_page_with(page_settings);
         let mut surface = page.surface();
         let mut clip_stack: Vec<bool> = Vec::new();
         let mut opacity_stack: Vec<bool> = Vec::new();
         let mut transform_stack: Vec<bool> = Vec::new();
+        let mut active_cmyk: Option<CmykColor> = None;
 
         for cmd in &page_dl.commands {
             match cmd {
@@ -644,7 +799,7 @@ pub fn emit_pdf_with_metadata(
                         if tagging_enabled {
                             surface.start_tagged(make_artifact_content_tag(*tag, Some(krect)));
                         }
-                        surface.set_fill(Some(make_fill(*color)));
+                        surface.set_fill(Some(make_fill(*color, active_cmyk, allow_device_cmyk)));
                         surface.set_stroke(None);
                         surface.draw_path(&path);
                         if tagging_enabled {
@@ -671,7 +826,7 @@ pub fn emit_pdf_with_metadata(
                             );
                             surface.start_tagged(make_artifact_content_tag(*tag, krect));
                         }
-                        surface.set_fill(Some(make_fill(*color)));
+                        surface.set_fill(Some(make_fill(*color, active_cmyk, allow_device_cmyk)));
                         surface.set_stroke(None);
                         surface.draw_path(&path);
                         if tagging_enabled {
@@ -864,7 +1019,7 @@ pub fn emit_pdf_with_metadata(
                             );
                             surface.start_tagged(make_artifact_content_tag(*tag, krect));
                         }
-                        let mut fill = make_fill(*color);
+                        let mut fill = make_fill(*color, active_cmyk, allow_device_cmyk);
                         fill.rule = FillRule::EvenOdd;
                         surface.set_fill(Some(fill));
                         surface.set_stroke(None);
@@ -899,7 +1054,13 @@ pub fn emit_pdf_with_metadata(
                             surface.start_tagged(make_artifact_content_tag(*tag, krect));
                         }
                         surface.set_fill(None);
-                        surface.set_stroke(Some(make_stroke(*color, width.raw(), *style)));
+                        surface.set_stroke(Some(make_stroke(
+                            *color,
+                            width.raw(),
+                            *style,
+                            active_cmyk,
+                            allow_device_cmyk,
+                        )));
                         surface.draw_path(&path);
                         if tagging_enabled {
                             surface.end_tagged();
@@ -930,7 +1091,13 @@ pub fn emit_pdf_with_metadata(
                             surface.start_tagged(make_artifact_content_tag(*tag, None));
                         }
                         surface.set_fill(None);
-                        surface.set_stroke(Some(make_stroke(*color, width.raw(), *style)));
+                        surface.set_stroke(Some(make_stroke(
+                            *color,
+                            width.raw(),
+                            *style,
+                            active_cmyk,
+                            allow_device_cmyk,
+                        )));
                         surface.draw_path(&path);
                         if tagging_enabled {
                             surface.end_tagged();
@@ -1012,7 +1179,11 @@ pub fn emit_pdf_with_metadata(
                         }
                     }
 
-                    surface.set_fill(Some(make_fill(run.color)));
+                    surface.set_fill(Some(make_fill(
+                        run.color,
+                        active_cmyk.or(run.cmyk_color),
+                        allow_device_cmyk,
+                    )));
                     surface.set_stroke(None);
                     surface.draw_glyphs(
                         Point::from_xy(x.raw(), y.raw()),
@@ -1137,6 +1308,14 @@ pub fn emit_pdf_with_metadata(
                         clip_stack.push(false);
                     }
                 }
+                DrawCommand::PushClipPath { rect, shape } => {
+                    if let Some((path, rule)) = build_clip_path(*rect, shape) {
+                        surface.push_clip_path(&path, &rule);
+                        clip_stack.push(true);
+                    } else {
+                        clip_stack.push(false);
+                    }
+                }
                 DrawCommand::PushClipOut {
                     bounds,
                     hole_rect,
@@ -1155,6 +1334,9 @@ pub fn emit_pdf_with_metadata(
                     if clip_stack.pop() == Some(true) {
                         surface.pop();
                     }
+                }
+                DrawCommand::SetActiveCmyk(cmyk) => {
+                    active_cmyk = *cmyk;
                 }
                 DrawCommand::PushOpacity(o) => {
                     let clamped = o.clamp(0.0, 1.0);
@@ -1225,8 +1407,13 @@ pub fn emit_pdf_with_metadata(
                     if *page_index >= page_count {
                         continue;
                     }
+                    let (ox, oy) = page_trim_offset(&pages[*page_index]);
                     Target::Destination(
-                        XyzDestination::new(*page_index, Point::from_xy(x.raw(), y.raw())).into(),
+                        XyzDestination::new(
+                            *page_index,
+                            Point::from_xy(x.raw() + ox, y.raw() + oy),
+                        )
+                        .into(),
                     )
                 }
             };
@@ -1261,11 +1448,12 @@ pub fn emit_pdf_with_metadata(
     let mut seen_anchors = HashSet::new();
     for anchor in &metadata.anchors {
         if anchor.page_index < page_count && seen_anchors.insert(anchor.name.as_str()) {
+            let (ox, oy) = page_trim_offset(&pages[anchor.page_index]);
             let dest = NamedDestination::new(
                 anchor.name.clone(),
                 XyzDestination::new(
                     anchor.page_index,
-                    Point::from_xy(anchor.x.raw(), anchor.y.raw()),
+                    Point::from_xy(anchor.x.raw() + ox, anchor.y.raw() + oy),
                 ),
             );
             let _ = document.register_named_destination(dest);
@@ -1273,7 +1461,7 @@ pub fn emit_pdf_with_metadata(
     }
 
     // Build hierarchical PDF outline (bookmarks) from document-order heading levels.
-    if let Some(outline) = build_pdf_outline(&metadata.bookmarks, page_count) {
+    if let Some(outline) = build_pdf_outline(&metadata.bookmarks, pages) {
         document.set_outline(outline);
     } else if metadata.standard == PdfStandard::PdfUa1 {
         document.set_outline(Outline::new());
@@ -1449,6 +1637,15 @@ fn format_validation_error(err: &ValidationError) -> String {
                 *ch as u32
             )
         }
+        ValidationError::UnicodePrivateArea(_, _, ch, _) => {
+            format!(
+                "glyph maps to Unicode private-use area codepoint U+{:04X} (forbidden by PDF/A-2a/3a/4)",
+                *ch as u32
+            )
+        }
+        ValidationError::MissingCMYKProfile => {
+            String::from("CMYK color used without a CMYK ICC profile (required by PDF/A)")
+        }
         ValidationError::RestrictedLicense(_) => {
             String::from("font license forbids embedding for universal accessibility")
         }
@@ -1459,7 +1656,7 @@ fn format_validation_error(err: &ValidationError) -> String {
             String::from("image interpolation is forbidden by PDF/A")
         }
         ValidationError::EmbeddedFile(EmbedError::Existence, _) => String::from(
-            "embedded file attachments are forbidden by the selected PDF standard (use PDF/A-3b)",
+            "embedded file attachments are forbidden by the selected PDF standard (use PDF/A-3b, PDF/A-3a, PDF/A-4f, or PDF/A-4e)",
         ),
         ValidationError::EmbeddedFile(EmbedError::MissingDate, _) => {
             String::from("embedded file attachment is missing a modification date")
@@ -1851,16 +2048,27 @@ const fn map_th_scope(s: LayoutTableHeaderScope) -> KrillaTableHeaderScope {
     }
 }
 
-fn build_pdf_outline(bookmarks: &[BookmarkItem], page_count: usize) -> Option<Outline> {
+fn page_trim_offset(page: &PageDisplayList) -> (f32, f32) {
+    match page.trim_box {
+        Some(tb) => (tb.x.raw(), tb.y.raw()),
+        None => (0.0, 0.0),
+    }
+}
+
+fn build_pdf_outline(bookmarks: &[BookmarkItem], pages: &[PageDisplayList]) -> Option<Outline> {
     let mut outline = Outline::new();
     let mut stack: Vec<(u8, OutlineNode)> = Vec::new();
     let mut count = 0_usize;
 
     for bm in bookmarks {
-        if bm.page_index >= page_count || bm.title.is_empty() {
+        if bm.page_index >= pages.len() || bm.title.is_empty() {
             continue;
         }
-        let dest = XyzDestination::new(bm.page_index, Point::from_xy(bm.x.raw(), bm.y.raw()));
+        let (ox, oy) = page_trim_offset(&pages[bm.page_index]);
+        let dest = XyzDestination::new(
+            bm.page_index,
+            Point::from_xy(bm.x.raw() + ox, bm.y.raw() + oy),
+        );
         let node = OutlineNode::new(bm.title.clone(), dest).with_open(bm.open);
 
         while let Some(&(top_level, _)) = stack.last() {
@@ -2158,15 +2366,192 @@ fn build_rounded_rect_path(rect: Rect, radii: CornerRadii) -> Option<Path> {
     pb.finish()
 }
 
-fn make_fill(color: Color) -> Fill {
+fn resolve_clip_radius(r: ShapeRadius, dist_closest: f32, dist_farthest: f32, ref_len: f32) -> f32 {
+    match r {
+        ShapeRadius::ClosestSide => dist_closest.max(0.0),
+        ShapeRadius::FarthestSide => dist_farthest.max(0.0),
+        ShapeRadius::Length(len) => len.resolve(Pt(ref_len)).raw().max(0.0),
+    }
+}
+
+fn push_ellipse_path(pb: &mut PathBuilder, cx: f32, cy: f32, rx: f32, ry: f32) {
+    const KAPPA: f32 = 0.552_284_8;
+    let kx = rx * KAPPA;
+    let ky = ry * KAPPA;
+    pb.move_to(cx + rx, cy);
+    pb.cubic_to(cx + rx, cy + ky, cx + kx, cy + ry, cx, cy + ry);
+    pb.cubic_to(cx - kx, cy + ry, cx - rx, cy + ky, cx - rx, cy);
+    pb.cubic_to(cx - rx, cy - ky, cx - kx, cy - ry, cx, cy - ry);
+    pb.cubic_to(cx + kx, cy - ry, cx + rx, cy - ky, cx + rx, cy);
+    pb.close();
+}
+
+fn empty_clip_path() -> Option<(Path, FillRule)> {
+    let mut pb = PathBuilder::new();
+    pb.move_to(0.0, 0.0);
+    pb.line_to(0.0, 0.0);
+    pb.close();
+    pb.finish().map(|p| (p, FillRule::NonZero))
+}
+
+/// Converts a CSS `clip-path` basic shape into a `krilla` [`Path`] and [`FillRule`]
+/// relative to `rect` (the element's border box).
+///
+/// Degenerate shapes (`inset(60%)`, `circle(0)`, `ellipse(0, 10pt)`, `< 3`-point polygon,
+/// zero-size box) return an empty zero-area clip path so the element is clipped out per
+/// CSS Masking Level 1 rather than left unclipped.
+#[allow(clippy::too_many_lines)]
+fn build_clip_path(rect: Rect, shape: &ClipPath) -> Option<(Path, FillRule)> {
+    if matches!(shape, ClipPath::None) {
+        return None;
+    }
+    let x = rect.x.raw();
+    let y = rect.y.raw();
+    let w = rect.width.raw();
+    let h = rect.height.raw();
+    if w <= 0.0 || h <= 0.0 {
+        return empty_clip_path();
+    }
+
+    match shape {
+        ClipPath::None => None,
+        ClipPath::Inset {
+            top,
+            right,
+            bottom,
+            left,
+            round,
+        } => {
+            let pad_top = top.resolve(Pt(h)).raw();
+            let pad_right = right.resolve(Pt(w)).raw();
+            let pad_bottom = bottom.resolve(Pt(h)).raw();
+            let pad_left = left.resolve(Pt(w)).raw();
+            let iw = (w - pad_left - pad_right).max(0.0);
+            let ih = (h - pad_top - pad_bottom).max(0.0);
+            if iw <= 0.0 || ih <= 0.0 {
+                return empty_clip_path();
+            }
+            let inset_rect = Rect {
+                x: Pt(x + pad_left),
+                y: Pt(y + pad_top),
+                width: Pt(iw),
+                height: Pt(ih),
+            };
+            let rad_ref = Pt(iw.min(ih));
+            let radii = CornerRadii {
+                top_left: Pt(round.top_left.resolve(rad_ref).raw().max(0.0)),
+                top_right: Pt(round.top_right.resolve(rad_ref).raw().max(0.0)),
+                bottom_right: Pt(round.bottom_right.resolve(rad_ref).raw().max(0.0)),
+                bottom_left: Pt(round.bottom_left.resolve(rad_ref).raw().max(0.0)),
+            };
+            build_box_path(inset_rect, radii)
+                .map(|p| (p, FillRule::NonZero))
+                .or_else(empty_clip_path)
+        }
+        ClipPath::Circle { radius, center } => {
+            let cx = x + center.x.resolve(Pt(w)).raw();
+            let cy = y + center.y.resolve(Pt(h)).raw();
+            let dx_l = (cx - x).abs();
+            let dx_r = (x + w - cx).abs();
+            let dy_t = (cy - y).abs();
+            let dy_b = (y + h - cy).abs();
+            let closest = dx_l.min(dx_r).min(dy_t).min(dy_b);
+            let farthest = dx_l.max(dx_r).max(dy_t).max(dy_b);
+            let ref_diag = (w * w + h * h).sqrt() * std::f32::consts::FRAC_1_SQRT_2;
+            let radius_pt = resolve_clip_radius(*radius, closest, farthest, ref_diag);
+            if radius_pt <= 0.0 {
+                return empty_clip_path();
+            }
+            let mut pb = PathBuilder::new();
+            push_ellipse_path(&mut pb, cx, cy, radius_pt, radius_pt);
+            pb.finish()
+                .map(|p| (p, FillRule::NonZero))
+                .or_else(empty_clip_path)
+        }
+        ClipPath::Ellipse { rx, ry, center } => {
+            let cx = x + center.x.resolve(Pt(w)).raw();
+            let cy = y + center.y.resolve(Pt(h)).raw();
+            let dx_l = (cx - x).abs();
+            let dx_r = (x + w - cx).abs();
+            let dy_t = (cy - y).abs();
+            let dy_b = (y + h - cy).abs();
+            let rad_h = resolve_clip_radius(*rx, dx_l.min(dx_r), dx_l.max(dx_r), w);
+            let rad_v = resolve_clip_radius(*ry, dy_t.min(dy_b), dy_t.max(dy_b), h);
+            if rad_h <= 0.0 || rad_v <= 0.0 {
+                return empty_clip_path();
+            }
+            let mut pb = PathBuilder::new();
+            push_ellipse_path(&mut pb, cx, cy, rad_h, rad_v);
+            pb.finish()
+                .map(|p| (p, FillRule::NonZero))
+                .or_else(empty_clip_path)
+        }
+        ClipPath::Polygon { fill_rule, points } => {
+            if points.len() < 3 {
+                return empty_clip_path();
+            }
+            let mut pb = PathBuilder::new();
+            for (i, (px, py)) in points.iter().enumerate() {
+                let abs_x = x + px.resolve(Pt(w)).raw();
+                let abs_y = y + py.resolve(Pt(h)).raw();
+                if i == 0 {
+                    pb.move_to(abs_x, abs_y);
+                } else {
+                    pb.line_to(abs_x, abs_y);
+                }
+            }
+            pb.close();
+            let rule = match fill_rule {
+                ClipFillRule::NonZero => FillRule::NonZero,
+                ClipFillRule::EvenOdd => FillRule::EvenOdd,
+            };
+            pb.finish().map(|p| (p, rule)).or_else(empty_clip_path)
+        }
+    }
+}
+
+fn cmyk_channel_u8(v: f32) -> u8 {
+    (v.clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
+fn make_paint_and_opacity(
+    color: Color,
+    cmyk: Option<CmykColor>,
+    allow_device_cmyk: bool,
+) -> (krilla::paint::Paint, NormalizedF32) {
+    if allow_device_cmyk && let Some(c) = cmyk {
+        let paint = krilla_cmyk::Color::new(
+            cmyk_channel_u8(c.c),
+            cmyk_channel_u8(c.m),
+            cmyk_channel_u8(c.y),
+            cmyk_channel_u8(c.k),
+        )
+        .into();
+        let opacity = NormalizedF32::new(c.a.clamp(0.0, 1.0)).unwrap_or(NormalizedF32::ONE);
+        (paint, opacity)
+    } else {
+        let paint = rgb::Color::new(color.r, color.g, color.b).into();
+        let opacity = NormalizedF32::new(f32::from(color.a) / 255.0).unwrap_or(NormalizedF32::ONE);
+        (paint, opacity)
+    }
+}
+
+fn make_fill(color: Color, cmyk: Option<CmykColor>, allow_device_cmyk: bool) -> Fill {
+    let (paint, opacity) = make_paint_and_opacity(color, cmyk, allow_device_cmyk);
     Fill {
-        paint: rgb::Color::new(color.r, color.g, color.b).into(),
-        opacity: NormalizedF32::new(f32::from(color.a) / 255.0).unwrap_or(NormalizedF32::ONE),
+        paint,
+        opacity,
         rule: FillRule::NonZero,
     }
 }
 
-fn make_stroke(color: Color, width: f32, style: BorderStyle) -> Stroke {
+fn make_stroke(
+    color: Color,
+    width: f32,
+    style: BorderStyle,
+    cmyk: Option<CmykColor>,
+    allow_device_cmyk: bool,
+) -> Stroke {
     let (line_cap, dash) = match style {
         BorderStyle::Dashed => (
             LineCap::Butt,
@@ -2186,14 +2571,15 @@ fn make_stroke(color: Color, width: f32, style: BorderStyle) -> Stroke {
             (LineCap::Butt, None)
         }
     };
+    let (paint, opacity) = make_paint_and_opacity(color, cmyk, allow_device_cmyk);
 
     Stroke {
-        paint: rgb::Color::new(color.r, color.g, color.b).into(),
+        paint,
         width,
         miter_limit: 4.0,
         line_cap,
         line_join: LineJoin::Miter,
-        opacity: NormalizedF32::new(f32::from(color.a) / 255.0).unwrap_or(NormalizedF32::ONE),
+        opacity,
         dash,
     }
 }
@@ -2209,6 +2595,8 @@ mod tests {
         let page = PageDisplayList {
             page_number: 1,
             size: PageSize::A4,
+            trim_box: None,
+            bleed_box: None,
             links: Vec::new(),
             commands: vec![
                 DrawCommand::FillRect {
@@ -2294,6 +2682,8 @@ mod tests {
         let p1 = PageDisplayList {
             page_number: 1,
             size: PageSize::A4,
+            trim_box: None,
+            bleed_box: None,
             commands: Vec::new(),
             links: vec![
                 LinkAnnotation {
@@ -2328,6 +2718,8 @@ mod tests {
         let p2 = PageDisplayList {
             page_number: 2,
             size: PageSize::A4.landscape(),
+            trim_box: None,
+            bleed_box: None,
             commands: Vec::new(),
             links: Vec::new(),
         };
@@ -2386,5 +2778,48 @@ mod tests {
                 || lossy.contains("/Title(Charta Paged Media)")
         );
         assert!(lossy.contains("chapter-2"));
+    }
+
+    #[test]
+    fn degenerate_clip_path_returns_empty_path_instead_of_unclipped() {
+        use charta_css::{BackgroundPosition, ClipCornerRadii, LengthOrPercent};
+
+        let box_rect = Rect {
+            x: Pt(10.0),
+            y: Pt(10.0),
+            width: Pt(100.0),
+            height: Pt(60.0),
+        };
+        assert!(build_clip_path(box_rect, &ClipPath::None).is_none());
+
+        let inset_over = ClipPath::Inset {
+            top: LengthOrPercent::Percent(60.0),
+            right: LengthOrPercent::Percent(0.0),
+            bottom: LengthOrPercent::Percent(60.0),
+            left: LengthOrPercent::Percent(0.0),
+            round: ClipCornerRadii::default(),
+        };
+        assert!(
+            build_clip_path(box_rect, &inset_over).is_some(),
+            "inset(60%) must clip out element"
+        );
+
+        let circle_zero = ClipPath::Circle {
+            radius: ShapeRadius::Length(LengthOrPercent::Length(Pt::ZERO)),
+            center: BackgroundPosition::default(),
+        };
+        assert!(
+            build_clip_path(box_rect, &circle_zero).is_some(),
+            "circle(0) must clip out element"
+        );
+
+        let poly_tiny = ClipPath::Polygon {
+            fill_rule: ClipFillRule::NonZero,
+            points: vec![(LengthOrPercent::Percent(0.0), LengthOrPercent::Percent(0.0))],
+        };
+        assert!(
+            build_clip_path(box_rect, &poly_tiny).is_some(),
+            "degenerate polygon must clip out element"
+        );
     }
 }

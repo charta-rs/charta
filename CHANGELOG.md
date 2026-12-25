@@ -7,6 +7,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Modern CSS Selectors, Cascade & Nesting (`charta-css`):**
+  - Selectors Level 4 pseudo-classes `:not(<selector-list>)`, `:is(<selector-list>)`, `:where(<selector-list>)` with exact W3C specificity (`:where()` = `(0,0,0)`, `:is()`/`:not()` = max argument specificity, forgiving lists for `:is`/`:where`, unforgiving for `:not`, nesting capped at 32); structural pseudo-classes `:only-child`, `:first-of-type`, `:last-of-type`, `:only-of-type`, `:empty`, `:nth-last-child(An+B)`, `:nth-of-type(An+B)`, `:nth-last-of-type(An+B)`; and `::first-letter` / `::first-line` pseudo-elements (`StyleTree::first_letter_style`, `StyleTree::first_line_style`).
+  - `@layer` cascade layers (statement `@layer a, b;`, block `@layer name { ... }`, anonymous `@layer { ... }`, nested `@layer a.b { ... }`, post-order layer tree ranking with reversed `!important` precedence, `@page` layer ordering, and leading `@layer` in `@import`).
+  - `@supports` feature queries (`(prop: value)`, `not`, `and`, `or`, nested parentheses) evaluated against Charta's supported properties, and CSS Nesting desugared during parsing with token-aware `&` substitution (depth-capped at 32).
+- **Multi-Column Layout, `box-decoration-break: clone` & Form Controls (`charta-css`, `charta-layout`):**
+  - CSS Multi-column Layout Level 1 (`crates/charta-layout/src/multicol.rs`): `column-count`, `column-width`, `columns` shorthand, `column-gap`, `column-rule` (width/style/color incl. CMYK), `column-span: all` segmentation, `column-fill: auto | balance` (binary-search height balancing), RTL column ordering, and cross-page fragmentation.
+  - `box-decoration-break: slice | clone` repeating borders, padding, corner radii, and backgrounds cleanly on each fragmented page/column slice.
+  - Static print rendering for HTML form controls (`crates/charta-layout/src/forms.rs`): `<input>` (`text`, `email`, `url`, `tel`, `search`, `number`, `date`, `time`, `password` masked with `•`, `checkbox`, `radio`, `submit`/`button`/`reset`, `range`, `hidden` omitted), `<textarea>`, `<select>`, `<button>`, `<progress>`, `<meter>`, and `<fieldset>`/`<legend>` print defaults.
+- **Pure-Rust Hyphenation & Inline Typography (`charta-layout`, `charta-css`):**
+  - Self-contained Knuth-Liang hyphenation engine (`crates/charta-layout/src/hyphenation.rs`, zero new dependencies, `wasm32`-compatible via `OnceLock`) with embedded English (`en`/`en-US`/`en-GB`), German (`de`), and French (`fr`) pattern tables, `HyphensMode::{None, Manual, Auto}`, `\u{00AD}`/`&shy;` handling, `strip_soft_hyphens`, and `split_at_best_hyphen`.
+  - Wired `hyphens`, `font-feature-settings`, `font-variant-numeric` (`tnum`/`pnum`/`lnum`/`onum`/`frac`/`afrc`/`zero`), `word-spacing`, `text-overflow: ellipsis` (`…` with `...` fallback), and `::first-letter` / `::first-line` styling into `parley` inline shaping (`shape_inline_entries_with_pseudos`).
+- **Pre-Press Print Marks, Native `DeviceCMYK`, `outline` & `clip-path` (`charta-css`, `charta-layout`, `charta-paint`, `charta-pdf-backend`):**
+  - `@page { bleed: auto | <length>; marks: none | [crop || cross]; }` with `PrepressSettings`, expanded `/MediaBox`, `krilla` `with_trim_box` / `with_bleed_box`, vector crop ticks & registration crosshairs tagged as PDF/UA pagination artifacts, and shifted links/anchors/bookmarks (zero-overhead identity path when unset).
+  - Native `DeviceCMYK` color emission via `device-cmyk(c m y k [/ alpha])` (`CmykColor`, `ColorSpec`, `ColorValue::Cmyk`) across page/box backgrounds, borders, outlines, column rules, and text runs in non-PDF/A documents, with automatic `cmyk.to_srgb()` fallback under PDF/A standards.
+  - `outline` (`outline-width`, `outline-style`, `outline-color`, `outline-offset`, shorthand) with solid/dashed/dotted/double rounded strokes and zero layout impact; `clip-path` (`inset()`, `circle()`, `ellipse()`, `polygon()`) translated to native `krilla` `Surface::push_clip_path`.
+- **Enterprise PDF Standards & Multi-Step `Document` API (`charta-pdf-backend`, `charta-pdf`, `charta-py`, `charta-wasm`):**
+  - Added `PdfStandard::{PdfA2a, PdfA3a, PdfA4, PdfA4f, PdfA4e}` (mapped to `krilla 0.8.2` `Archival::{A2_A, A3_A, A4, A4F, A4E}`, including `%PDF-2.0` output and omitted `/Info` for PDF/A-4*) plus `PdfStandard::parse` / `as_str`.
+  - Added multi-step `Document` & `PageInfo` API (`Engine::render_document`, `Engine::render_document_with`, `Engine::merge_htmls`, `Document::slice_pages`, `Document::to_pdf_pages`, `Document::merge`, `Document::merge_to_pdf`) with link/bookmark/anchor remapping, struct-tree merging/pruning, and attachment/font deduplication across Rust, Python (`HTML.render()`, `Document`, `Page`, `Bookmark`, `doc.copy()`, `Document.merge()`), and WASM (`WasmDocument`, `ChartaEngine::{layoutHtml, renderPages, mergeHtmls}`, `raw-abi` standard codes `0..=9`).
+- **CLI Live-Reload, Page Slicing & Regression Suites (`charta-cli`, `charta-pdf`):**
+  - Added pure-Rust `charta watch` mode (`charta watch <input.html>` / `--watch`) with `--css <file.css>` (repeatable), `--interval-ms <ms>` (default `300`), and `--once`, polling input/stylesheets/attachments/local assets via `std::fs::metadata` with single-line timing output and error resilience.
+  - Added CLI enterprise standard flags (`--pdf-a2a`, `--pdf-a3a`, `--pdf-a4`, `--pdf-a4f`, `--pdf-a4e`, `--pdf-standard <name>`) and 1-based `--pages <spec>` page-range slicing (`1-3,5`, `2-`, `-3`).
+  - Added regression suites `crates/charta/tests/wpt_paged_media.rs` (12 tests), `crates/charta/tests/enterprise_document_api.rs` (6 tests), and `crates/charta/tests/v03_features.rs` (4 tests) with embedded FIPS 180-4 SHA-256 2x determinism verification.
+
+### Performance
+- **Flex/Grid Layout Caching (`crates/charta-layout/src/taffy_layout.rs`):** Added deterministic `TaffySession` memoizing `taffy::compute_layout_with_measure` callbacks, `PreparedInline` text shaping, intrinsic widths, and allocation-free subtree heights across nested blocks/tables/flex/grids (byte-for-byte identical PDF output):
+  - `templates/resume.html`: `259.54 ms -> 26.68 ms` (**9.7x faster**, `-89.7%`; `block/flex/text flow` `248.06 ms -> 18.74 ms`)
+  - `benchmarks/corpus/03_resume_flex.html`: `108.19 ms -> 14.97 ms` (**7.2x faster**, `-86.2%`)
+  - `templates/invoice-factur-x.html`: `92.15 ms -> 39.19 ms` (**2.4x faster**, `-57.5%`)
+  - `templates/multipage-report.html`: `113.89 ms -> 112.63 ms` (`-1.1%`, zero regression)
+
+### Fixed
+- **CI macOS Runner Pool Timeouts (`.github/workflows/ci.yml`):** Updated both `rust` and `python` matrix jobs from `macos-latest` to `macos-15-intel` to match commit `cd70d9d` in `.github/workflows/release.yml`.
+- **Debug Stack Frame Overflow (`crates/charta-layout/src/block.rs`):** Extracted `collect_node` branches into `#[inline(never)]` helpers so `fuzz_stress::deeply_nested_dom_respects_budget_without_stack_overflow` passes cleanly on the default 2 MB debug test stack.
+
 ## [0.2.0] - 2026-12-23
 
 ### Added

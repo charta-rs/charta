@@ -8,6 +8,11 @@ use cssparser::{Parser, ParserInput};
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
 
+use crate::modern::{
+    BorderCmykColors, ClipCornerRadii, ClipPath, CmykColor, ColumnWidth, PageBleed, PageMarks,
+    RawClipPath, RawColumnWidth, RawPageBleed, RawShapeRadius, ShapeRadius, parse_page_bleed,
+    parse_page_marks,
+};
 use crate::parser::{
     Declaration, FontFaceRule, PageRule, Property, Stylesheet, parse_inline_declarations,
     parse_property_from_str, parse_stylesheet,
@@ -110,6 +115,8 @@ struct RuleIndex {
     after: BucketSet,
     footnote_call: BucketSet,
     footnote_marker: BucketSet,
+    first_letter: BucketSet,
+    first_line: BucketSet,
 }
 
 impl RuleIndex {
@@ -119,6 +126,8 @@ impl RuleIndex {
         let mut after = BucketSet::default();
         let mut footnote_call = BucketSet::default();
         let mut footnote_marker = BucketSet::default();
+        let mut first_letter = BucketSet::default();
+        let mut first_line = BucketSet::default();
 
         for (rule_order, rule) in sheet.rules.iter().enumerate() {
             for (sel_idx, selector) in rule.selectors.iter().enumerate() {
@@ -128,6 +137,8 @@ impl RuleIndex {
                     Some(PseudoElement::After) => &mut after,
                     Some(PseudoElement::FootnoteCall) => &mut footnote_call,
                     Some(PseudoElement::FootnoteMarker) => &mut footnote_marker,
+                    Some(PseudoElement::FirstLetter) => &mut first_letter,
+                    Some(PseudoElement::FirstLine) => &mut first_line,
                 };
                 target.insert(selector.rightmost_tag(), (rule_order, sel_idx));
             }
@@ -138,8 +149,70 @@ impl RuleIndex {
             after,
             footnote_call,
             footnote_marker,
+            first_letter,
+            first_line,
         }
     }
+}
+
+/// Builds the CSS Cascade Level 5 total layer order from declared layer paths.
+///
+/// Sub-layers (`a.b`) rank strictly before direct rules in their parent (`a`),
+/// and earlier siblings rank before later siblings. Lower rank = weaker normal layer
+/// (and stronger `!important` layer).
+fn compute_layer_ranks(declared_layers: &[String]) -> HashMap<String, usize> {
+    #[derive(Default)]
+    struct LayerNode {
+        children: Vec<(String, usize)>,
+        full_name: String,
+    }
+
+    fn dfs(
+        nodes: &[LayerNode],
+        idx: usize,
+        out: &mut HashMap<String, usize>,
+        next_rank: &mut usize,
+    ) {
+        for &(_, child_idx) in &nodes[idx].children {
+            dfs(nodes, child_idx, out, next_rank);
+        }
+        if !nodes[idx].full_name.is_empty() {
+            out.insert(nodes[idx].full_name.clone(), *next_rank);
+            *next_rank = next_rank.saturating_add(1);
+        }
+    }
+
+    if declared_layers.is_empty() {
+        return HashMap::new();
+    }
+
+    let mut nodes = vec![LayerNode::default()];
+    for path in declared_layers {
+        let mut cursor = 0_usize;
+        let mut accum = String::new();
+        for seg in path.split('.') {
+            if !accum.is_empty() {
+                accum.push('.');
+            }
+            accum.push_str(seg);
+            if let Some(&(_, child_idx)) = nodes[cursor].children.iter().find(|(n, _)| n == seg) {
+                cursor = child_idx;
+            } else {
+                let new_idx = nodes.len();
+                nodes.push(LayerNode {
+                    children: Vec::new(),
+                    full_name: accum.clone(),
+                });
+                nodes[cursor].children.push((seg.to_string(), new_idx));
+                cursor = new_idx;
+            }
+        }
+    }
+
+    let mut ranks = HashMap::new();
+    let mut next_rank = 0_usize;
+    dfs(&nodes, 0, &mut ranks, &mut next_rank);
+    ranks
 }
 
 struct CachedUaSheet {
@@ -163,12 +236,15 @@ pub struct MarginBoxStyle {
     pub style: ComputedStyle,
 }
 
-/// Fully cascaded `@page` properties for one physical page, including active margin boxes
-/// and `@footnote` area styling.
+/// Fully cascaded `@page` properties for one physical page, including active margin boxes,
+/// `@footnote` area styling, pre-press `bleed`/`marks`, and optional exact CMYK background.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedPageStyle {
     pub page: PageStyle,
     pub background_color: Color,
+    pub cmyk_background_color: Option<CmykColor>,
+    pub bleed: PageBleed,
+    pub marks: PageMarks,
     pub page_counter_reset: Option<i32>,
     pub footnote_counter_reset: Option<i32>,
     pub margin_boxes: Vec<MarginBoxStyle>,
@@ -190,6 +266,7 @@ pub struct StyleTree {
     pub first_page: Option<PageStyle>,
     default_page: PageStyle,
     page_rules: Vec<PageRule>,
+    layer_ranks: HashMap<String, usize>,
     font_faces: Vec<FontFaceRule>,
     root_font_size: Pt,
     page_base_style: ComputedStyle,
@@ -199,6 +276,8 @@ pub struct StyleTree {
     after_styles: HashMap<NodeId, ComputedStyle>,
     footnote_call_styles: HashMap<NodeId, ComputedStyle>,
     footnote_marker_styles: HashMap<NodeId, ComputedStyle>,
+    first_letter_styles: HashMap<NodeId, ComputedStyle>,
+    first_line_styles: HashMap<NodeId, ComputedStyle>,
 }
 
 impl StyleTree {
@@ -234,6 +313,18 @@ impl StyleTree {
         self.footnote_marker_styles.get(&node_id)
     }
 
+    /// Returns the resolved `::first-letter` pseudo-element style for `node_id`, if matched.
+    #[must_use]
+    pub fn first_letter_style(&self, node_id: NodeId) -> Option<&ComputedStyle> {
+        self.first_letter_styles.get(&node_id)
+    }
+
+    /// Returns the resolved `::first-line` pseudo-element style for `node_id`, if matched.
+    #[must_use]
+    pub fn first_line_style(&self, node_id: NodeId) -> Option<&ComputedStyle> {
+        self.first_line_styles.get(&node_id)
+    }
+
     /// Returns the parsed `@font-face` rules collected from the document's stylesheets.
     #[must_use]
     pub fn font_faces(&self) -> &[FontFaceRule] {
@@ -252,8 +343,9 @@ impl StyleTree {
         self.styles.is_empty()
     }
 
-    /// Resolves `@page` geometry, page-context styling, `counter-reset: page`, and all
-    /// generated margin boxes for a physical page `(page_number, page_name, is_blank)`.
+    /// Resolves `@page` geometry, page-context styling, pre-press `bleed`/`marks`,
+    /// `counter-reset: page`, and all generated margin boxes for a physical page
+    /// `(page_number, page_name, is_blank)`.
     #[must_use]
     pub fn resolve_page(
         &self,
@@ -263,6 +355,7 @@ impl StyleTree {
     ) -> ResolvedPageStyle {
         resolve_page_for(
             &self.page_rules,
+            &self.layer_ranks,
             self.default_page,
             &self.page_base_style,
             self.page_custom_vars.as_ref(),
@@ -288,6 +381,7 @@ pub fn resolve_styles(
 ) -> StyleTree {
     let ua = ua_stylesheet();
     let author_index = RuleIndex::build(author_sheet);
+    let layer_ranks = compute_layer_ranks(&author_sheet.layers);
     let dom_index = DomIndex::build(doc);
 
     let match_node = |idx: usize| -> Option<Vec<OrderedDecl<'_>>> {
@@ -302,6 +396,7 @@ pub fn resolve_styles(
                 &ua.index,
                 author_sheet,
                 &author_index,
+                &layer_ranks,
                 &dom_index,
             )),
             _ => None,
@@ -369,10 +464,16 @@ pub fn resolve_styles(
 
     let has_before = !ua.index.before.is_empty() || !author_index.before.is_empty();
     let has_after = !ua.index.after.is_empty() || !author_index.after.is_empty();
+    let has_first_letter =
+        !ua.index.first_letter.is_empty() || !author_index.first_letter.is_empty();
+    let has_first_line = !ua.index.first_line.is_empty() || !author_index.first_line.is_empty();
     let mut before_styles: HashMap<NodeId, ComputedStyle> = HashMap::new();
     let mut after_styles: HashMap<NodeId, ComputedStyle> = HashMap::new();
     let mut footnote_call_styles: HashMap<NodeId, ComputedStyle> = HashMap::new();
     let mut footnote_marker_styles: HashMap<NodeId, ComputedStyle> = HashMap::new();
+    let mut first_letter_styles: HashMap<NodeId, ComputedStyle> = HashMap::new();
+    let mut first_line_styles: HashMap<NodeId, ComputedStyle> = HashMap::new();
+    let empty_layers: HashMap<String, usize> = HashMap::new();
 
     for node_id in doc.descendants(doc.root()) {
         let NodeData::Element(el) = &doc.get(node_id).data else {
@@ -383,7 +484,7 @@ pub fn resolve_styles(
             continue;
         }
         let is_footnote = parent_style.float_mode == FloatMode::Footnote;
-        if !has_before && !has_after && !is_footnote {
+        if !has_before && !has_after && !has_first_letter && !has_first_line && !is_footnote {
             continue;
         }
         let parent_vars = custom_vars[node_id.index()].clone();
@@ -396,6 +497,7 @@ pub fn resolve_styles(
                 &el.tag,
                 &ua.sheet,
                 &ua.index.before,
+                &empty_layers,
                 &dom_index,
                 true,
                 &mut decls,
@@ -406,6 +508,7 @@ pub fn resolve_styles(
                 &el.tag,
                 author_sheet,
                 &author_index.before,
+                &layer_ranks,
                 &dom_index,
                 false,
                 &mut decls,
@@ -438,6 +541,7 @@ pub fn resolve_styles(
                 &el.tag,
                 &ua.sheet,
                 &ua.index.after,
+                &empty_layers,
                 &dom_index,
                 true,
                 &mut decls,
@@ -448,6 +552,7 @@ pub fn resolve_styles(
                 &el.tag,
                 author_sheet,
                 &author_index.after,
+                &layer_ranks,
                 &dom_index,
                 false,
                 &mut decls,
@@ -472,6 +577,84 @@ pub fn resolve_styles(
             }
         }
 
+        if has_first_letter {
+            let mut decls = Vec::new();
+            collect_sheet(
+                doc,
+                node_id,
+                &el.tag,
+                &ua.sheet,
+                &ua.index.first_letter,
+                &empty_layers,
+                &dom_index,
+                true,
+                &mut decls,
+            );
+            collect_sheet(
+                doc,
+                node_id,
+                &el.tag,
+                author_sheet,
+                &author_index.first_letter,
+                &layer_ranks,
+                &dom_index,
+                false,
+                &mut decls,
+            );
+            if !decls.is_empty() {
+                decls.sort_by_key(|d| d.key);
+                let mut ps = inherit_from(parent_style);
+                ps.display = Display::Inline;
+                let _ = apply_declarations(
+                    &mut ps,
+                    &decls,
+                    parent_style.font_size,
+                    root_font_size,
+                    parent_vars.clone(),
+                );
+                first_letter_styles.insert(node_id, ps);
+            }
+        }
+
+        if has_first_line {
+            let mut decls = Vec::new();
+            collect_sheet(
+                doc,
+                node_id,
+                &el.tag,
+                &ua.sheet,
+                &ua.index.first_line,
+                &empty_layers,
+                &dom_index,
+                true,
+                &mut decls,
+            );
+            collect_sheet(
+                doc,
+                node_id,
+                &el.tag,
+                author_sheet,
+                &author_index.first_line,
+                &layer_ranks,
+                &dom_index,
+                false,
+                &mut decls,
+            );
+            if !decls.is_empty() {
+                decls.sort_by_key(|d| d.key);
+                let mut ps = inherit_from(parent_style);
+                ps.display = Display::Inline;
+                let _ = apply_declarations(
+                    &mut ps,
+                    &decls,
+                    parent_style.font_size,
+                    root_font_size,
+                    parent_vars.clone(),
+                );
+                first_line_styles.insert(node_id, ps);
+            }
+        }
+
         if is_footnote {
             // `::footnote-call` inherits from the footnote's parent (the call site in the body text).
             let call_base_style = doc
@@ -485,6 +668,7 @@ pub fn resolve_styles(
                 &el.tag,
                 &ua.sheet,
                 &ua.index.footnote_call,
+                &empty_layers,
                 &dom_index,
                 true,
                 &mut call_decls,
@@ -495,6 +679,7 @@ pub fn resolve_styles(
                 &el.tag,
                 author_sheet,
                 &author_index.footnote_call,
+                &layer_ranks,
                 &dom_index,
                 false,
                 &mut call_decls,
@@ -523,6 +708,7 @@ pub fn resolve_styles(
                 &el.tag,
                 &ua.sheet,
                 &ua.index.footnote_marker,
+                &empty_layers,
                 &dom_index,
                 true,
                 &mut marker_decls,
@@ -533,6 +719,7 @@ pub fn resolve_styles(
                 &el.tag,
                 author_sheet,
                 &author_index.footnote_marker,
+                &layer_ranks,
                 &dom_index,
                 false,
                 &mut marker_decls,
@@ -567,6 +754,7 @@ pub fn resolve_styles(
 
     let (page, first_page) = resolve_page_styles(
         &author_sheet.page_rules,
+        &layer_ranks,
         default_page,
         page_custom_vars.as_ref(),
         root_font_size,
@@ -577,6 +765,7 @@ pub fn resolve_styles(
         first_page,
         default_page,
         page_rules: author_sheet.page_rules.clone(),
+        layer_ranks,
         font_faces: author_sheet.font_faces.clone(),
         root_font_size,
         page_base_style,
@@ -586,31 +775,57 @@ pub fn resolve_styles(
         after_styles,
         footnote_call_styles,
         footnote_marker_styles,
+        first_letter_styles,
+        first_line_styles,
     }
 }
 
 fn resolve_page_styles(
     page_rules: &[PageRule],
+    layer_ranks: &HashMap<String, usize>,
     default_page: PageStyle,
     base_vars: Option<&Arc<HashMap<String, String>>>,
     root_font_size: Pt,
 ) -> (PageStyle, Option<PageStyle>) {
+    let mut matching_base: Vec<(usize, usize, &PageRule)> = page_rules
+        .iter()
+        .enumerate()
+        .filter(|(_, rule)| {
+            rule.selectors
+                .iter()
+                .any(|s| s.name.is_none() && s.pseudos.is_empty())
+        })
+        .map(|(order, rule)| {
+            let layer_rank = rule
+                .layer
+                .as_deref()
+                .and_then(|name| layer_ranks.get(name))
+                .copied()
+                .unwrap_or(usize::MAX);
+            (layer_rank, order, rule)
+        })
+        .collect();
+    matching_base.sort_by_key(|&(layer_rank, order, _)| (layer_rank, order));
+
     let mut base = default_page;
-    for rule in page_rules {
-        if rule
-            .selectors
-            .iter()
-            .any(|s| s.name.is_none() && s.pseudos.is_empty())
-        {
-            apply_page_rule(&mut base, rule);
-            if let Some(vars) = base_vars {
-                apply_page_deferred_vars(&mut base, &rule.declarations, vars);
-            }
+    let mut base_bleed = PageBleed::Auto;
+    let mut base_marks = PageMarks::NONE;
+    for (_, _, rule) in matching_base {
+        apply_page_rule(&mut base, &mut base_bleed, &mut base_marks, rule);
+        if let Some(vars) = base_vars {
+            apply_page_deferred_vars(
+                &mut base,
+                &mut base_bleed,
+                &mut base_marks,
+                &rule.declarations,
+                vars,
+            );
         }
     }
 
     let first_resolved = resolve_page_for(
         page_rules,
+        layer_ranks,
         default_page,
         &ComputedStyle::default(),
         base_vars,
@@ -631,6 +846,7 @@ fn resolve_page_styles(
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 fn resolve_page_for(
     page_rules: &[PageRule],
+    layer_ranks: &HashMap<String, usize>,
     default_page: PageStyle,
     base_doc_style: &ComputedStyle,
     base_vars: Option<&Arc<HashMap<String, String>>>,
@@ -639,8 +855,14 @@ fn resolve_page_for(
     page_name: Option<&str>,
     is_blank: bool,
 ) -> ResolvedPageStyle {
-    // Collect matching `@page` rules sorted by (specificity, rule_order) per CSS Paged Media §6.2.
-    let mut matching: Vec<((u16, u16, u16), usize, &PageRule)> = Vec::new();
+    struct MatchedPageRule<'a> {
+        layer_rank: usize,
+        spec: (u16, u16, u16),
+        order: usize,
+        rule: &'a PageRule,
+    }
+    // Collect matching `@page` rules sorted by (layer_rank, specificity, rule_order).
+    let mut matching: Vec<MatchedPageRule<'_>> = Vec::new();
     for (rule_order, rule) in page_rules.iter().enumerate() {
         let mut best_spec: Option<(u16, u16, u16)> = None;
         for selector in &rule.selectors {
@@ -653,25 +875,38 @@ fn resolve_page_for(
             }
         }
         if let Some(spec) = best_spec {
-            matching.push((spec, rule_order, rule));
+            let layer_rank = rule
+                .layer
+                .as_deref()
+                .and_then(|name| layer_ranks.get(name))
+                .copied()
+                .unwrap_or(usize::MAX);
+            matching.push(MatchedPageRule {
+                layer_rank,
+                spec,
+                order: rule_order,
+                rule,
+            });
         }
     }
-    matching.sort_by_key(|&(spec, order, _)| (spec, order));
+    matching.sort_by_key(|m| (m.layer_rank, m.spec, m.order));
 
     let mut page = default_page;
+    let mut bleed = PageBleed::Auto;
+    let mut marks = PageMarks::NONE;
     let mut page_ordered_decls: Vec<OrderedDecl<'_>> = Vec::new();
-    for &(spec, rule_order, rule) in &matching {
-        apply_page_rule(&mut page, rule);
+    for m in &matching {
+        let (layer_rank, spec, rule_order, rule) = (m.layer_rank, m.spec, m.order, m.rule);
         let mapped_spec = Specificity(spec.0, spec.1, spec.2);
         for (decl_order, decl) in rule.declarations.iter().enumerate() {
-            let origin = if decl.important {
-                CascadeOrigin::AuthorImportant
-            } else {
-                CascadeOrigin::AuthorNormal
-            };
+            let (origin, layer_priority) = author_origin_and_layer(
+                decl.important,
+                (layer_rank != usize::MAX).then_some(layer_rank),
+            );
             page_ordered_decls.push(OrderedDecl {
                 key: CascadeKey {
                     origin,
+                    layer_priority,
                     specificity: mapped_spec,
                     rule_order,
                     decl_order,
@@ -690,9 +925,19 @@ fn resolve_page_for(
         root_font_size,
         base_vars.cloned(),
     );
-    if let Some(vars) = page_vars.as_deref() {
-        for &(_, _, rule) in &matching {
-            apply_page_deferred_vars(&mut page, &rule.declarations, vars);
+    // Apply literal descriptors and deferred `var()` descriptors per rule in sorted
+    // `(layer_rank, specificity, rule_order)` order so an earlier `var()` never
+    // overrides a later literal descriptor.
+    for m in &matching {
+        apply_page_rule(&mut page, &mut bleed, &mut marks, m.rule);
+        if let Some(vars) = page_vars.as_deref() {
+            apply_page_deferred_vars(
+                &mut page,
+                &mut bleed,
+                &mut marks,
+                &m.rule.declarations,
+                vars,
+            );
         }
     }
 
@@ -721,17 +966,18 @@ fn resolve_page_for(
     };
     footnote_area.font_size = Pt((page_ctx_style.font_size.raw() * 0.85).max(8.0));
     let mut fn_decls: Vec<OrderedDecl<'_>> = Vec::new();
-    for &(spec, rule_order, rule) in &matching {
+    for m in &matching {
+        let (layer_rank, spec, rule_order, rule) = (m.layer_rank, m.spec, m.order, m.rule);
         let mapped_spec = Specificity(spec.0, spec.1, spec.2);
         for (decl_order, decl) in rule.footnote_area.iter().enumerate() {
-            let origin = if decl.important {
-                CascadeOrigin::AuthorImportant
-            } else {
-                CascadeOrigin::AuthorNormal
-            };
+            let (origin, layer_priority) = author_origin_and_layer(
+                decl.important,
+                (layer_rank != usize::MAX).then_some(layer_rank),
+            );
             fn_decls.push(OrderedDecl {
                 key: CascadeKey {
                     origin,
+                    layer_priority,
                     specificity: mapped_spec,
                     rule_order,
                     decl_order,
@@ -772,21 +1018,22 @@ fn resolve_page_for(
     let mut margin_boxes = Vec::new();
     for kind in MarginBoxKind::ALL {
         let mut box_decls: Vec<OrderedDecl<'_>> = Vec::new();
-        for &(spec, rule_order, rule) in &matching {
+        for m in &matching {
+            let (layer_rank, spec, rule_order, rule) = (m.layer_rank, m.spec, m.order, m.rule);
             let mapped_spec = Specificity(spec.0, spec.1, spec.2);
             for (mb_idx, mb_rule) in rule.margin_boxes.iter().enumerate() {
                 if mb_rule.kind != kind {
                     continue;
                 }
                 for (decl_order, decl) in mb_rule.declarations.iter().enumerate() {
-                    let origin = if decl.important {
-                        CascadeOrigin::AuthorImportant
-                    } else {
-                        CascadeOrigin::AuthorNormal
-                    };
+                    let (origin, layer_priority) = author_origin_and_layer(
+                        decl.important,
+                        (layer_rank != usize::MAX).then_some(layer_rank),
+                    );
                     box_decls.push(OrderedDecl {
                         key: CascadeKey {
                             origin,
+                            layer_priority,
                             specificity: mapped_spec,
                             rule_order: rule_order * 64 + mb_idx,
                             decl_order,
@@ -825,6 +1072,9 @@ fn resolve_page_for(
     ResolvedPageStyle {
         page,
         background_color: page_ctx_style.background_color,
+        cmyk_background_color: page_ctx_style.cmyk_background_color,
+        bleed,
+        marks,
         page_counter_reset,
         footnote_counter_reset,
         margin_boxes,
@@ -832,7 +1082,12 @@ fn resolve_page_for(
     }
 }
 
-fn apply_page_rule(page: &mut PageStyle, rule: &PageRule) {
+fn apply_page_rule(
+    page: &mut PageStyle,
+    bleed: &mut PageBleed,
+    marks: &mut PageMarks,
+    rule: &PageRule,
+) {
     if let Some(size) = rule.size {
         page.size = size;
     }
@@ -856,10 +1111,21 @@ fn apply_page_rule(page: &mut PageStyle, rule: &PageRule) {
     if let Some(len) = rule.margin_left.as_ref().and_then(Length::resolve_absolute) {
         page.margin.left = len;
     }
+    if let Some(raw_bleed) = &rule.bleed {
+        *bleed = match raw_bleed {
+            RawPageBleed::Auto => PageBleed::Auto,
+            RawPageBleed::Length(len) => len.resolve_absolute().map_or(*bleed, PageBleed::Length),
+        };
+    }
+    if let Some(m) = rule.marks {
+        *marks = m;
+    }
 }
 
 fn apply_page_deferred_vars(
     page: &mut PageStyle,
+    bleed: &mut PageBleed,
+    marks: &mut PageMarks,
     declarations: &[Declaration],
     vars: &HashMap<String, String>,
 ) {
@@ -877,6 +1143,25 @@ fn apply_page_deferred_vars(
                 parser.skip_whitespace();
                 if parser.is_exhausted() {
                     page.size = sz;
+                }
+            }
+        } else if name == "bleed" {
+            if let Ok(raw_b) = parse_page_bleed(&mut parser) {
+                parser.skip_whitespace();
+                if parser.is_exhausted() {
+                    *bleed = match raw_b {
+                        RawPageBleed::Auto => PageBleed::Auto,
+                        RawPageBleed::Length(len) => {
+                            len.resolve_absolute().map_or(*bleed, PageBleed::Length)
+                        }
+                    };
+                }
+            }
+        } else if name == "marks" {
+            if let Ok(m) = parse_page_marks(&mut parser) {
+                parser.skip_whitespace();
+                if parser.is_exhausted() {
+                    *marks = m;
                 }
             }
         } else if name == "margin" {
@@ -965,6 +1250,7 @@ fn apply_html_bidi_and_lang_hints(el: &charta_dom::ElementData, computed: &mut C
 fn inherit_from(parent: &ComputedStyle) -> ComputedStyle {
     ComputedStyle {
         color: parent.color,
+        cmyk_color: parent.cmyk_color,
         visibility: parent.visibility,
         font_family: Arc::clone(&parent.font_family),
         font_size: parent.font_size,
@@ -972,6 +1258,10 @@ fn inherit_from(parent: &ComputedStyle) -> ComputedStyle {
         font_style: parent.font_style,
         line_height: parent.line_height,
         letter_spacing: parent.letter_spacing,
+        word_spacing: parent.word_spacing,
+        font_feature_settings: parent.font_feature_settings.clone(),
+        font_variant_numeric: parent.font_variant_numeric,
+        hyphens: parent.hyphens,
         direction: parent.direction,
         lang: parent.lang.clone(),
         text_align: parent.text_align,
@@ -1003,9 +1293,25 @@ enum CascadeOrigin {
     UaImportant = 5,
 }
 
+/// Computes `(CascadeOrigin, layer_priority)` for an author declaration per CSS Cascade Level 5:
+/// - Normal: earlier layers (`0, 1, ...`) lose to later layers, and unlayered (`usize::MAX`) wins.
+/// - `!important`: unlayered (`0`) loses to layered, and earlier layers (`usize::MAX - rank`) win.
+const fn author_origin_and_layer(
+    important: bool,
+    layer_rank: Option<usize>,
+) -> (CascadeOrigin, usize) {
+    match (important, layer_rank) {
+        (false, Some(rank)) => (CascadeOrigin::AuthorNormal, rank),
+        (false, None) => (CascadeOrigin::AuthorNormal, usize::MAX),
+        (true, Some(rank)) => (CascadeOrigin::AuthorImportant, usize::MAX - rank),
+        (true, None) => (CascadeOrigin::AuthorImportant, 0),
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct CascadeKey {
     origin: CascadeOrigin,
+    layer_priority: usize,
     specificity: Specificity,
     rule_order: usize,
     decl_order: usize,
@@ -1045,9 +1351,11 @@ fn collect_matched_declarations<'a>(
     ua_index: &RuleIndex,
     author_sheet: &'a Stylesheet,
     author_index: &RuleIndex,
+    layer_ranks: &HashMap<String, usize>,
     dom_index: &DomIndex,
 ) -> Vec<OrderedDecl<'a>> {
     let mut matched: Vec<OrderedDecl<'a>> = Vec::new();
+    let empty_layers: HashMap<String, usize> = HashMap::new();
 
     collect_sheet(
         doc,
@@ -1055,6 +1363,7 @@ fn collect_matched_declarations<'a>(
         tag,
         ua_sheet,
         &ua_index.normal,
+        &empty_layers,
         dom_index,
         true,
         &mut matched,
@@ -1065,6 +1374,7 @@ fn collect_matched_declarations<'a>(
         tag,
         author_sheet,
         &author_index.normal,
+        layer_ranks,
         dom_index,
         false,
         &mut matched,
@@ -1081,6 +1391,7 @@ fn collect_matched_declarations<'a>(
             matched.push(OrderedDecl {
                 key: CascadeKey {
                     origin,
+                    layer_priority: 0,
                     specificity: Specificity::INLINE,
                     rule_order: usize::MAX,
                     decl_order,
@@ -1101,6 +1412,7 @@ fn collect_sheet<'a>(
     tag: &str,
     sheet: &'a Stylesheet,
     index: &BucketSet,
+    layer_ranks: &HashMap<String, usize>,
     dom_index: &DomIndex,
     is_ua: bool,
     out: &mut Vec<OrderedDecl<'a>>,
@@ -1135,16 +1447,26 @@ fn collect_sheet<'a>(
 
     for (rule_order, specificity) in matched_rules {
         let rule = &sheet.rules[rule_order];
+        let layer_rank = rule
+            .layer
+            .as_deref()
+            .and_then(|name| layer_ranks.get(name))
+            .copied();
         for (decl_order, decl) in rule.declarations.iter().enumerate() {
-            let origin = match (is_ua, decl.important) {
-                (true, false) => CascadeOrigin::UaNormal,
-                (true, true) => CascadeOrigin::UaImportant,
-                (false, false) => CascadeOrigin::AuthorNormal,
-                (false, true) => CascadeOrigin::AuthorImportant,
+            let (origin, layer_priority) = if is_ua {
+                let o = if decl.important {
+                    CascadeOrigin::UaImportant
+                } else {
+                    CascadeOrigin::UaNormal
+                };
+                (o, 0)
+            } else {
+                author_origin_and_layer(decl.important, layer_rank)
             };
             let entry = MatchedDeclaration {
                 key: CascadeKey {
                     origin,
+                    layer_priority,
                     specificity,
                     rule_order,
                     decl_order,
@@ -1156,6 +1478,49 @@ fn collect_sheet<'a>(
                 property: OwnedOrRef::Ref(entry.property),
             });
         }
+    }
+}
+
+#[derive(Default)]
+struct PendingSideRule {
+    width: Option<Length>,
+    style: Option<BorderStyle>,
+    color: Option<ColorValue>,
+}
+
+impl PendingSideRule {
+    fn set(&mut self, sh: &BorderShorthand) {
+        self.width = Some(sh.width.clone());
+        self.style = Some(sh.style);
+        self.color = Some(sh.color);
+    }
+
+    fn resolve(
+        self,
+        current_color: Color,
+        current_cmyk: Option<CmykColor>,
+        em: Pt,
+        rem: Pt,
+    ) -> (BorderSide, Option<CmykColor>) {
+        let style = self.style.unwrap_or(BorderStyle::None);
+        let width = match style {
+            BorderStyle::None | BorderStyle::Hidden => Pt::ZERO,
+            _ => self
+                .width
+                .map_or(Pt::from_px(3.0), |len| len.resolve(em, rem, em)),
+        };
+        let (color, cmyk) = self
+            .color
+            .unwrap_or(ColorValue::CurrentColor)
+            .resolve(current_color, current_cmyk);
+        (
+            BorderSide {
+                width,
+                style,
+                color,
+            },
+            cmyk,
+        )
     }
 }
 
@@ -1201,30 +1566,53 @@ impl PendingBorders {
         }
     }
 
-    fn resolve(self, current_color: Color, em: Pt, rem: Pt) -> Borders {
+    fn resolve(
+        self,
+        current_color: Color,
+        current_cmyk: Option<CmykColor>,
+        em: Pt,
+        rem: Pt,
+    ) -> (Borders, BorderCmykColors) {
         let resolve_side = |w: Option<Length>, s: Option<BorderStyle>, c: Option<ColorValue>| {
             let style = s.unwrap_or(BorderStyle::None);
             let width = match style {
                 BorderStyle::None | BorderStyle::Hidden => Pt::ZERO,
                 _ => w.map_or(Pt::from_px(3.0), |len| len.resolve(em, rem, em)),
             };
-            let color = match c.unwrap_or(ColorValue::CurrentColor) {
-                ColorValue::Color(col) => col,
-                ColorValue::CurrentColor => current_color,
-            };
-            BorderSide {
-                width,
-                style,
-                color,
-            }
+            let (color, cmyk) = c
+                .unwrap_or(ColorValue::CurrentColor)
+                .resolve(current_color, current_cmyk);
+            (
+                BorderSide {
+                    width,
+                    style,
+                    color,
+                },
+                cmyk,
+            )
         };
 
-        Borders {
-            top: resolve_side(self.top_width, self.top_style, self.top_color),
-            right: resolve_side(self.right_width, self.right_style, self.right_color),
-            bottom: resolve_side(self.bottom_width, self.bottom_style, self.bottom_color),
-            left: resolve_side(self.left_width, self.left_style, self.left_color),
-        }
+        let (top, top_cmyk) = resolve_side(self.top_width, self.top_style, self.top_color);
+        let (right, right_cmyk) =
+            resolve_side(self.right_width, self.right_style, self.right_color);
+        let (bottom, bottom_cmyk) =
+            resolve_side(self.bottom_width, self.bottom_style, self.bottom_color);
+        let (left, left_cmyk) = resolve_side(self.left_width, self.left_style, self.left_color);
+
+        (
+            Borders {
+                top,
+                right,
+                bottom,
+                left,
+            },
+            BorderCmykColors {
+                top: top_cmyk,
+                right: right_cmyk,
+                bottom: bottom_cmyk,
+                left: left_cmyk,
+            },
+        )
     }
 }
 
@@ -1317,6 +1705,11 @@ fn apply_declarations(
         }
         Property::Color(ColorValue::Color(c)) => {
             computed.color = *c;
+            computed.cmyk_color = None;
+        }
+        Property::Color(ColorValue::Cmyk(cmyk)) => {
+            computed.color = cmyk.to_srgb();
+            computed.cmyk_color = Some(*cmyk);
         }
         Property::Direction(d) => {
             computed.direction = *d;
@@ -1328,8 +1721,11 @@ fn apply_declarations(
     let em = computed.font_size;
     let rem = root_font_size;
     let current_color = computed.color;
+    let current_cmyk = computed.cmyk_color;
     let is_rtl = computed.direction == Direction::Rtl;
     let mut pending_borders = PendingBorders::default();
+    let mut pending_outline = PendingSideRule::default();
+    let mut pending_column_rule = PendingSideRule::default();
 
     // Pass 2: apply all remaining properties in cascade order.
     iter_props(&mut |prop| match prop {
@@ -1354,7 +1750,9 @@ fn apply_declarations(
             }
         }
         Property::BackgroundColor(c) => {
-            computed.background_color = resolve_color_val(*c, current_color);
+            let (srgb, cmyk) = c.resolve(current_color, current_cmyk);
+            computed.background_color = srgb;
+            computed.cmyk_background_color = cmyk;
         }
         Property::BackgroundImage(imgs) => {
             computed.background_images = imgs
@@ -1371,9 +1769,11 @@ fn apply_declarations(
         }
         Property::BackgroundRepeat(r) => computed.background_repeat = *r,
         Property::Background(sh) => {
-            computed.background_color = sh
-                .color
-                .map_or(Color::TRANSPARENT, |c| resolve_color_val(c, current_color));
+            let (srgb, cmyk) = sh.color.map_or((Color::TRANSPARENT, None), |c| {
+                c.resolve(current_color, current_cmyk)
+            });
+            computed.background_color = srgb;
+            computed.cmyk_background_color = cmyk;
             computed.background_images = sh
                 .images
                 .iter()
@@ -1451,6 +1851,7 @@ fn apply_declarations(
             computed.text_decoration.style = raw.style.unwrap_or(TextDecorationStyle::Solid);
             computed.text_decoration.color = raw.color.and_then(|c| match c {
                 ColorValue::Color(col) => Some(col),
+                ColorValue::Cmyk(cmyk) => Some(cmyk.to_srgb()),
                 ColorValue::CurrentColor => None,
             });
             computed.text_decoration.thickness = raw
@@ -1465,6 +1866,7 @@ fn apply_declarations(
         Property::TextDecorationColor(c) => {
             computed.text_decoration.color = match *c {
                 ColorValue::Color(col) => Some(col),
+                ColorValue::Cmyk(cmyk) => Some(cmyk.to_srgb()),
                 ColorValue::CurrentColor => None,
             };
         }
@@ -1810,16 +2212,110 @@ fn apply_declarations(
         Property::BreakInside(r) => computed.break_inside = *r,
         Property::Orphans(n) => computed.orphans = *n,
         Property::Widows(n) => computed.widows = *n,
+        Property::ColumnCount(c) => computed.column_count = *c,
+        Property::ColumnWidth(w) => computed.column_width = resolve_column_width(w, em, rem),
+        Property::Columns(sh) => {
+            computed.column_count = sh.count;
+            computed.column_width = resolve_column_width(&sh.width, em, rem);
+        }
+        Property::ColumnRule(sh) => pending_column_rule.set(sh),
+        Property::ColumnRuleWidth(l) => pending_column_rule.width = Some(l.clone()),
+        Property::ColumnRuleStyle(s) => pending_column_rule.style = Some(*s),
+        Property::ColumnRuleColor(c) => pending_column_rule.color = Some(*c),
+        Property::ColumnSpan(sp) => computed.column_span = *sp,
+        Property::ColumnFill(f) => computed.column_fill = *f,
+        Property::Hyphens(h) => computed.hyphens = *h,
+        Property::FontFeatureSettings(list) => computed.font_feature_settings.clone_from(list),
+        Property::FontVariantNumeric(fvn) => computed.font_variant_numeric = *fvn,
+        Property::WordSpacing(l) => computed.word_spacing = l.resolve(em, rem, em),
+        Property::BoxDecorationBreak(b) => computed.box_decoration_break = *b,
+        Property::TextOverflow(t) => computed.text_overflow = *t,
+        Property::Outline(sh) => pending_outline.set(sh),
+        Property::OutlineWidth(l) => pending_outline.width = Some(l.clone()),
+        Property::OutlineStyle(s) => pending_outline.style = Some(*s),
+        Property::OutlineColor(c) => pending_outline.color = Some(*c),
+        Property::OutlineOffset(l) => computed.outline_offset = l.resolve(em, rem, em),
+        Property::ClipPath(cp) => computed.clip_path = resolve_clip_path(cp, em, rem),
     });
 
-    computed.borders = pending_borders.resolve(current_color, em, rem);
+    let (borders, cmyk_borders) = pending_borders.resolve(current_color, current_cmyk, em, rem);
+    computed.borders = borders;
+    computed.cmyk_border_colors = cmyk_borders;
+    let (outline, outline_cmyk) = pending_outline.resolve(current_color, current_cmyk, em, rem);
+    computed.outline = outline;
+    computed.cmyk_outline_color = outline_cmyk;
+    let (col_rule, col_rule_cmyk) =
+        pending_column_rule.resolve(current_color, current_cmyk, em, rem);
+    computed.column_rule = col_rule;
+    computed.cmyk_column_rule_color = col_rule_cmyk;
     node_vars
 }
 
 fn resolve_color_val(c: ColorValue, current_color: Color) -> Color {
-    match c {
-        ColorValue::Color(col) => col,
-        ColorValue::CurrentColor => current_color,
+    c.to_srgb(current_color)
+}
+
+fn resolve_column_width(w: &RawColumnWidth, em: Pt, rem: Pt) -> ColumnWidth {
+    match w {
+        RawColumnWidth::Auto => ColumnWidth::Auto,
+        RawColumnWidth::Length(len) => {
+            ColumnWidth::Length(Pt(len.resolve(em, rem, em).raw().max(0.0)))
+        }
+    }
+}
+
+fn resolve_shape_radius(r: &RawShapeRadius, em: Pt, rem: Pt) -> ShapeRadius {
+    match r {
+        RawShapeRadius::ClosestSide => ShapeRadius::ClosestSide,
+        RawShapeRadius::FarthestSide => ShapeRadius::FarthestSide,
+        RawShapeRadius::Length(len) => ShapeRadius::Length(resolve_len_or_pct(len, em, rem)),
+    }
+}
+
+fn resolve_clip_path(raw: &RawClipPath, em: Pt, rem: Pt) -> ClipPath {
+    match raw {
+        RawClipPath::None => ClipPath::None,
+        RawClipPath::Inset {
+            top,
+            right,
+            bottom,
+            left,
+            round,
+        } => ClipPath::Inset {
+            top: resolve_len_or_pct(top, em, rem),
+            right: resolve_len_or_pct(right, em, rem),
+            bottom: resolve_len_or_pct(bottom, em, rem),
+            left: resolve_len_or_pct(left, em, rem),
+            round: round
+                .as_ref()
+                .map_or_else(ClipCornerRadii::default, |r| ClipCornerRadii {
+                    top_left: resolve_len_or_pct(&r.top_left, em, rem),
+                    top_right: resolve_len_or_pct(&r.top_right, em, rem),
+                    bottom_right: resolve_len_or_pct(&r.bottom_right, em, rem),
+                    bottom_left: resolve_len_or_pct(&r.bottom_left, em, rem),
+                }),
+        },
+        RawClipPath::Circle { radius, center } => ClipPath::Circle {
+            radius: resolve_shape_radius(radius, em, rem),
+            center: resolve_background_position(center, em, rem),
+        },
+        RawClipPath::Ellipse { rx, ry, center } => ClipPath::Ellipse {
+            rx: resolve_shape_radius(rx, em, rem),
+            ry: resolve_shape_radius(ry, em, rem),
+            center: resolve_background_position(center, em, rem),
+        },
+        RawClipPath::Polygon { fill_rule, points } => ClipPath::Polygon {
+            fill_rule: *fill_rule,
+            points: points
+                .iter()
+                .map(|(x, y)| {
+                    (
+                        resolve_len_or_pct(x, em, rem),
+                        resolve_len_or_pct(y, em, rem),
+                    )
+                })
+                .collect(),
+        },
     }
 }
 
@@ -2724,5 +3220,320 @@ mod tests {
         let ol_style = tree.get(find_class("roman"));
         assert_eq!(ol_style.list_style_type, ListStyleType::LowerRoman);
         assert_eq!(ol_style.list_style_position, ListStylePosition::Outside);
+    }
+
+    #[test]
+    fn cascades_layer_precedence_normal_important_nested_and_page() {
+        let html = r#"
+            <style>
+              @layer a, b;
+              @layer a.sub {
+                .sub-test { color: red; }
+                .imp-test { color: green !important; }
+              }
+              @layer a {
+                #high { color: red; }
+                .sub-test { color: blue; }
+                .imp-test { color: orange !important; }
+              }
+              @layer b {
+                p.low { color: green; }
+                .imp-test { color: purple !important; }
+                .imp-vs-unlayered { color: cyan !important; }
+              }
+              @layer {
+                .anon { color: magenta; }
+              }
+              .anon { color: black; }
+              .imp-vs-unlayered { color: brown !important; }
+              .unlayered-wins { color: teal; }
+              @layer b {
+                #layered-id { color: red; }
+              }
+              @layer a {
+                @page { size: A5; bleed: 1mm; marks: cross; }
+              }
+              @layer b {
+                @page { size: letter; bleed: 3mm; }
+              }
+            </style>
+            <body>
+              <p id="high" class="low">Normal layer beats specificity</p>
+              <p class="sub-test">Parent layer beats sub-layer</p>
+              <p class="imp-test">Earlier sub-layer !important beats later layers</p>
+              <p class="imp-vs-unlayered">Layered !important beats unlayered !important</p>
+              <p id="layered-id" class="unlayered-wins">Unlayered beats layered</p>
+              <p class="anon">Unlayered beats anonymous layer</p>
+            </body>
+        "#;
+
+        let doc = Document::parse_html(html).unwrap();
+        let mut sheet = Stylesheet::default();
+        for css in doc.style_sheets() {
+            crate::parser::parse_stylesheet_into(&css, &mut sheet);
+        }
+        let tree = resolve_styles(&doc, &sheet, PageStyle::default());
+
+        let by_id = |id: &str| {
+            doc.descendants(doc.root())
+                .find(|&n| doc.element(n).is_some_and(|e| e.id() == Some(id)))
+                .unwrap()
+        };
+        let by_class = |cls: &str| {
+            doc.descendants(doc.root())
+                .find(|&n| doc.element(n).is_some_and(|e| e.has_class(cls)))
+                .unwrap()
+        };
+
+        // Layer b `p.low` beats layer a `#high` (normal).
+        assert_eq!(tree.get(by_id("high")).color, Color::rgb(0, 128, 0));
+        // Layer `a` direct rule beats sub-layer `a.sub`.
+        assert_eq!(tree.get(by_class("sub-test")).color, Color::rgb(0, 0, 255));
+        // Reversed `!important`: `a.sub` (rank 0) beats `a` (rank 1) and `b` (rank 2).
+        assert_eq!(tree.get(by_class("imp-test")).color, Color::rgb(0, 128, 0));
+        // Layered `!important` beats unlayered `!important`.
+        assert_eq!(
+            tree.get(by_class("imp-vs-unlayered")).color,
+            Color::rgb(0, 255, 255)
+        );
+        // Unlayered normal beats layered `#id`.
+        assert_eq!(tree.get(by_id("layered-id")).color, Color::rgb(0, 128, 128));
+        // Unlayered normal beats anonymous layer.
+        assert_eq!(tree.get(by_class("anon")).color, Color::rgb(0, 0, 0));
+
+        // `@page` respects layer order (layer b overrides layer a).
+        let p1 = tree.resolve_page(1, None, false);
+        assert_eq!(p1.page.size, crate::PageSize::LETTER);
+        assert_eq!(p1.bleed, PageBleed::Length(Pt::from_mm(3.0)));
+        assert_eq!(
+            p1.marks,
+            PageMarks {
+                crop: false,
+                cross: true
+            }
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn cascades_nesting_first_letter_first_line_and_all_v030_properties() {
+        use crate::modern::{
+            BoxDecorationBreak, ClipFillRule, ColumnCount, ColumnFill, ColumnSpan,
+            FontFeatureSetting, Hyphens, NumericFigure, NumericSpacing, TextOverflow,
+        };
+
+        let html = r#"
+            <style>
+              :root {
+                --bleed: 4mm;
+                --ink: device-cmyk(0 1 1 0);
+                --gap: 12pt;
+              }
+              @page {
+                size: A4;
+                bleed: var(--bleed);
+                marks: crop cross;
+                background-color: device-cmyk(0 0 0 0.05);
+              }
+              .article {
+                columns: 3 120pt;
+                column-gap: calc(var(--gap) + 4pt);
+                column-rule: 1pt solid var(--ink);
+                column-fill: auto;
+                hyphens: auto;
+                font-feature-settings: "tnum" 1, "liga" off;
+                font-variant-numeric: tabular-nums lining-nums slashed-zero;
+                word-spacing: 0.25em;
+                color: var(--ink);
+                background-color: device-cmyk(0.1 0.2 0.3 0.0 / 0.8);
+                border: 2pt solid currentColor;
+                outline: 1pt dashed device-cmyk(1 0 0 0);
+                outline-offset: -2pt;
+                box-decoration-break: clone;
+                text-overflow: ellipsis;
+                clip-path: polygon(evenodd, 0% 0%, 100% 0%, 100% 100%, 0% 100%);
+                > h1 { column-span: all; }
+                &::first-letter { font-size: 24pt; color: #000; }
+                &::first-line { font-weight: 700; }
+                span { font-style: italic; }
+              }
+              .card, .panel {
+                .label { letter-spacing: 1pt; }
+              }
+              .box-override {
+                color: #222;
+                background-color: #fff;
+              }
+            </style>
+            <body>
+              <article class="article">
+                <h1>Title</h1>
+                <p class="child"><span>Hello</span></p>
+                <p class="box-override">Reset CMYK</p>
+              </article>
+              <div class="panel"><span class="label">Nested list</span></div>
+            </body>
+        "#;
+
+        let doc = Document::parse_html(html).unwrap();
+        let mut sheet = Stylesheet::default();
+        for css in doc.style_sheets() {
+            crate::parser::parse_stylesheet_into(&css, &mut sheet);
+        }
+        let tree = resolve_styles(&doc, &sheet, PageStyle::default());
+
+        let by_class = |cls: &str| {
+            doc.descendants(doc.root())
+                .find(|&n| doc.element(n).is_some_and(|e| e.has_class(cls)))
+                .unwrap()
+        };
+        let by_tag = |tag: &str| {
+            doc.descendants(doc.root())
+                .find(|&n| doc.element(n).is_some_and(|e| e.tag == tag))
+                .unwrap()
+        };
+
+        // `@page` bleed/marks/CMYK background via `var()`.
+        let p1 = tree.resolve_page(1, None, false);
+        assert_eq!(p1.bleed, PageBleed::Length(Pt::from_mm(4.0)));
+        assert_eq!(
+            p1.marks,
+            PageMarks {
+                crop: true,
+                cross: true
+            }
+        );
+        assert_eq!(
+            p1.cmyk_background_color,
+            Some(CmykColor::new(0.0, 0.0, 0.0, 0.05))
+        );
+
+        let art_id = by_class("article");
+        let art = tree.get(art_id);
+        assert_eq!(art.column_count, ColumnCount::Count(3));
+        assert_eq!(art.column_width, ColumnWidth::Length(Pt(120.0)));
+        assert_eq!(art.column_gap, SizeValue::Length(Pt(16.0)));
+        assert_eq!(art.column_rule.style, BorderStyle::Solid);
+        assert_eq!(art.column_rule.width, Pt(1.0));
+        assert_eq!(
+            art.cmyk_column_rule_color,
+            Some(CmykColor::new(0.0, 1.0, 1.0, 0.0))
+        );
+        assert_eq!(art.column_fill, ColumnFill::Auto);
+        assert_eq!(art.hyphens, Hyphens::Auto);
+        assert_eq!(
+            art.font_feature_settings,
+            vec![
+                FontFeatureSetting {
+                    tag: *b"tnum",
+                    value: 1
+                },
+                FontFeatureSetting {
+                    tag: *b"liga",
+                    value: 0
+                },
+            ]
+        );
+        assert_eq!(
+            art.font_variant_numeric.spacing,
+            Some(NumericSpacing::TabularNums)
+        );
+        assert_eq!(
+            art.font_variant_numeric.figure,
+            Some(NumericFigure::LiningNums)
+        );
+        assert!(art.font_variant_numeric.slashed_zero);
+        assert!((art.word_spacing.raw() - 3.0).abs() < 1e-3); // 0.25em * 12pt
+        assert_eq!(art.cmyk_color, Some(CmykColor::new(0.0, 1.0, 1.0, 0.0)));
+        assert_eq!(art.color, Color::rgb(255, 0, 0));
+        assert_eq!(
+            art.cmyk_background_color,
+            Some(CmykColor::with_alpha(0.1, 0.2, 0.3, 0.0, 0.8))
+        );
+        // `currentColor` propagated CMYK to border.
+        assert_eq!(
+            art.cmyk_border_colors.top,
+            Some(CmykColor::new(0.0, 1.0, 1.0, 0.0))
+        );
+        assert_eq!(art.outline.style, BorderStyle::Dashed);
+        assert_eq!(art.outline.width, Pt(1.0));
+        assert_eq!(art.outline_offset, Pt(-2.0));
+        assert_eq!(
+            art.cmyk_outline_color,
+            Some(CmykColor::new(1.0, 0.0, 0.0, 0.0))
+        );
+        assert_eq!(art.box_decoration_break, BoxDecorationBreak::Clone);
+        assert_eq!(art.text_overflow, TextOverflow::Ellipsis);
+        assert!(matches!(
+            &art.clip_path,
+            ClipPath::Polygon {
+                fill_rule: ClipFillRule::EvenOdd,
+                points,
+            } if points.len() == 4
+        ));
+
+        // Inheritance of hyphens, font-feature-settings, font-variant-numeric, word-spacing, cmyk_color.
+        let child = tree.get(by_class("child"));
+        assert_eq!(child.hyphens, Hyphens::Auto);
+        assert_eq!(child.font_feature_settings.len(), 2);
+        assert!(child.font_variant_numeric.slashed_zero);
+        assert!((child.word_spacing.raw() - 3.0).abs() < 1e-3);
+        assert_eq!(child.cmyk_color, Some(CmykColor::new(0.0, 1.0, 1.0, 0.0)));
+
+        // Non-CMYK override clears `cmyk_color` and `cmyk_background_color`.
+        let reset = tree.get(by_class("box-override"));
+        assert_eq!(reset.cmyk_color, None);
+        assert_eq!(reset.cmyk_background_color, None);
+
+        // Nested rules & pseudo-elements.
+        assert_eq!(tree.get(by_tag("h1")).column_span, ColumnSpan::All);
+        assert_eq!(
+            tree.get(by_tag("span")).font_style,
+            crate::FontStyle::Italic
+        );
+        assert_eq!(tree.first_letter_style(art_id).unwrap().font_size, Pt(24.0));
+        assert_eq!(tree.first_letter_style(art_id).unwrap().cmyk_color, None);
+        assert_eq!(tree.first_line_style(art_id).unwrap().font_weight, 700);
+        assert_eq!(tree.get(by_class("label")).letter_spacing, Pt(1.0));
+    }
+
+    #[test]
+    fn page_layers_and_deferred_var_respect_cascade_order() {
+        let html = r"
+            <style>
+              :root { --b: 9mm; }
+              @layer base, override;
+              @layer override {
+                @page { size: letter; bleed: 2mm; }
+              }
+              @layer base {
+                @page { size: A5; bleed: var(--b); }
+              }
+              @page same {
+                bleed: var(--b);
+                bleed: 4mm;
+              }
+            </style>
+            <body><p>Hello</p></body>
+        ";
+        let doc = Document::parse_html(html).unwrap();
+        let mut sheet = Stylesheet::default();
+        for css in doc.style_sheets() {
+            crate::parser::parse_stylesheet_into(&css, &mut sheet);
+        }
+        let tree = resolve_styles(&doc, &sheet, PageStyle::default());
+
+        // Legacy `StyleTree::page` respects `@layer` order (`override` beats `base` even though declared first).
+        assert_eq!(tree.page.size, crate::PageSize::LETTER);
+        // Cross-rule: later layer literal `bleed: 2mm` beats earlier layer `bleed: var(--b)`.
+        assert_eq!(
+            tree.resolve_page(1, None, false).bleed,
+            PageBleed::Length(Pt::from_mm(2.0))
+        );
+        // Same-rule: later literal `bleed: 4mm` beats earlier `bleed: var(--b)`.
+        assert_eq!(
+            tree.resolve_page(1, Some("same"), false).bleed,
+            PageBleed::Length(Pt::from_mm(4.0))
+        );
     }
 }

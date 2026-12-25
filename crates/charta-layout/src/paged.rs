@@ -286,14 +286,66 @@ struct PageMarginJob {
     page_idx: usize,
     page_style: PageStyle,
     background_color: charta_css::Color,
+    prepress: crate::PrepressSettings,
     margin_boxes: Vec<MarginBoxStyle>,
     display_page: i32,
     entry_strings: HashMap<String, String>,
     entry_running: HashMap<String, BlockNode>,
 }
 
+fn push_page_background(
+    page: &mut PageFragment,
+    background: charta_css::Color,
+    prepress: crate::PrepressSettings,
+) {
+    if background.a == 0 {
+        return;
+    }
+    let bleed = prepress.bleed.raw().max(0.0);
+    let bg_frag = Fragment {
+        rect: Rect {
+            x: Pt(-bleed),
+            y: Pt(-bleed),
+            width: Pt(page.style.size.width.raw() + 2.0 * bleed),
+            height: Pt(page.style.size.height.raw() + 2.0 * bleed),
+        },
+        kind: FragmentKind::Box {
+            background,
+            background_layers: Vec::new(),
+            borders: charta_css::Borders::default(),
+            border_radius: charta_css::CornerRadii::default(),
+            box_shadows: Vec::new(),
+        },
+        tag: FragmentTag::Artifact(ArtifactKind::Background),
+    };
+    if let Some(cmyk) = prepress.background_cmyk {
+        page.fragments.insert(
+            0,
+            Fragment {
+                rect: Rect::default(),
+                kind: FragmentKind::PopBoxCmyk,
+                tag: FragmentTag::None,
+            },
+        );
+        page.fragments.insert(0, bg_frag);
+        page.fragments.insert(
+            0,
+            Fragment {
+                rect: Rect::default(),
+                kind: FragmentKind::PushBoxCmyk {
+                    background: Some(cmyk),
+                    borders: charta_css::BorderCmykColors::default(),
+                },
+                tag: FragmentTag::None,
+            },
+        );
+    } else {
+        page.fragments.insert(0, bg_frag);
+    }
+}
+
 /// Phase 2 pagination pass: resolves per-page counters, running strings/elements, `@page`
-/// backgrounds, and lays out all active `@page` margin boxes (up to 16 per page).
+/// backgrounds, pre-press settings, and lays out all active `@page` margin boxes (up to 16 per page).
 #[allow(clippy::too_many_lines)]
 pub(crate) fn render_all_page_margin_boxes(
     pages: &mut [PageFragment],
@@ -332,27 +384,13 @@ pub(crate) fn render_all_page_margin_boxes(
                 current_display_page += 1;
             }
 
-            if resolved.background_color.a > 0 {
-                page.fragments.insert(
-                    0,
-                    Fragment {
-                        rect: Rect {
-                            x: Pt::ZERO,
-                            y: Pt::ZERO,
-                            width: page.style.size.width,
-                            height: page.style.size.height,
-                        },
-                        kind: FragmentKind::Box {
-                            background: resolved.background_color,
-                            background_layers: Vec::new(),
-                            borders: charta_css::Borders::default(),
-                            border_radius: charta_css::CornerRadii::default(),
-                            box_shadows: Vec::new(),
-                        },
-                        tag: FragmentTag::Artifact(ArtifactKind::Background),
-                    },
-                );
-            }
+            let prepress = crate::PrepressSettings {
+                bleed: resolved.bleed.effective(resolved.marks),
+                marks: resolved.marks,
+                background_cmyk: resolved.cmyk_background_color,
+            };
+            page.prepress = prepress;
+            push_page_background(page, resolved.background_color, prepress);
 
             let page_strings = tracking
                 .string_events
@@ -418,10 +456,17 @@ pub(crate) fn render_all_page_margin_boxes(
                 current_display_page += 1;
             }
 
+            let prepress = crate::PrepressSettings {
+                bleed: resolved.bleed.effective(resolved.marks),
+                marks: resolved.marks,
+                background_cmyk: resolved.cmyk_background_color,
+            };
+
             jobs.push(PageMarginJob {
                 page_idx,
                 page_style: page.style,
                 background_color: resolved.background_color,
+                prepress,
                 margin_boxes: resolved.margin_boxes,
                 display_page: current_display_page,
                 entry_strings: entry_strings.clone(),
@@ -486,27 +531,8 @@ pub(crate) fn render_all_page_margin_boxes(
         }
 
         for ((page, job), mut margin_frags) in pages.iter_mut().zip(jobs).zip(per_page_frags) {
-            if job.background_color.a > 0 {
-                page.fragments.insert(
-                    0,
-                    Fragment {
-                        rect: Rect {
-                            x: Pt::ZERO,
-                            y: Pt::ZERO,
-                            width: page.style.size.width,
-                            height: page.style.size.height,
-                        },
-                        kind: FragmentKind::Box {
-                            background: job.background_color,
-                            background_layers: Vec::new(),
-                            borders: charta_css::Borders::default(),
-                            border_radius: charta_css::CornerRadii::default(),
-                            box_shadows: Vec::new(),
-                        },
-                        tag: FragmentTag::Artifact(ArtifactKind::Background),
-                    },
-                );
-            }
+            page.prepress = job.prepress;
+            push_page_background(page, job.background_color, job.prepress);
             page.fragments.append(&mut margin_frags);
         }
     }

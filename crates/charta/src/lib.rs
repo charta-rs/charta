@@ -2,6 +2,7 @@
 //!
 //! Pure-Rust, fragmentation-first HTML+CSS Paged Media to PDF engine.
 
+mod document;
 mod profile;
 
 use std::collections::HashSet;
@@ -13,7 +14,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
 use charta_css::parser::{extract_import_urls, media_query_matches_print, parse_stylesheet_into};
 use charta_css::{PageStyle, StyleTree, Stylesheet, resolve_styles};
-use charta_dom::{Document, DomError, StyleSource};
+use charta_dom::{Document as DomDoc, DomError, StyleSource};
 use charta_layout::{
     DEFAULT_MAX_NESTING_DEPTH, DocumentMetadata, FontContext, LayoutDocument, LayoutError,
     layout_document_profiled_with_options,
@@ -27,12 +28,13 @@ use thiserror::Error;
 pub use charta_css::{ComputedStyle, Edges, PageSize};
 pub use charta_dom::Document as DomDocument;
 pub use charta_layout::{
-    ArtifactKind, DocumentMetadata as PdfMetadata, FontContext as Fonts, FragmentTag,
-    LayoutTimings, ListNumbering, StructNode, StructNodeId, StructRole, StructTree,
-    TableHeaderScope, TextDirection,
+    ArtifactKind, BookmarkItem, DocumentMetadata as PdfMetadata, FontContext as Fonts, FragmentTag,
+    LayoutTimings, ListNumbering, NamedAnchor, Rect, StructNode, StructNodeId, StructRole,
+    StructTree, TableHeaderScope, TextDirection,
 };
 pub use charta_pdf_backend::PdfStandard as Conformance;
 pub use charta_pdf_backend::{AttachmentRelationship, PdfAttachment, PdfDateTime, PdfStandard};
+pub use document::{Document, PageInfo};
 pub use profile::RenderProfile;
 
 /// Hard resource budgets protecting multi-tenant servers from untrusted input.
@@ -46,7 +48,7 @@ pub struct ResourceLimits {
 impl Default for ResourceLimits {
     fn default() -> Self {
         Self {
-            max_dom_nodes: Document::DEFAULT_MAX_NODES,
+            max_dom_nodes: DomDoc::DEFAULT_MAX_NODES,
             max_pages: 5_000,
             max_nesting_depth: DEFAULT_MAX_NESTING_DEPTH,
         }
@@ -66,7 +68,8 @@ pub struct RenderOptions {
     /// elements in the document.
     pub extra_stylesheets: Vec<String>,
     /// Target PDF conformance / accessibility / archival standard
-    /// (`Standard`, `Tagged`, `PdfUa1`, `PdfA2b`, or `PdfA3b`).
+    /// (`Standard`, `Tagged`, `PdfUa1`, `PdfA2b`, `PdfA2a`, `PdfA3b`, `PdfA3a`,
+    /// `PdfA4`, `PdfA4f`, or `PdfA4e`).
     pub pdf_standard: PdfStandard,
     /// Emit XMP `/Metadata` stream even when `pdf_standard` is [`PdfStandard::Standard`].
     pub xmp_metadata: bool,
@@ -163,8 +166,8 @@ impl Engine {
         &self,
         html: &str,
         options: &RenderOptions,
-    ) -> Result<(Document, StyleTree), ChartaError> {
-        let doc = Document::parse_html_with_max_nodes(html, options.limits.max_dom_nodes)?;
+    ) -> Result<(DomDoc, StyleTree), ChartaError> {
+        let doc = DomDoc::parse_html_with_max_nodes(html, options.limits.max_dom_nodes)?;
         let stylesheet = load_document_stylesheets(
             &doc,
             options.base_dir.as_deref(),
@@ -205,6 +208,43 @@ impl Engine {
         Ok(layout)
     }
 
+    /// Parses, styles, lays out, and paints an HTML document into an inspectable,
+    /// sliceable, mergeable [`Document`] using this engine's default options.
+    ///
+    /// # Errors
+    /// Returns [`ChartaError`] if parsing or pagination exceeds configured [`ResourceLimits`].
+    pub fn render_document(&self, html: &str) -> Result<Document, ChartaError> {
+        self.render_document_with(html, &self.default_options)
+    }
+
+    /// Parses, styles, lays out, and paints an HTML document with explicit [`RenderOptions`]
+    /// into an inspectable, sliceable, mergeable [`Document`].
+    ///
+    /// # Errors
+    /// Returns [`ChartaError`] if parsing or pagination exceeds configured [`ResourceLimits`].
+    pub fn render_document_with(
+        &self,
+        html: &str,
+        options: &RenderOptions,
+    ) -> Result<Document, ChartaError> {
+        let (doc, style_tree) = self.parse_and_style(html, options)?;
+        let mut font_cx = self.clone_font_context();
+        let svg_disable_system_fonts = !font_cx.uses_system_fonts();
+        let (layout, _) = layout_document_profiled_with_options(
+            &doc,
+            &style_tree,
+            &mut font_cx,
+            options.limits.max_pages,
+            options.limits.max_nesting_depth,
+            options.base_dir.as_deref(),
+            options.pdf_standard.enables_tagging(),
+        )?;
+        let display_lists = paint_document(&layout);
+        let pdf_metadata =
+            build_pdf_document_metadata(&doc, &layout, options, svg_disable_system_fonts);
+        Ok(Document::from_parts(&layout, display_lists, pdf_metadata))
+    }
+
     /// Renders an HTML+CSS string into PDF bytes.
     ///
     /// # Errors
@@ -240,7 +280,7 @@ impl Engine {
         let total_start = Stopwatch::start();
 
         let t_dom = Stopwatch::start();
-        let doc = Document::parse_html_with_max_nodes(html, options.limits.max_dom_nodes)?;
+        let doc = DomDoc::parse_html_with_max_nodes(html, options.limits.max_dom_nodes)?;
         let dom_parse_us = t_dom.elapsed_us();
 
         let t_css_parse = Stopwatch::start();
@@ -272,25 +312,8 @@ impl Engine {
         let paint_us = t_paint.elapsed_us();
 
         let t_pdf = Stopwatch::start();
-        let merged_meta = merge_document_metadata(&layout.metadata, &options.metadata);
-        let creation_date = options
-            .creation_date
-            .or_else(|| extract_html_creation_date(&doc));
-        let mut attachments = load_html_attachments(&doc, options.base_dir.as_deref());
-        attachments.extend(options.attachments.iter().cloned());
-        let metadata = PdfDocumentMetadata {
-            title: merged_meta.title.clone().or_else(|| layout.title.clone()),
-            document_metadata: merged_meta,
-            standard: options.pdf_standard,
-            xmp_metadata: options.xmp_metadata,
-            creation_date,
-            attachments,
-            struct_tree: layout.struct_tree,
-            bookmarks: layout.bookmarks,
-            anchors: layout.anchors,
-            svg_fonts: layout.custom_fonts,
-            svg_disable_system_fonts,
-        };
+        let metadata =
+            build_pdf_document_metadata(&doc, &layout, options, svg_disable_system_fonts);
         let pdf_bytes = emit_pdf_with_metadata(&display_lists, &metadata)?;
         let pdf_emit_us = t_pdf.elapsed_us();
 
@@ -307,6 +330,32 @@ impl Engine {
             pdf_bytes: pdf_bytes.len(),
         };
         Ok((pdf_bytes, profile))
+    }
+
+    /// Renders multiple HTML documents (in parallel across Rayon workers when the `parallel`
+    /// feature is enabled), merges them in exact input order into a single [`Document`],
+    /// and emits one deterministic PDF.
+    ///
+    /// # Errors
+    /// Returns [`ChartaError`] if `htmls` is empty or any document fails rendering or merging.
+    pub fn merge_htmls<S: AsRef<str> + Sync>(
+        &self,
+        htmls: &[S],
+        options: &RenderOptions,
+    ) -> Result<Vec<u8>, ChartaError> {
+        #[cfg(feature = "parallel")]
+        let docs: Result<Vec<Document>, ChartaError> = htmls
+            .par_iter()
+            .map(|html| self.render_document_with(html.as_ref(), options))
+            .collect();
+        #[cfg(not(feature = "parallel"))]
+        let docs: Result<Vec<Document>, ChartaError> = htmls
+            .iter()
+            .map(|html| self.render_document_with(html.as_ref(), options))
+            .collect();
+        let docs = docs?;
+        let refs: Vec<&Document> = docs.iter().collect();
+        Document::merge_to_pdf(&refs)
     }
 
     /// Renders a batch of HTML documents in parallel across Rayon worker threads
@@ -332,6 +381,33 @@ impl Engine {
                 .map(|html| self.render_html_with(html.as_ref(), options))
                 .collect()
         }
+    }
+}
+
+fn build_pdf_document_metadata(
+    doc: &DomDoc,
+    layout: &LayoutDocument,
+    options: &RenderOptions,
+    svg_disable_system_fonts: bool,
+) -> PdfDocumentMetadata {
+    let merged_meta = merge_document_metadata(&layout.metadata, &options.metadata);
+    let creation_date = options
+        .creation_date
+        .or_else(|| extract_html_creation_date(doc));
+    let mut attachments = load_html_attachments(doc, options.base_dir.as_deref());
+    attachments.extend(options.attachments.iter().cloned());
+    PdfDocumentMetadata {
+        title: merged_meta.title.clone().or_else(|| layout.title.clone()),
+        document_metadata: merged_meta,
+        standard: options.pdf_standard,
+        xmp_metadata: options.xmp_metadata,
+        creation_date,
+        attachments,
+        struct_tree: layout.struct_tree.clone(),
+        bookmarks: layout.bookmarks.clone(),
+        anchors: layout.anchors.clone(),
+        svg_fonts: layout.custom_fonts.clone(),
+        svg_disable_system_fonts,
     }
 }
 
@@ -388,7 +464,7 @@ const MAX_EXTERNAL_STYLESHEETS: usize = 256;
 const MAX_IMPORT_DEPTH: usize = 16;
 
 fn load_document_stylesheets(
-    doc: &Document,
+    doc: &DomDoc,
     base_dir: Option<&Path>,
     extra_stylesheets: &[String],
 ) -> Stylesheet {
@@ -523,7 +599,7 @@ fn load_external_css_url(
     active_stack.remove(&canonical);
 }
 
-fn load_html_attachments(doc: &Document, base_dir: Option<&Path>) -> Vec<PdfAttachment> {
+fn load_html_attachments(doc: &DomDoc, base_dir: Option<&Path>) -> Vec<PdfAttachment> {
     let mut out = Vec::new();
     for link in doc.attachment_links() {
         let rel = link
@@ -567,7 +643,7 @@ fn load_html_attachments(doc: &Document, base_dir: Option<&Path>) -> Vec<PdfAtta
     out
 }
 
-fn extract_html_creation_date(doc: &Document) -> Option<PdfDateTime> {
+fn extract_html_creation_date(doc: &DomDoc) -> Option<PdfDateTime> {
     for id in doc.descendants(doc.root()) {
         let Some(el) = doc.element(id) else {
             continue;

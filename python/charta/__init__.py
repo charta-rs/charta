@@ -15,30 +15,297 @@ from typing import IO, Iterable, Union, overload
 
 from ._charta import (
     Attachment,
+    Bookmark,
     ChartaError,
-    Engine,
+    Document as _Document,
+    Engine as _Engine,
+    Page,
     RenderProfile,
     __version__,
     render,
     render_batch,
+    render_document as _render_document,
     render_profiled,
 )
 
 __all__ = [
     "Attachment",
+    "Bookmark",
     "CSS",
     "ChartaError",
+    "Document",
     "Engine",
     "HTML",
+    "Page",
     "RenderProfile",
     "__version__",
     "render",
     "render_batch",
+    "render_document",
     "render_profiled",
 ]
 
 PathLike = Union[str, os.PathLike[str]]
 CssInput = Union["CSS", str, os.PathLike[str]]
+
+
+class Engine:
+    """Reusable pure-Rust HTML+CSS Paged Media to PDF engine."""
+
+    def __init__(
+        self,
+        *,
+        max_dom_nodes: int | None = None,
+        max_pages: int | None = None,
+        max_nesting_depth: int | None = None,
+    ) -> None:
+        self._inner = _Engine(
+            max_dom_nodes=max_dom_nodes,
+            max_pages=max_pages,
+            max_nesting_depth=max_nesting_depth,
+        )
+
+    def register_font(self, data: bytes, *, family_name: str | None = None) -> None:
+        """Register an in-memory `.ttf`/`.otf`/`.ttc`/`.woff`/`.woff2` font binary."""
+        self._inner.register_font(data, family_name=family_name)
+
+    def render(
+        self,
+        html: str,
+        *,
+        base_dir: str | None = None,
+        stylesheets: list[str] | None = None,
+        max_dom_nodes: int | None = None,
+        max_pages: int | None = None,
+        max_nesting_depth: int | None = None,
+        pdf_standard: str | None = None,
+        title: str | None = None,
+        language: str | None = None,
+        author: str | None = None,
+        description: str | None = None,
+        creation_date: str | None = None,
+        attachments: list[Attachment] | None = None,
+    ) -> bytes:
+        return self._inner.render(
+            html,
+            base_dir=base_dir,
+            stylesheets=stylesheets,
+            max_dom_nodes=max_dom_nodes,
+            max_pages=max_pages,
+            max_nesting_depth=max_nesting_depth,
+            pdf_standard=pdf_standard,
+            title=title,
+            language=language,
+            author=author,
+            description=description,
+            creation_date=creation_date,
+            attachments=attachments,
+        )
+
+    def render_profiled(
+        self,
+        html: str,
+        *,
+        base_dir: str | None = None,
+        stylesheets: list[str] | None = None,
+        max_dom_nodes: int | None = None,
+        max_pages: int | None = None,
+        max_nesting_depth: int | None = None,
+        pdf_standard: str | None = None,
+        title: str | None = None,
+        language: str | None = None,
+        author: str | None = None,
+        description: str | None = None,
+        creation_date: str | None = None,
+        attachments: list[Attachment] | None = None,
+    ) -> tuple[bytes, RenderProfile]:
+        return self._inner.render_profiled(
+            html,
+            base_dir=base_dir,
+            stylesheets=stylesheets,
+            max_dom_nodes=max_dom_nodes,
+            max_pages=max_pages,
+            max_nesting_depth=max_nesting_depth,
+            pdf_standard=pdf_standard,
+            title=title,
+            language=language,
+            author=author,
+            description=description,
+            creation_date=creation_date,
+            attachments=attachments,
+        )
+
+    def render_document(
+        self,
+        html: str,
+        *,
+        base_dir: str | None = None,
+        stylesheets: Iterable[CssInput] | None = None,
+        max_dom_nodes: int | None = None,
+        max_pages: int | None = None,
+        max_nesting_depth: int | None = None,
+        pdf_standard: str | None = None,
+        title: str | None = None,
+        language: str | None = None,
+        author: str | None = None,
+        description: str | None = None,
+        creation_date: str | None = None,
+        attachments: Iterable[Attachment] | None = None,
+    ) -> Document:
+        """Lay out and paint HTML into a unified ``charta.Document``."""
+        extra_css = _normalize_stylesheets(stylesheets)
+        att_list = list(attachments) if attachments is not None else None
+        return Document(
+            self._inner.render_document(
+                html,
+                base_dir=base_dir,
+                stylesheets=extra_css,
+                max_dom_nodes=max_dom_nodes,
+                max_pages=max_pages,
+                max_nesting_depth=max_nesting_depth,
+                pdf_standard=pdf_standard,
+                title=title,
+                language=language,
+                author=author,
+                description=description,
+                creation_date=creation_date,
+                attachments=att_list,
+            )
+        )
+
+    def render_batch(
+        self,
+        htmls: list[str],
+        *,
+        base_dir: str | None = None,
+        stylesheets: list[str] | None = None,
+        max_dom_nodes: int | None = None,
+        max_pages: int | None = None,
+        max_nesting_depth: int | None = None,
+        pdf_standard: str | None = None,
+        title: str | None = None,
+        language: str | None = None,
+        author: str | None = None,
+        description: str | None = None,
+        creation_date: str | None = None,
+        attachments: list[Attachment] | None = None,
+    ) -> list[bytes]:
+        return self._inner.render_batch(
+            htmls,
+            base_dir=base_dir,
+            stylesheets=stylesheets,
+            max_dom_nodes=max_dom_nodes,
+            max_pages=max_pages,
+            max_nesting_depth=max_nesting_depth,
+            pdf_standard=pdf_standard,
+            title=title,
+            language=language,
+            author=author,
+            description=description,
+            creation_date=creation_date,
+            attachments=attachments,
+        )
+
+
+class Document:
+    """WeasyPrint-compatible laid-out document supporting page inspection, slicing, and merging."""
+
+    def __init__(self, inner: _Document) -> None:
+        self._inner = inner
+
+    @property
+    def pages(self) -> list[Page]:
+        return self._inner.pages
+
+    @property
+    def page_count(self) -> int:
+        return self._inner.page_count
+
+    @property
+    def bookmarks(self) -> list[Bookmark]:
+        return self._inner.bookmarks
+
+    @property
+    def metadata(self) -> dict[str, object]:
+        return self._inner.metadata
+
+    @property
+    def pdf_standard(self) -> str:
+        return self._inner.pdf_standard
+
+    def copy(self, pages: Iterable[Page | int] | None = None) -> Document:
+        """Return a new Document containing the selected/reordered pages (or all pages)."""
+        if pages is None:
+            return Document(self._inner.copy(None))
+        return Document(self._inner.copy(list(pages)))
+
+    def to_pdf(self) -> bytes:
+        """Serialize this Document to deterministic PDF bytes."""
+        return self._inner.to_pdf()
+
+    @overload
+    def write_pdf(self, target: None = None) -> bytes: ...
+
+    @overload
+    def write_pdf(self, target: PathLike | IO[bytes]) -> None: ...
+
+    def write_pdf(self, target: PathLike | IO[bytes] | None = None) -> bytes | None:
+        """Serialize this Document to PDF bytes, a file path, or a binary file-like object."""
+        pdf_bytes = self._inner.to_pdf()
+        if target is None:
+            return pdf_bytes
+        if hasattr(target, "write"):
+            target.write(pdf_bytes)  # type: ignore[union-attr]
+            return None
+        Path(target).write_bytes(pdf_bytes)  # type: ignore[arg-type]
+        return None
+
+    @classmethod
+    def merge(cls, docs: Iterable[Document | _Document]) -> Document:
+        """Merge multiple Document objects into a single multi-document PDF representation."""
+        raw_docs = [d._inner if isinstance(d, Document) else d for d in docs]
+        return cls(_Document.merge(raw_docs))
+
+    def __repr__(self) -> str:
+        return repr(self._inner)
+
+
+def render_document(
+    html: str,
+    *,
+    base_dir: str | None = None,
+    stylesheets: Iterable[CssInput] | None = None,
+    max_dom_nodes: int | None = None,
+    max_pages: int | None = None,
+    max_nesting_depth: int | None = None,
+    pdf_standard: str | None = None,
+    title: str | None = None,
+    language: str | None = None,
+    author: str | None = None,
+    description: str | None = None,
+    creation_date: str | None = None,
+    attachments: Iterable[Attachment] | None = None,
+) -> Document:
+    """One-shot helper returning a laid-out, sliceable, mergeable ``Document``."""
+    extra_css = _normalize_stylesheets(stylesheets)
+    att_list = list(attachments) if attachments is not None else None
+    return Document(
+        _render_document(
+            html,
+            base_dir=base_dir,
+            stylesheets=extra_css,
+            max_dom_nodes=max_dom_nodes,
+            max_pages=max_pages,
+            max_nesting_depth=max_nesting_depth,
+            pdf_standard=pdf_standard,
+            title=title,
+            language=language,
+            author=author,
+            description=description,
+            creation_date=creation_date,
+            attachments=att_list,
+        )
+    )
 
 
 class CSS:
@@ -146,6 +413,60 @@ class HTML:
                 self.html = path.read_text(encoding=encoding)
                 if self.base_dir is None:
                     self.base_dir = str(path.resolve().parent)
+
+    def render(
+        self,
+        stylesheets: Iterable[CssInput] | None = None,
+        *,
+        engine: Engine | None = None,
+        max_dom_nodes: int | None = None,
+        max_pages: int | None = None,
+        max_nesting_depth: int | None = None,
+        pdf_standard: str | None = None,
+        title: str | None = None,
+        language: str | None = None,
+        author: str | None = None,
+        description: str | None = None,
+        creation_date: str | None = None,
+        attachments: Iterable[Attachment] | None = None,
+    ) -> Document:
+        """Lay out and paint the HTML document into an inspectable, sliceable, mergeable ``Document``."""
+        extra_css = _normalize_stylesheets(stylesheets)
+        att_list = list(attachments) if attachments is not None else None
+        if engine is not None:
+            doc = engine.render_document(
+                self.html,
+                base_dir=self.base_dir,
+                stylesheets=extra_css,
+                max_dom_nodes=max_dom_nodes,
+                max_pages=max_pages,
+                max_nesting_depth=max_nesting_depth,
+                pdf_standard=pdf_standard,
+                title=title,
+                language=language,
+                author=author,
+                description=description,
+                creation_date=creation_date,
+                attachments=att_list,
+            )
+            return doc if isinstance(doc, Document) else Document(doc)
+        return Document(
+            _render_document(
+                self.html,
+                base_dir=self.base_dir,
+                stylesheets=extra_css,
+                max_dom_nodes=max_dom_nodes,
+                max_pages=max_pages,
+                max_nesting_depth=max_nesting_depth,
+                pdf_standard=pdf_standard,
+                title=title,
+                language=language,
+                author=author,
+                description=description,
+                creation_date=creation_date,
+                attachments=att_list,
+            )
+        )
 
     @overload
     def write_pdf(

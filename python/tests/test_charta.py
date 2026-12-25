@@ -199,3 +199,68 @@ def test_pdf_ua1_and_tagged_metadata() -> None:
 
     with pytest.raises(ValueError, match="unsupported pdf_standard"):
         HTML(string="<p>Bad mode</p>").write_pdf(pdf_standard="pdf-x-99")
+
+
+def test_document_render_copy_merge_and_enterprise_pdf_standards(tmp_path: Path) -> None:
+    from charta import Attachment, Document, render_document
+
+    html_a = """<!DOCTYPE html>
+    <html lang="en">
+      <head>
+        <title>Doc A</title>
+        <style>@page { size: A4; } .p2 { break-before: page; }</style>
+      </head>
+      <body>
+        <h1>Cover</h1>
+        <div class="p2"><h2>Details</h2><p>Second page.</p></div>
+      </body>
+    </html>"""
+    html_b = """<!DOCTYPE html>
+    <html lang="en">
+      <head><title>Doc B</title><style>@page { size: letter landscape; }</style></head>
+      <body><h1>Appendix</h1></body>
+    </html>"""
+
+    engine = Engine()
+    doc_a = engine.render_document(html_a, pdf_standard="pdf/a-2a")
+    doc_html = HTML(string=html_a).render(pdf_standard="pdf/a-2a")
+    doc_mod = render_document(html_b, pdf_standard="pdf/a-3b")
+
+    assert isinstance(doc_a, Document)
+    assert isinstance(doc_html, Document)
+    assert isinstance(doc_mod, Document)
+    assert doc_a.page_count == 2
+    assert len(doc_a.pages) == 2
+    assert doc_a.pdf_standard == "pdf/a-2a"
+    assert doc_a.metadata["title"] == "Doc A"
+    assert doc_a.to_pdf() == doc_html.write_pdf()
+
+    # Copy/reorder using both Page object and integer index.
+    copied = doc_a.copy([doc_a.pages[1], 0])
+    assert isinstance(copied, Document)
+    assert copied.page_count == 2
+    out_path = tmp_path / "copied.pdf"
+    copied.write_pdf(out_path)
+    assert out_path.read_bytes() == copied.to_pdf()
+
+    # Merge Engine.render_document() result with render_document() result seamlessly.
+    merged = Document.merge([doc_a, doc_mod])
+    assert merged.page_count == 3
+    assert merged.pdf_standard == "pdf/a-3a"
+    assert_valid_pdf(merged.write_pdf())
+
+    # PDF/A-3a with Factur-X attachment and PDF/A-4 (PDF 2.0).
+    fx_xml = b'<rsm:CrossIndustryInvoice xmlns:rsm="urn:factur-x"/>'
+    pdf_a3a = HTML(string=html_a).write_pdf(
+        pdf_standard="pdf/a-3a",
+        attachments=[Attachment.factur_x(fx_xml)],
+    )
+    assert_valid_pdf(pdf_a3a)
+    assert b"pdfaid:part>3</pdfaid:part" in pdf_a3a
+    assert b"pdfaid:conformance>A</pdfaid:conformance" in pdf_a3a
+
+    pdf_a4 = HTML(string=html_a).write_pdf(pdf_standard="pdf/a-4")
+    assert pdf_a4.startswith(b"%PDF-2.0")
+    assert pdf_a4.endswith(b"%%EOF") or pdf_a4.endswith(b"%%EOF\n")
+    assert b"pdfaid:part>4</pdfaid:part" in pdf_a4
+

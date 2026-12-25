@@ -4,9 +4,10 @@
 //! commands, making page rendering trivially parallelizable in later phases.
 
 use charta_css::{
-    BackgroundPosition, BackgroundRepeat, BackgroundSize, BorderSide, BorderStyle, Borders,
-    BoxShadow, Color, CornerRadii, GradientDirection, GradientStop, HorizontalSide, PageSize, Pt,
-    RadialShape, RadialSize, TextDecorationStyle, VerticalSide,
+    BackgroundPosition, BackgroundRepeat, BackgroundSize, BorderCmykColors, BorderSide,
+    BorderStyle, Borders, BoxShadow, ClipPath, CmykColor, Color, CornerRadii, GradientDirection,
+    GradientStop, HorizontalSide, PageMarks, PageSize, Pt, RadialShape, RadialSize,
+    TextDecorationStyle, VerticalSide,
 };
 use charta_layout::{
     ArtifactKind, FragmentKind, FragmentTag, ImageSource, LayoutDocument, LinkAnnotation,
@@ -123,6 +124,8 @@ pub enum DrawCommand {
     },
     /// Pushes a rectangular or rounded-rectangle clipping region.
     PushClip { rect: Rect, radii: CornerRadii },
+    /// Pushes a CSS `clip-path` basic shape clipped against `rect` (popped by [`Self::PopClip`]).
+    PushClipPath { rect: Rect, shape: ClipPath },
     /// Pushes an even-odd inverse clip (`bounds` minus `hole_rect`, used for outset `box-shadow`).
     PushClipOut {
         bounds: Rect,
@@ -131,6 +134,8 @@ pub enum DrawCommand {
     },
     /// Pops the most recently pushed clipping region.
     PopClip,
+    /// Sets (or clears with `None`) the active `DeviceCMYK` override for the next solid fill/stroke/text command.
+    SetActiveCmyk(Option<CmykColor>),
     /// Pushes an isolated opacity transparency group (`0.0..=1.0`).
     PushOpacity(f32),
     /// Pops the most recently pushed opacity group.
@@ -146,8 +151,22 @@ pub enum DrawCommand {
 pub struct PageDisplayList {
     pub page_number: usize,
     pub size: PageSize,
+    /// Finished PDF `/TrimBox` when pre-press `bleed` or `marks` expand the `MediaBox`.
+    pub trim_box: Option<Rect>,
+    /// Production PDF `/BleedBox` when pre-press `bleed` or `marks` expand the `MediaBox`.
+    pub bleed_box: Option<Rect>,
     pub commands: Vec<DrawCommand>,
     pub links: Vec<LinkAnnotation>,
+}
+
+fn push_with_cmyk(out: &mut Vec<DrawCommand>, cmyk: Option<CmykColor>, cmd: DrawCommand) {
+    if let Some(c) = cmyk {
+        out.push(DrawCommand::SetActiveCmyk(Some(c)));
+        out.push(cmd);
+        out.push(DrawCommand::SetActiveCmyk(None));
+    } else {
+        out.push(cmd);
+    }
 }
 
 /// Converts a laid-out [`PageFragment`] into a [`PageDisplayList`].
@@ -155,6 +174,52 @@ pub struct PageDisplayList {
 #[allow(clippy::too_many_lines)]
 pub fn paint_page(page: &PageFragment) -> PageDisplayList {
     let mut commands = Vec::with_capacity(page.fragments.len());
+    let mut cmyk_stack: Vec<(Option<CmykColor>, BorderCmykColors)> = Vec::new();
+
+    let prepress = page.prepress;
+    let has_prepress = !prepress.is_empty();
+    let (offset_x, offset_y, media_w, media_h) = prepress.page_geometry(page.style.size);
+    let (trim_box, bleed_box, page_size, links) = if has_prepress {
+        let tw = page.style.size.width.raw();
+        let th = page.style.size.height.raw();
+        let bleed = prepress.bleed.raw().max(0.0);
+        let trim = Rect {
+            x: Pt(offset_x),
+            y: Pt(offset_y),
+            width: Pt(tw),
+            height: Pt(th),
+        };
+        let bleed_rect = Rect {
+            x: Pt((offset_x - bleed).max(0.0)),
+            y: Pt((offset_y - bleed).max(0.0)),
+            width: Pt((tw + 2.0 * bleed).min(media_w)),
+            height: Pt((th + 2.0 * bleed).min(media_h)),
+        };
+        let shifted_links = page
+            .links
+            .iter()
+            .map(|l| {
+                let mut cloned = l.clone();
+                cloned.rect.x = Pt(cloned.rect.x.raw() + offset_x);
+                cloned.rect.y = Pt(cloned.rect.y.raw() + offset_y);
+                cloned
+            })
+            .collect();
+        commands.push(DrawCommand::PushTransform([
+            1.0, 0.0, 0.0, 1.0, offset_x, offset_y,
+        ]));
+        (
+            Some(trim),
+            Some(bleed_rect),
+            PageSize {
+                width: Pt(media_w),
+                height: Pt(media_h),
+            },
+            shifted_links,
+        )
+    } else {
+        (None, None, page.style.size, page.links.clone())
+    };
 
     for fragment in &page.fragments {
         match &fragment.kind {
@@ -165,6 +230,7 @@ pub fn paint_page(page: &PageFragment) -> PageDisplayList {
                 border_radius,
                 box_shadows,
             } => {
+                let (bg_cmyk, border_cmyk) = cmyk_stack.last().copied().unwrap_or_default();
                 if fragment.rect.width.raw() > 0.0 && fragment.rect.height.raw() > 0.0 {
                     // 1. Outset box-shadows (painted behind background, in reverse CSS order).
                     emit_outset_shadows(
@@ -177,20 +243,21 @@ pub fn paint_page(page: &PageFragment) -> PageDisplayList {
 
                     // 2. Solid background-color fill.
                     if background.a > 0 {
-                        if border_radius.is_zero() {
-                            commands.push(DrawCommand::FillRect {
+                        let cmd = if border_radius.is_zero() {
+                            DrawCommand::FillRect {
                                 rect: fragment.rect,
                                 color: *background,
                                 tag: fragment.tag,
-                            });
+                            }
                         } else {
-                            commands.push(DrawCommand::FillRoundedRect {
+                            DrawCommand::FillRoundedRect {
                                 rect: fragment.rect,
                                 radii: *border_radius,
                                 color: *background,
                                 tag: fragment.tag,
-                            });
-                        }
+                            }
+                        };
+                        push_with_cmyk(&mut commands, bg_cmyk, cmd);
                     }
 
                     // 3. `background-image` layers (CSS paints last-listed layer at the bottom).
@@ -216,10 +283,27 @@ pub fn paint_page(page: &PageFragment) -> PageDisplayList {
                 }
 
                 // 5. Borders.
-                emit_box_borders(
+                emit_box_borders_with_cmyk(
                     fragment.rect,
                     *borders,
                     *border_radius,
+                    border_cmyk,
+                    fragment.tag,
+                    &mut commands,
+                );
+            }
+            FragmentKind::Outline {
+                side,
+                offset,
+                border_radius,
+                cmyk,
+            } => {
+                emit_outline(
+                    fragment.rect,
+                    *side,
+                    *offset,
+                    *border_radius,
+                    *cmyk,
                     fragment.tag,
                     &mut commands,
                 );
@@ -237,12 +321,16 @@ pub fn paint_page(page: &PageFragment) -> PageDisplayList {
                             FragmentTag::Artifact(kind) => FragmentTag::Artifact(kind),
                             other => run.struct_node.map_or(other, FragmentTag::Struct),
                         };
-                        commands.push(DrawCommand::DrawGlyphRun {
-                            x: run_x,
-                            y: base_y,
-                            run: run.clone(),
-                            tag: cmd_tag,
-                        });
+                        push_with_cmyk(
+                            &mut commands,
+                            run.cmyk_color,
+                            DrawCommand::DrawGlyphRun {
+                                x: run_x,
+                                y: base_y,
+                                run: run.clone(),
+                                tag: cmd_tag,
+                            },
+                        );
                     }
 
                     if !run.decorations.is_empty() && run.advance.raw() > 0.0 {
@@ -286,7 +374,22 @@ pub fn paint_page(page: &PageFragment) -> PageDisplayList {
                     radii: *radii,
                 });
             }
+            FragmentKind::PushClipPath { shape } => {
+                commands.push(DrawCommand::PushClipPath {
+                    rect: fragment.rect,
+                    shape: shape.clone(),
+                });
+            }
             FragmentKind::PopClip => commands.push(DrawCommand::PopClip),
+            FragmentKind::PushBoxCmyk {
+                background,
+                borders,
+            } => {
+                cmyk_stack.push((*background, *borders));
+            }
+            FragmentKind::PopBoxCmyk => {
+                cmyk_stack.pop();
+            }
             FragmentKind::PushOpacity(o) => commands.push(DrawCommand::PushOpacity(*o)),
             FragmentKind::PopOpacity => commands.push(DrawCommand::PopOpacity),
             FragmentKind::PushTransform(m) => commands.push(DrawCommand::PushTransform(*m)),
@@ -294,12 +397,230 @@ pub fn paint_page(page: &PageFragment) -> PageDisplayList {
         }
     }
 
+    if let Some(trim) = trim_box {
+        commands.push(DrawCommand::PopTransform);
+        emit_prepress_marks(
+            trim,
+            prepress.bleed.raw().max(0.0),
+            prepress.marks,
+            &mut commands,
+        );
+    }
+
     PageDisplayList {
         page_number: page.page_number,
-        size: page.style.size,
+        size: page_size,
+        trim_box,
+        bleed_box,
         commands,
-        links: page.links.clone(),
+        links,
     }
+}
+
+fn emit_prepress_marks(trim: Rect, bleed: f32, marks: PageMarks, out: &mut Vec<DrawCommand>) {
+    if marks.is_none() {
+        return;
+    }
+    let tag = FragmentTag::Artifact(ArtifactKind::PaginationOther);
+    // Registration black (100% CMYK in standard PDF; falls back to sRGB black in PDF/A).
+    let reg_cmyk = Some(CmykColor::new(1.0, 1.0, 1.0, 1.0));
+    let stroke_w = Pt(0.25);
+    let x0 = trim.x.raw();
+    let y0 = trim.y.raw();
+    let x1 = x0 + trim.width.raw();
+    let y1 = y0 + trim.height.raw();
+    let gap = bleed + 3.0;
+    let available = x0.min(y0);
+    let len = (available - gap - 2.0).clamp(4.0, 14.0);
+
+    if marks.crop {
+        let lines = [
+            // Top-left corner
+            (x0 - gap - len, y0, x0 - gap, y0),
+            (x0, y0 - gap - len, x0, y0 - gap),
+            // Top-right corner
+            (x1 + gap, y0, x1 + gap + len, y0),
+            (x1, y0 - gap - len, x1, y0 - gap),
+            // Bottom-left corner
+            (x0 - gap - len, y1, x0 - gap, y1),
+            (x0, y1 + gap, x0, y1 + gap + len),
+            // Bottom-right corner
+            (x1 + gap, y1, x1 + gap + len, y1),
+            (x1, y1 + gap, x1, y1 + gap + len),
+        ];
+        out.push(DrawCommand::SetActiveCmyk(reg_cmyk));
+        for (lx1, ly1, lx2, ly2) in lines {
+            out.push(DrawCommand::StrokeLine {
+                x1: Pt(lx1),
+                y1: Pt(ly1),
+                x2: Pt(lx2),
+                y2: Pt(ly2),
+                width: stroke_w,
+                style: BorderStyle::Solid,
+                color: Color::BLACK,
+                tag,
+            });
+        }
+        out.push(DrawCommand::SetActiveCmyk(None));
+    }
+
+    if marks.cross {
+        let mid_x = x0 + trim.width.raw() * 0.5;
+        let mid_y = y0 + trim.height.raw() * 0.5;
+        let offset = (bleed + 9.0).min((available - 6.0).max(6.0));
+        let centers = [
+            (mid_x, y0 - offset),
+            (mid_x, y1 + offset),
+            (x0 - offset, mid_y),
+            (x1 + offset, mid_y),
+        ];
+        let r = 3.5_f32;
+        let arm = 5.5_f32;
+        out.push(DrawCommand::SetActiveCmyk(reg_cmyk));
+        for (cx, cy) in centers {
+            out.push(DrawCommand::StrokeRoundedRect {
+                rect: Rect {
+                    x: Pt(cx - r),
+                    y: Pt(cy - r),
+                    width: Pt(r * 2.0),
+                    height: Pt(r * 2.0),
+                },
+                radii: CornerRadii::uniform(Pt(r)),
+                width: stroke_w,
+                style: BorderStyle::Solid,
+                color: Color::BLACK,
+                tag,
+            });
+            out.push(DrawCommand::StrokeLine {
+                x1: Pt(cx - arm),
+                y1: Pt(cy),
+                x2: Pt(cx + arm),
+                y2: Pt(cy),
+                width: stroke_w,
+                style: BorderStyle::Solid,
+                color: Color::BLACK,
+                tag,
+            });
+            out.push(DrawCommand::StrokeLine {
+                x1: Pt(cx),
+                y1: Pt(cy - arm),
+                x2: Pt(cx),
+                y2: Pt(cy + arm),
+                width: stroke_w,
+                style: BorderStyle::Solid,
+                color: Color::BLACK,
+                tag,
+            });
+        }
+        out.push(DrawCommand::SetActiveCmyk(None));
+    }
+}
+
+fn emit_outline(
+    rect: Rect,
+    side: BorderSide,
+    offset: Pt,
+    base_radii: CornerRadii,
+    cmyk: Option<CmykColor>,
+    tag: FragmentTag,
+    out: &mut Vec<DrawCommand>,
+) {
+    let w = side.effective_width().raw();
+    if w <= 0.0
+        || side.color.a == 0
+        || matches!(side.style, BorderStyle::None | BorderStyle::Hidden)
+    {
+        return;
+    }
+    let off = offset.raw();
+    let expand = off + w * 0.5;
+    let stroke_rect = Rect {
+        x: Pt(rect.x.raw() - expand),
+        y: Pt(rect.y.raw() - expand),
+        width: Pt((rect.width.raw() + 2.0 * expand).max(0.0)),
+        height: Pt((rect.height.raw() + 2.0 * expand).max(0.0)),
+    };
+    if stroke_rect.width.raw() <= 0.0 || stroke_rect.height.raw() <= 0.0 {
+        return;
+    }
+    let adjust_radius = |r: Pt, d: f32| {
+        if r.raw() > 0.0 {
+            Pt((r.raw() + d).max(0.0))
+        } else {
+            Pt::ZERO
+        }
+    };
+    let radii = CornerRadii {
+        top_left: adjust_radius(base_radii.top_left, expand),
+        top_right: adjust_radius(base_radii.top_right, expand),
+        bottom_right: adjust_radius(base_radii.bottom_right, expand),
+        bottom_left: adjust_radius(base_radii.bottom_left, expand),
+    };
+
+    if matches!(side.style, BorderStyle::Double) && w >= 2.25 {
+        let stripe = w / 3.0;
+        let delta = w / 3.0;
+        let inner = Rect {
+            x: Pt(stroke_rect.x.raw() + delta),
+            y: Pt(stroke_rect.y.raw() + delta),
+            width: Pt((stroke_rect.width.raw() - 2.0 * delta).max(0.0)),
+            height: Pt((stroke_rect.height.raw() - 2.0 * delta).max(0.0)),
+        };
+        let outer = Rect {
+            x: Pt(stroke_rect.x.raw() - delta),
+            y: Pt(stroke_rect.y.raw() - delta),
+            width: Pt((stroke_rect.width.raw() + 2.0 * delta).max(0.0)),
+            height: Pt((stroke_rect.height.raw() + 2.0 * delta).max(0.0)),
+        };
+        let outer_radii = CornerRadii {
+            top_left: adjust_radius(radii.top_left, delta),
+            top_right: adjust_radius(radii.top_right, delta),
+            bottom_right: adjust_radius(radii.bottom_right, delta),
+            bottom_left: adjust_radius(radii.bottom_left, delta),
+        };
+        let inner_radii = CornerRadii {
+            top_left: adjust_radius(radii.top_left, -delta),
+            top_right: adjust_radius(radii.top_right, -delta),
+            bottom_right: adjust_radius(radii.bottom_right, -delta),
+            bottom_left: adjust_radius(radii.bottom_left, -delta),
+        };
+        if cmyk.is_some() {
+            out.push(DrawCommand::SetActiveCmyk(cmyk));
+        }
+        out.push(DrawCommand::StrokeRoundedRect {
+            rect: outer,
+            radii: outer_radii,
+            width: Pt(stripe),
+            style: BorderStyle::Solid,
+            color: side.color,
+            tag,
+        });
+        out.push(DrawCommand::StrokeRoundedRect {
+            rect: inner,
+            radii: inner_radii,
+            width: Pt(stripe),
+            style: BorderStyle::Solid,
+            color: side.color,
+            tag,
+        });
+        if cmyk.is_some() {
+            out.push(DrawCommand::SetActiveCmyk(None));
+        }
+        return;
+    }
+
+    push_with_cmyk(
+        out,
+        cmyk,
+        DrawCommand::StrokeRoundedRect {
+            rect: stroke_rect,
+            radii,
+            width: Pt(w),
+            style: side.style,
+            color: side.color,
+            tag,
+        },
+    );
 }
 
 /// Minimum page count before `paint_document` fans out across Rayon worker threads.
@@ -1081,10 +1402,11 @@ fn emit_background_image(
 // Borders
 // ---------------------------------------------------------------------------
 
-fn emit_box_borders(
+fn emit_box_borders_with_cmyk(
     rect: Rect,
     borders: Borders,
     radii: CornerRadii,
+    cmyk: BorderCmykColors,
     tag: FragmentTag,
     out: &mut Vec<DrawCommand>,
 ) {
@@ -1092,6 +1414,9 @@ fn emit_box_borders(
         && borders.top == borders.right
         && borders.right == borders.bottom
         && borders.bottom == borders.left
+        && cmyk.top == cmyk.right
+        && cmyk.right == cmyk.bottom
+        && cmyk.bottom == cmyk.left
     {
         let side = borders.top;
         let bw = side.effective_width().raw();
@@ -1109,21 +1434,31 @@ fn emit_box_borders(
                 bottom_right: Pt((radii.bottom_right.raw() - half).max(0.0)),
                 bottom_left: Pt((radii.bottom_left.raw() - half).max(0.0)),
             };
-            out.push(DrawCommand::StrokeRoundedRect {
-                rect: inset_rect,
-                radii: inset_radii,
-                width: Pt(bw),
-                style: side.style,
-                color: side.color,
-                tag,
-            });
+            push_with_cmyk(
+                out,
+                cmyk.top,
+                DrawCommand::StrokeRoundedRect {
+                    rect: inset_rect,
+                    radii: inset_radii,
+                    width: Pt(bw),
+                    style: side.style,
+                    color: side.color,
+                    tag,
+                },
+            );
             return;
         }
     }
-    emit_borders(rect, borders, tag, out);
+    emit_borders_with_cmyk(rect, borders, cmyk, tag, out);
 }
 
-fn emit_borders(rect: Rect, borders: Borders, tag: FragmentTag, out: &mut Vec<DrawCommand>) {
+fn emit_borders_with_cmyk(
+    rect: Rect,
+    borders: Borders,
+    cmyk: BorderCmykColors,
+    tag: FragmentTag,
+    out: &mut Vec<DrawCommand>,
+) {
     let x = rect.x.raw();
     let y = rect.y.raw();
     let w = rect.width.raw();
@@ -1133,10 +1468,34 @@ fn emit_borders(rect: Rect, borders: Borders, tag: FragmentTag, out: &mut Vec<Dr
         return;
     }
 
-    emit_horizontal_border(x, y, w, borders.top, true, tag, out);
-    emit_horizontal_border(x, y + h, w, borders.bottom, false, tag, out);
-    emit_vertical_border(x, y, h, borders.left, true, tag, out);
-    emit_vertical_border(x + w, y, h, borders.right, false, tag, out);
+    if let Some(c) = cmyk.top {
+        out.push(DrawCommand::SetActiveCmyk(Some(c)));
+        emit_horizontal_border(x, y, w, borders.top, true, tag, out);
+        out.push(DrawCommand::SetActiveCmyk(None));
+    } else {
+        emit_horizontal_border(x, y, w, borders.top, true, tag, out);
+    }
+    if let Some(c) = cmyk.bottom {
+        out.push(DrawCommand::SetActiveCmyk(Some(c)));
+        emit_horizontal_border(x, y + h, w, borders.bottom, false, tag, out);
+        out.push(DrawCommand::SetActiveCmyk(None));
+    } else {
+        emit_horizontal_border(x, y + h, w, borders.bottom, false, tag, out);
+    }
+    if let Some(c) = cmyk.left {
+        out.push(DrawCommand::SetActiveCmyk(Some(c)));
+        emit_vertical_border(x, y, h, borders.left, true, tag, out);
+        out.push(DrawCommand::SetActiveCmyk(None));
+    } else {
+        emit_vertical_border(x, y, h, borders.left, true, tag, out);
+    }
+    if let Some(c) = cmyk.right {
+        out.push(DrawCommand::SetActiveCmyk(Some(c)));
+        emit_vertical_border(x + w, y, h, borders.right, false, tag, out);
+        out.push(DrawCommand::SetActiveCmyk(None));
+    } else {
+        emit_vertical_border(x + w, y, h, borders.right, false, tag, out);
+    }
 }
 
 fn emit_horizontal_border(
@@ -1316,6 +1675,7 @@ mod tests {
             page_name: None,
             is_blank: false,
             style: PageStyle::default(),
+            prepress: charta_layout::PrepressSettings::default(),
             links: Vec::new(),
             fragments: vec![Fragment {
                 rect: Rect {
@@ -1376,6 +1736,7 @@ mod tests {
             page_name: None,
             is_blank: false,
             style: PageStyle::default(),
+            prepress: charta_layout::PrepressSettings::default(),
             links: Vec::new(),
             fragments: vec![
                 Fragment {
@@ -1482,6 +1843,43 @@ mod tests {
             dl.commands
                 .iter()
                 .any(|c| matches!(c, DrawCommand::PushTransform(_)))
+        );
+    }
+
+    #[test]
+    fn paints_double_outline_without_redundant_cmyk_and_insets_inner_radii() {
+        let mut cmds = Vec::new();
+        let rect = Rect {
+            x: Pt(20.0),
+            y: Pt(20.0),
+            width: Pt(80.0),
+            height: Pt(40.0),
+        };
+        let side = BorderSide {
+            width: Pt(6.0),
+            style: BorderStyle::Double,
+            color: Color::rgb(15, 23, 42),
+        };
+        emit_outline(
+            rect,
+            side,
+            Pt(2.0),
+            CornerRadii::uniform(Pt(6.0)),
+            None,
+            FragmentTag::Artifact(ArtifactKind::Layout),
+            &mut cmds,
+        );
+        assert_eq!(cmds.len(), 2, "expected 2 strokes with no SetActiveCmyk");
+        let (outer_r, inner_r) = match (&cmds[0], &cmds[1]) {
+            (
+                DrawCommand::StrokeRoundedRect { radii: o, .. },
+                DrawCommand::StrokeRoundedRect { radii: i, .. },
+            ) => (o.top_left.raw(), i.top_left.raw()),
+            other => panic!("unexpected outline commands: {other:?}"),
+        };
+        assert!(
+            outer_r > inner_r,
+            "outer double outline radius ({outer_r}) must exceed inner ({inner_r})"
         );
     }
 }
