@@ -74,14 +74,14 @@ pdfs: list[bytes] = engine.render_batch(
 | Relative asset base path | `HTML(..., base_url="/app/assets")` | `HTML(..., base_url="/app/assets")` | Accepts local paths or `file://` URIs; enforces opt-in filesystem isolation |
 | Extra stylesheets | `CSS("print.css")` / `CSS(string=...)` | `CSS("print.css")` / `CSS(string=...)` | Also accepts raw CSS strings or `Path` objects inside `stylesheets=[...]` |
 | Output to bytes / file / `BytesIO` | `write_pdf()` / `write_pdf("out.pdf")` / `write_pdf(buf)` | `write_pdf()` / `write_pdf("out.pdf")` / `write_pdf(buf)` | Identical overload semantics |
-| Archival & accessible PDF profiles | `pdf_variant="pdf/ua-1"`, `"pdf/a-3b"`, ... | `pdf_standard="pdf/ua-1"`, `"pdf/a-2b"`, `"pdf/a-3b"`, `"tagged"` | Validated natively by `krilla` (`UA1`, `A2_B`, `A3_B`) |
+| Archival & accessible PDF profiles | `pdf_variant="pdf/ua-1"`, `"pdf/a-3b"`, ... | `pdf_standard="pdf/ua-1"`, `"pdf/a-2a"`, `"pdf/a-2b"`, `"pdf/a-3a"`, `"pdf/a-3b"`, `"pdf/a-4"`, `"pdf/a-4f"`, `"pdf/a-4e"`, `"tagged"` | Validated natively by `krilla 0.8.2` (`UA1`, `A2_A`/`A2_B`, `A3_A`/`A3_B`, `A4`/`A4F`/`A4E` PDF 2.0) |
 | Embedded attachments / Factur-X | `Attachment(...)` + `attachments=[...]` | `Attachment(...)`, `Attachment.factur_x(xml)`, `Attachment.zugferd(xml)` | Also supports declarative `<link rel="attachment">` in HTML |
 | Document metadata | HTML `<meta>` / `<title>` | HTML `<meta>` + explicit `title=`, `language=`, `author=`, `description=`, `creation_date=` | Deterministic `creation_date` (or `<meta name="dcterms.created">`) |
 | Multi-tenant resource limits | Not built-in | `max_dom_nodes`, `max_pages`, `max_nesting_depth` | Hard budgets prevent untrusted HTML DoS |
 | Parallel batch rendering | External multiprocessing | `engine.render_batch(htmls, ...)` | Lock-free Rayon parallelism with GIL released |
 | Stage timing & profiling | External profiling | `HTML(...).render_profiled(...)` / `charta --profile --flamegraph` | Microsecond breakdown + interactive SVG flamegraphs |
 | Custom `url_fetcher` / remote HTTP | Fetches `http://` & `https://` by default | **Offline-by-default** (skips remote URLs) | Intentional SSRF defense; see [Handling Remote Assets](#handling-remote-assets) |
-| Intermediate `Document` object | `doc = HTML(...).render(); doc.pages` | Single-shot `write_pdf()` / `render_profiled()` | Use `RenderProfile.pages` for page count |
+| Intermediate `Document` object | `doc = HTML(...).render(); doc.pages` | `doc = HTML(...).render()` → `Document` (`pages`, `bookmarks`, `copy(pages=...)`, `write_pdf()`, `Document.merge(docs)`) | Supports page slicing, reordering, and multi-document merging (`Page` exposes `.width`, `.height`, `.index`) |
 
 ### Handling Remote Assets
 
@@ -106,16 +106,19 @@ If your WeasyPrint templates reference remote images, stylesheets, or web fonts 
 | CSS GCPM footnotes (`@page { @footnote { ... } }`, `float: footnote`, `::footnote-call`, `::footnote-marker`) | Full | Anchored at page bottom with call/body co-pagination |
 | Pagination control (`break-before`, `break-after`, `break-inside: avoid`, `orphans`, `widows`) | Full | Legacy `page-break-*` aliases also supported |
 | Tables (`border-collapse`, `colspan`/`rowspan`, repeating `<thead>`/`<tfoot>`, `auto`/`fixed` layout) | Full | Fragmentation-first rowspan-safe splitting |
-| Flexbox & CSS Grid | Full | Backed by `taffy` with pagination support |
+| Flexbox & CSS Grid | Full | Backed by `taffy` with `TaffySession` measure caching & pagination support |
+| Multi-column layout (`column-count`, `column-width`, `columns`, `column-gap`, `column-rule`, `column-span: all`, `column-fill: auto/balance`) | Full | RTL column order, balanced height search, and cross-page fragmentation |
 | Floats (`float: left/right`, `clear: left/right/both`) & Positioning (`relative`, `absolute`, `fixed`, `z-index`) | Full | `position: fixed` repeats across pages with PDF/UA artifact tagging |
+| Modern CSS Selectors, `@layer`, `@supports` & Nesting (`:not`, `:is`, `:where`, `:nth-of-type`, `:empty`, `&` nesting) | Full | Exact W3C Selectors 4 specificity & `@layer` normal/`!important` precedence |
 | CSS Variables (`--*`, `var()`) & Math (`calc()`, `min()`, `max()`, `clamp()`) | Full | Supports dimensional unit arithmetic |
-| Typography (`@font-face` TTF/OTF/TTC/WOFF/WOFF2, `::before`/`::after`, counters, `text-decoration`, `white-space`, `overflow-wrap`) | Full | Pure-Rust `parley` + `wuff` font decoding |
-| Visual effects (`linear`/`radial`/`conic-gradient`, multi-layer backgrounds, `box-shadow`, `opacity`, `overflow: hidden`, 2D `transform`) | Full | Pure-vector PDF shadings and clipping |
+| Typography (`@font-face` TTF/OTF/TTC/WOFF/WOFF2, `::before`/`::after`, `::first-letter`/`::first-line`, `hyphens`, `font-variant-numeric`, `font-feature-settings`, `word-spacing`, `text-overflow: ellipsis`) | Full | Pure-Rust `parley` + `wuff` + Knuth-Liang hyphenation (`en`, `de`, `fr`) |
+| Pre-press & CMYK (`@page { bleed; marks: crop cross; }`, `device-cmyk()`) | Full | Native `/TrimBox`/`/BleedBox`/vector marks & `DeviceCMYK` (auto sRGB fallback in PDF/A) |
+| Visual effects (`linear`/`radial`/`conic-gradient`, multi-layer backgrounds, `box-shadow`, `box-decoration-break: clone`, `outline`, `clip-path`, `opacity`, `overflow: hidden`, 2D `transform`) | Full | Pure-vector PDF shadings and clipping (`inset`, `circle`, `ellipse`, `polygon`) |
 | Images & Vector Graphics (PNG, JPEG, WebP VP8/VP8L, inline & file SVG, `object-fit`) | Full | Pure-Rust decoders + native vector `krilla-svg` |
 | RTL / BiDi & Complex Scripts (`dir="rtl/auto"`, `<bdi>`, `<bdo>`, logical box properties, Arabic/Hebrew/CJK) | Full | Emits PDF `/ViewerPreferences /Direction /R2L` |
 | External `<link rel="stylesheet">` & recursive `@import` | Local & `data:` | Preserves cascade order, `@media print`, and cycle protection |
 | PDF Bookmarks (`/Outlines`) | Automatic from `<h1>`–`<h6>` | Proprietary `-weasy-bookmark-*` prefixes are ignored; use semantic `<h1>`–`<h6>` headings |
-| PDF Forms (`<input>` interactive AcroForms) | Not supported | Static print rendering only |
+| HTML Form Controls (`<input>`, `<textarea>`, `<select>`, `<progress>`, `<meter>`, `<fieldset>`) | Static print | Crisp print rendering; interactive PDF AcroForms are not supported |
 
 ### Key Differences to Check During Migration
 
@@ -150,6 +153,8 @@ All measurements below were collected on the same machine using [`benchmarks/wea
 
 \* *`tracemalloc` measures CPython-managed heap allocations. Charta performs DOM parsing, layout, shaping, and PDF emission inside Rust with the GIL detached, keeping Python heap pressure near the size of the returned `bytes` buffer and eliminating CPython GC pauses in worker processes.*  
 † *`rtl-i18n-document.html` includes Arabic, Hebrew, and CJK paragraphs; WeasyPrint's Python `fontTools` subsetting of large system CJK `.ttc` font collections dominates its runtime on this fixture.*
+
+> **Note (`[Unreleased]` / `v0.3.0`):** Standalone `charta-cli --profile` release benchmarks on the new `TaffySession` Flex/Grid cache (identical SHA-256 PDF output) reduced `templates/resume.html` from `259.54 ms` to `26.68 ms` (**9.7x**), `corpus/03_resume_flex.html` from `108.19 ms` to `14.97 ms` (**7.2x**), and `templates/invoice-factur-x.html` from `92.15 ms` to `39.19 ms` (**2.4x**). The head-to-head table above remains pinned to the `0.1.1` vs. WeasyPrint `70.0` run until the next full comparison pass.
 
 ### Batch Invoice Throughput (40 × `templates/invoice-factur-x.html`)
 

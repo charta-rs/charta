@@ -8,13 +8,13 @@ use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
 use charta_pdf::{
-    AttachmentRelationship, PdfAttachment, PdfDateTime, PdfMetadata, PdfStandard, RenderOptions,
-    ResourceLimits,
+    AttachmentRelationship, BookmarkItem, Document, PageInfo, PdfAttachment, PdfDateTime,
+    PdfMetadata, PdfStandard, RenderOptions, ResourceLimits, TextDirection,
 };
 use pyo3::create_exception;
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::PyBytes;
+use pyo3::types::{PyBytes, PyDict};
 
 create_exception!(_charta, PyChartaError, PyRuntimeError);
 
@@ -28,37 +28,281 @@ fn to_py_err(err: charta_pdf::ChartaError) -> PyErr {
 }
 
 fn parse_pdf_standard(raw: Option<&str>) -> PyResult<PdfStandard> {
-    match raw.map(str::trim) {
-        None | Some("") => Ok(PdfStandard::Standard),
-        Some(s) if s.eq_ignore_ascii_case("standard") => Ok(PdfStandard::Standard),
-        Some(s) if s.eq_ignore_ascii_case("tagged") => Ok(PdfStandard::Tagged),
-        Some(s)
-            if s.eq_ignore_ascii_case("pdf/ua-1")
-                || s.eq_ignore_ascii_case("pdf-ua-1")
-                || s.eq_ignore_ascii_case("pdfua1")
-                || s.eq_ignore_ascii_case("ua1") =>
-        {
-            Ok(PdfStandard::PdfUa1)
+    match raw {
+        None => Ok(PdfStandard::Standard),
+        Some(s) => PdfStandard::parse(s).ok_or_else(|| {
+            PyValueError::new_err(format!(
+                "unsupported pdf_standard {s:?}; expected 'standard', 'tagged', 'pdf/ua-1', 'pdf/a-2b', 'pdf/a-2a', 'pdf/a-3b', 'pdf/a-3a', 'pdf/a-4', 'pdf/a-4f', or 'pdf/a-4e'"
+            ))
+        }),
+    }
+}
+
+/// Read-only metadata summary for a single paginated page in a [`PyDocument`].
+#[pyclass(name = "Page", frozen, from_py_object)]
+#[derive(Clone)]
+struct PyPage {
+    index: usize,
+    page_number: usize,
+    width: f32,
+    height: f32,
+    page_name: Option<String>,
+    is_blank: bool,
+    margin: (f32, f32, f32, f32),
+    content_bounds: (f32, f32, f32, f32),
+    fragment_count: usize,
+}
+
+impl From<&PageInfo> for PyPage {
+    fn from(info: &PageInfo) -> Self {
+        Self {
+            index: info.index,
+            page_number: info.page_number,
+            width: info.width,
+            height: info.height,
+            page_name: info.page_name.clone(),
+            is_blank: info.is_blank,
+            margin: (
+                info.margin.top.raw(),
+                info.margin.right.raw(),
+                info.margin.bottom.raw(),
+                info.margin.left.raw(),
+            ),
+            content_bounds: (
+                info.content_bounds.x.raw(),
+                info.content_bounds.y.raw(),
+                info.content_bounds.width.raw(),
+                info.content_bounds.height.raw(),
+            ),
+            fragment_count: info.fragment_bounds.len(),
         }
-        Some(s)
-            if s.eq_ignore_ascii_case("pdf/a-2b")
-                || s.eq_ignore_ascii_case("pdf-a-2b")
-                || s.eq_ignore_ascii_case("pdfa2b")
-                || s.eq_ignore_ascii_case("a2b") =>
-        {
-            Ok(PdfStandard::PdfA2b)
+    }
+}
+
+#[pymethods]
+impl PyPage {
+    #[getter]
+    fn index(&self) -> usize {
+        self.index
+    }
+
+    #[getter]
+    fn page_number(&self) -> usize {
+        self.page_number
+    }
+
+    #[getter]
+    fn width(&self) -> f32 {
+        self.width
+    }
+
+    #[getter]
+    fn height(&self) -> f32 {
+        self.height
+    }
+
+    #[getter]
+    fn page_name(&self) -> Option<&str> {
+        self.page_name.as_deref()
+    }
+
+    #[getter]
+    fn is_blank(&self) -> bool {
+        self.is_blank
+    }
+
+    #[getter]
+    fn margin(&self) -> (f32, f32, f32, f32) {
+        self.margin
+    }
+
+    #[getter]
+    fn content_bounds(&self) -> (f32, f32, f32, f32) {
+        self.content_bounds
+    }
+
+    #[getter]
+    fn fragment_count(&self) -> usize {
+        self.fragment_count
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "Page(index={}, width={:.2}, height={:.2})",
+            self.index, self.width, self.height
+        )
+    }
+}
+
+/// Read-only outline bookmark entry inside a [`PyDocument`].
+#[pyclass(name = "Bookmark", frozen, from_py_object)]
+#[derive(Clone)]
+struct PyBookmark {
+    title: String,
+    level: u8,
+    page_index: usize,
+    x: f32,
+    y: f32,
+    open: bool,
+}
+
+impl From<&BookmarkItem> for PyBookmark {
+    fn from(bm: &BookmarkItem) -> Self {
+        Self {
+            title: bm.title.clone(),
+            level: bm.level,
+            page_index: bm.page_index,
+            x: bm.x.raw(),
+            y: bm.y.raw(),
+            open: bm.open,
         }
-        Some(s)
-            if s.eq_ignore_ascii_case("pdf/a-3b")
-                || s.eq_ignore_ascii_case("pdf-a-3b")
-                || s.eq_ignore_ascii_case("pdfa3b")
-                || s.eq_ignore_ascii_case("a3b") =>
-        {
-            Ok(PdfStandard::PdfA3b)
-        }
-        Some(other) => Err(PyValueError::new_err(format!(
-            "unsupported pdf_standard {other:?}; expected 'standard', 'tagged', 'pdf/ua-1', 'pdf/a-2b', or 'pdf/a-3b'"
-        ))),
+    }
+}
+
+#[pymethods]
+impl PyBookmark {
+    #[getter]
+    fn title(&self) -> &str {
+        &self.title
+    }
+
+    #[getter]
+    fn level(&self) -> u8 {
+        self.level
+    }
+
+    #[getter]
+    fn page_index(&self) -> usize {
+        self.page_index
+    }
+
+    #[getter]
+    fn x(&self) -> f32 {
+        self.x
+    }
+
+    #[getter]
+    fn y(&self) -> f32 {
+        self.y
+    }
+
+    #[getter]
+    fn open(&self) -> bool {
+        self.open
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "Bookmark(level={}, page_index={}, title={:?})",
+            self.level, self.page_index, self.title
+        )
+    }
+}
+
+#[derive(FromPyObject)]
+enum PyPageSelector {
+    Page(PyPage),
+    Index(usize),
+}
+
+/// Laid-out multi-page Charta document supporting inspection, slicing, merging, and PDF export.
+#[pyclass(name = "Document", frozen, from_py_object)]
+#[derive(Clone)]
+struct PyDocument {
+    inner: Arc<Document>,
+}
+
+#[pymethods]
+impl PyDocument {
+    #[getter]
+    fn page_count(&self) -> usize {
+        self.inner.page_count()
+    }
+
+    #[getter]
+    fn pages(&self) -> Vec<PyPage> {
+        self.inner.pages().iter().map(PyPage::from).collect()
+    }
+
+    #[getter]
+    fn bookmarks(&self) -> Vec<PyBookmark> {
+        self.inner
+            .bookmarks()
+            .iter()
+            .map(PyBookmark::from)
+            .collect()
+    }
+
+    #[getter]
+    fn pdf_standard(&self) -> &'static str {
+        self.inner.pdf_standard().as_str()
+    }
+
+    #[getter]
+    fn metadata<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let meta = self.inner.metadata();
+        let dict = PyDict::new(py);
+        dict.set_item("title", self.inner.title())?;
+        dict.set_item("description", meta.description.as_deref())?;
+        dict.set_item("authors", &meta.authors)?;
+        dict.set_item("keywords", &meta.keywords)?;
+        dict.set_item("language", meta.language.as_deref())?;
+        dict.set_item("creator", meta.creator.as_deref())?;
+        let dir = meta.text_direction.map(|d| match d {
+            TextDirection::LeftToRight => "ltr",
+            TextDirection::RightToLeft => "rtl",
+        });
+        dict.set_item("text_direction", dir)?;
+        Ok(dict)
+    }
+
+    #[pyo3(signature = (pages = None))]
+    fn copy(&self, py: Python<'_>, pages: Option<Vec<PyPageSelector>>) -> PyResult<Self> {
+        let indices: Vec<usize> = match pages {
+            None => (0..self.inner.page_count()).collect(),
+            Some(items) => items
+                .into_iter()
+                .map(|item| match item {
+                    PyPageSelector::Page(p) => p.index,
+                    PyPageSelector::Index(i) => i,
+                })
+                .collect(),
+        };
+        let doc = Arc::clone(&self.inner);
+        let sliced = py
+            .detach(move || doc.slice_pages(&indices))
+            .map_err(to_py_err)?;
+        Ok(Self {
+            inner: Arc::new(sliced),
+        })
+    }
+
+    fn to_pdf<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
+        let doc = Arc::clone(&self.inner);
+        let pdf = py.detach(move || doc.to_pdf()).map_err(to_py_err)?;
+        Ok(PyBytes::new(py, &pdf))
+    }
+
+    #[staticmethod]
+    fn merge(py: Python<'_>, docs: Vec<PyDocument>) -> PyResult<Self> {
+        let merged = py
+            .detach(move || {
+                let refs: Vec<&Document> = docs.iter().map(|d| d.inner.as_ref()).collect();
+                Document::merge(&refs)
+            })
+            .map_err(to_py_err)?;
+        Ok(Self {
+            inner: Arc::new(merged),
+        })
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "Document(pages={}, bookmarks={}, standard={:?})",
+            self.inner.page_count(),
+            self.inner.bookmarks().len(),
+            self.inner.pdf_standard().as_str()
+        )
     }
 }
 
@@ -161,13 +405,13 @@ fn build_options(
             PyValueError::new_err(format!("invalid ISO 8601 creation_date {raw:?}"))
         })?),
     };
-    let mut metadata = PdfMetadata::default();
-    metadata.title = title;
-    metadata.language = language;
-    if let Some(a) = author.filter(|s| !s.is_empty()) {
-        metadata.authors.push(a);
-    }
-    metadata.description = description;
+    let metadata = PdfMetadata {
+        title,
+        language,
+        authors: author.into_iter().filter(|s| !s.is_empty()).collect(),
+        description,
+        ..PdfMetadata::default()
+    };
     Ok(RenderOptions {
         limits: ResourceLimits {
             max_dom_nodes: max_dom_nodes.unwrap_or(base_limits.max_dom_nodes),
@@ -402,6 +646,50 @@ impl PyEngine {
         Ok((PyBytes::new(py, &pdf), PyRenderProfile { inner: profile }))
     }
 
+    /// Lays out and paints an HTML string into a sliceable, mergeable `Document` with the GIL released.
+    #[pyo3(signature = (html, *, base_dir = None, stylesheets = None, max_dom_nodes = None, max_pages = None, max_nesting_depth = None, pdf_standard = None, title = None, language = None, author = None, description = None, creation_date = None, attachments = None))]
+    #[allow(clippy::too_many_arguments)]
+    fn render_document(
+        &self,
+        py: Python<'_>,
+        html: &str,
+        base_dir: Option<String>,
+        stylesheets: Option<Vec<String>>,
+        max_dom_nodes: Option<usize>,
+        max_pages: Option<usize>,
+        max_nesting_depth: Option<usize>,
+        pdf_standard: Option<String>,
+        title: Option<String>,
+        language: Option<String>,
+        author: Option<String>,
+        description: Option<String>,
+        creation_date: Option<String>,
+        attachments: Option<Vec<PyAttachment>>,
+    ) -> PyResult<PyDocument> {
+        let opts = build_options(
+            self.default_limits,
+            base_dir,
+            stylesheets,
+            max_dom_nodes,
+            max_pages,
+            max_nesting_depth,
+            pdf_standard,
+            title,
+            language,
+            author,
+            description,
+            creation_date,
+            attachments,
+        )?;
+        let engine = Arc::clone(&self.inner);
+        let doc = py
+            .detach(move || engine.render_document_with(html, &opts))
+            .map_err(to_py_err)?;
+        Ok(PyDocument {
+            inner: Arc::new(doc),
+        })
+    }
+
     /// Renders a batch of HTML strings in parallel across Rayon threads with the GIL released.
     #[pyo3(signature = (htmls, *, base_dir = None, stylesheets = None, max_dom_nodes = None, max_pages = None, max_nesting_depth = None, pdf_standard = None, title = None, language = None, author = None, description = None, creation_date = None, attachments = None))]
     #[allow(clippy::too_many_arguments)]
@@ -487,6 +775,49 @@ fn render<'py>(
         .detach(move || default_engine().render_html_with(html, &opts))
         .map_err(to_py_err)?;
     Ok(PyBytes::new(py, &pdf))
+}
+
+/// One-shot layout helper returning a sliceable, mergeable `Document`.
+#[pyfunction]
+#[pyo3(signature = (html, *, base_dir = None, stylesheets = None, max_dom_nodes = None, max_pages = None, max_nesting_depth = None, pdf_standard = None, title = None, language = None, author = None, description = None, creation_date = None, attachments = None))]
+#[allow(clippy::too_many_arguments)]
+fn render_document(
+    py: Python<'_>,
+    html: &str,
+    base_dir: Option<String>,
+    stylesheets: Option<Vec<String>>,
+    max_dom_nodes: Option<usize>,
+    max_pages: Option<usize>,
+    max_nesting_depth: Option<usize>,
+    pdf_standard: Option<String>,
+    title: Option<String>,
+    language: Option<String>,
+    author: Option<String>,
+    description: Option<String>,
+    creation_date: Option<String>,
+    attachments: Option<Vec<PyAttachment>>,
+) -> PyResult<PyDocument> {
+    let opts = build_options(
+        ResourceLimits::default(),
+        base_dir,
+        stylesheets,
+        max_dom_nodes,
+        max_pages,
+        max_nesting_depth,
+        pdf_standard,
+        title,
+        language,
+        author,
+        description,
+        creation_date,
+        attachments,
+    )?;
+    let doc = py
+        .detach(move || default_engine().render_document_with(html, &opts))
+        .map_err(to_py_err)?;
+    Ok(PyDocument {
+        inner: Arc::new(doc),
+    })
 }
 
 /// One-shot profiled helper using the shared process-wide Charta engine.
@@ -578,9 +909,13 @@ fn render_batch<'py>(
 fn _charta(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("ChartaError", m.py().get_type::<PyChartaError>())?;
     m.add_class::<PyAttachment>()?;
+    m.add_class::<PyBookmark>()?;
+    m.add_class::<PyDocument>()?;
     m.add_class::<PyEngine>()?;
+    m.add_class::<PyPage>()?;
     m.add_class::<PyRenderProfile>()?;
     m.add_function(wrap_pyfunction!(render, m)?)?;
+    m.add_function(wrap_pyfunction!(render_document, m)?)?;
     m.add_function(wrap_pyfunction!(render_profiled, m)?)?;
     m.add_function(wrap_pyfunction!(render_batch, m)?)?;
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;

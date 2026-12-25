@@ -5,8 +5,8 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use charta_css::{
-    BookmarkLevel, BookmarkState, BorderSide, BorderStyle, Borders, BoxShadow, BoxSizing,
-    BreakRule, ClearMode, Color, ComputedStyle, ContentItem, ContentValue, CornerRadii,
+    BookmarkLevel, BookmarkState, BorderSide, BorderStyle, Borders, BoxDecorationBreak, BoxShadow,
+    BoxSizing, BreakRule, ClearMode, Color, ComputedStyle, ContentItem, ContentValue, CornerRadii,
     CounterStyle, Display, FloatMode, ListStyleImage, ListStylePosition, ListStyleType, PageStyle,
     Position, Pt, SizeValue, StyleTree, TargetRef, TransformOp, TransformOrigin, Visibility,
     ZIndex, compute_transform_matrix, is_identity_affine,
@@ -24,7 +24,8 @@ use crate::book::{
 use crate::floats::{ActiveFloat, FloatSpace, layout_float_box};
 use crate::inline::{
     ActiveDecorations, InlineItem, PreparedInline, ShapedLineEntry, TextBrush,
-    shape_inline_entries_with_indent, shape_inline_items, shape_inline_items_with_indent,
+    shape_inline_entries_with_indent, shape_inline_entries_with_pseudos, shape_inline_items,
+    shape_inline_items_with_indent,
 };
 use crate::media::{
     ReplacedNode, build_img_node, build_svg_node, compute_object_fit, load_image_src,
@@ -388,6 +389,7 @@ pub(crate) fn build_pseudo_block(
     }
     Some(BlockNode {
         id: None,
+        node_id: None,
         tag: elem_tag,
         style: pseudo_style.clone(),
         background_layers,
@@ -430,6 +432,7 @@ pub(crate) struct PendingBookmark {
 #[derive(Debug, Clone)]
 pub(crate) struct BlockNode {
     pub id: Option<String>,
+    pub node_id: Option<NodeId>,
     pub tag: FragmentTag,
     pub style: ComputedStyle,
     pub background_layers: Vec<ResolvedBackgroundLayer>,
@@ -595,6 +598,7 @@ pub(crate) fn build_block_tree(
             .element(start)
             .and_then(|el| el.id())
             .map(ToString::to_string),
+        node_id: Some(start),
         tag: root_tag,
         style: root_style,
         background_layers: root_bg_layers,
@@ -671,6 +675,275 @@ fn emit_pseudo_into_block(
     }
 }
 
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn push_running_element(
+    doc: &Document,
+    style_tree: &StyleTree,
+    node_id: NodeId,
+    name: &str,
+    child_preserve: bool,
+    active_dec: ActiveDecorations,
+    base_dir: Option<&Path>,
+    active_href: Option<&str>,
+    tag_map: &DomTagMap,
+    counters: &mut CounterEnv,
+    out_children: &mut Vec<BlockChild>,
+) {
+    let mut block = build_block_element_with_ctx(
+        doc,
+        style_tree,
+        node_id,
+        child_preserve,
+        active_dec,
+        base_dir,
+        active_href,
+        tag_map,
+        counters,
+    );
+    block.style.position = Position::Static;
+    out_children.push(BlockChild::RunningElement {
+        name: name.to_owned(),
+        block,
+    });
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn push_footnote_call(
+    doc: &Document,
+    style_tree: &StyleTree,
+    node_id: NodeId,
+    container_style: &ComputedStyle,
+    child_preserve: bool,
+    base_dir: Option<&Path>,
+    active_href: Option<&str>,
+    tag_map: &DomTagMap,
+    counters: &mut CounterEnv,
+    pending_inlines: &mut Vec<InlineItem>,
+) {
+    let mut body = build_block_element_with_ctx(
+        doc,
+        style_tree,
+        node_id,
+        child_preserve,
+        ActiveDecorations::default(),
+        base_dir,
+        active_href,
+        tag_map,
+        counters,
+    );
+    body.style.float_mode = FloatMode::None;
+    body.style.display = Display::Block;
+    body.style.position = Position::Static;
+    let ordinal = counters.next_footnote_ordinal();
+    let call_style = style_tree
+        .footnote_call_style(node_id)
+        .cloned()
+        .unwrap_or_else(|| default_footnote_call_style(container_style));
+    let marker_style = style_tree
+        .footnote_marker_style(node_id)
+        .cloned()
+        .unwrap_or_else(|| default_footnote_marker_style(&body.style));
+    let struct_node = match tag_map.tag_for(node_id) {
+        FragmentTag::Struct(sid) => Some(sid),
+        _ => None,
+    };
+    pending_inlines.push(InlineItem::FootnoteCall(Box::new(FootnoteItem {
+        ordinal,
+        call_style,
+        marker_style,
+        body,
+        struct_node,
+    })));
+}
+
+#[inline(never)]
+fn push_hr_block(el: &charta_dom::ElementData, style: &ComputedStyle, out: &mut Vec<BlockChild>) {
+    let mut hr_style = style.clone();
+    if hr_style.borders.top.style == BorderStyle::None
+        && hr_style.borders.bottom.style == BorderStyle::None
+    {
+        hr_style.borders.top = BorderSide {
+            width: Pt(0.75),
+            style: BorderStyle::Solid,
+            color: Color::rgb(156, 163, 175),
+        };
+    }
+    if hr_style.margin.top.raw() == 0.0 && hr_style.margin.bottom.raw() == 0.0 {
+        hr_style.margin.top = Pt(6.0);
+        hr_style.margin.bottom = Pt(6.0);
+    }
+    out.push(BlockChild::Block(BlockNode {
+        id: el.id().map(ToString::to_string),
+        node_id: None,
+        tag: FragmentTag::Artifact(ArtifactKind::Layout),
+        style: hr_style,
+        background_layers: Vec::new(),
+        list_marker: None,
+        is_hr: true,
+        string_sets: Vec::new(),
+        bookmark: None,
+        children: Vec::new(),
+    }));
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn push_replaced_element(
+    doc: &Document,
+    style_tree: &StyleTree,
+    node_id: NodeId,
+    is_svg: bool,
+    base_dir: Option<&Path>,
+    next_href: Option<&str>,
+    tag_map: &DomTagMap,
+    out: &mut Vec<BlockChild>,
+) {
+    let node = if is_svg {
+        build_svg_node(doc, style_tree, node_id, next_href, tag_map)
+    } else {
+        build_img_node(doc, style_tree, node_id, base_dir, next_href, tag_map)
+    };
+    if let Some(replaced) = node {
+        out.push(BlockChild::Replaced(replaced));
+    }
+}
+
+#[inline(never)]
+fn push_form_control_child(
+    doc: &Document,
+    style_tree: &StyleTree,
+    node_id: NodeId,
+    el: &charta_dom::ElementData,
+    base_dir: Option<&Path>,
+    tag_map: &DomTagMap,
+    out: &mut Vec<BlockChild>,
+) {
+    if let Some(widget) = crate::forms::build_form_control(
+        doc,
+        style_tree,
+        node_id,
+        el,
+        tag_map.tag_for(node_id),
+        base_dir,
+    ) {
+        out.push(BlockChild::Block(widget));
+    }
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn push_flex_grid_child(
+    doc: &Document,
+    style_tree: &StyleTree,
+    node_id: NodeId,
+    child_preserve: bool,
+    base_dir: Option<&Path>,
+    next_href: Option<&str>,
+    tag_map: &DomTagMap,
+    out: &mut Vec<BlockChild>,
+) {
+    let fg = build_flex_grid_node(
+        doc,
+        style_tree,
+        node_id,
+        child_preserve,
+        base_dir,
+        next_href,
+        tag_map,
+    );
+    out.push(BlockChild::FlexGrid(Box::new(fg)));
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn push_table_child(
+    doc: &Document,
+    style_tree: &StyleTree,
+    node_id: NodeId,
+    child_preserve: bool,
+    base_dir: Option<&Path>,
+    next_href: Option<&str>,
+    tag_map: &DomTagMap,
+    out: &mut Vec<BlockChild>,
+) {
+    let table = build_table_node(
+        doc,
+        style_tree,
+        node_id,
+        child_preserve,
+        base_dir,
+        next_href,
+        tag_map,
+    );
+    out.push(BlockChild::Table(table));
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn push_block_child(
+    doc: &Document,
+    style_tree: &StyleTree,
+    node_id: NodeId,
+    child_preserve: bool,
+    active_dec: ActiveDecorations,
+    base_dir: Option<&Path>,
+    next_href: Option<&str>,
+    tag_map: &DomTagMap,
+    counters: &mut CounterEnv,
+    out: &mut Vec<BlockChild>,
+) {
+    let block = build_block_element_with_ctx(
+        doc,
+        style_tree,
+        node_id,
+        child_preserve,
+        active_dec,
+        base_dir,
+        next_href,
+        tag_map,
+        counters,
+    );
+    out.push(BlockChild::Block(block));
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn push_text_inline(
+    raw: &str,
+    node_id: NodeId,
+    style: &ComputedStyle,
+    preserve_ws: bool,
+    active_dec: ActiveDecorations,
+    inline_opacity: f32,
+    active_href: Option<&str>,
+    tag_map: &DomTagMap,
+    pending_inlines: &mut Vec<InlineItem>,
+) {
+    let struct_node = match tag_map.tag_for(node_id) {
+        FragmentTag::Struct(sid) => Some(sid),
+        _ => None,
+    };
+    pending_inlines.push(InlineItem::Text {
+        text: raw.to_owned(),
+        style: style.clone(),
+        preserve_whitespace: preserve_ws || style.white_space.preserves_spaces(),
+        decorations: active_dec,
+        inline_opacity,
+        link_href: active_href.map(ToString::to_string),
+        struct_node,
+        link_struct_node: tag_map.link_node_for(node_id),
+    });
+}
+
+#[inline(never)]
+fn push_line_break_inline(style: &ComputedStyle, pending_inlines: &mut Vec<InlineItem>) {
+    pending_inlines.push(InlineItem::LineBreak {
+        style: style.clone(),
+    });
+}
+
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn collect_node(
     doc: &Document,
@@ -705,60 +978,35 @@ fn collect_node(
                     container_tag,
                     out_children,
                 );
-                let mut block = build_block_element_with_ctx(
+                push_running_element(
                     doc,
                     style_tree,
                     node_id,
+                    name,
                     preserve_ws || style.white_space.preserves_spaces(),
                     active_dec,
                     base_dir,
                     active_href,
                     tag_map,
                     counters,
+                    out_children,
                 );
-                block.style.position = Position::Static;
-                out_children.push(BlockChild::RunningElement {
-                    name: name.clone(),
-                    block,
-                });
                 return;
             }
 
             if style.float_mode == FloatMode::Footnote {
-                let mut body = build_block_element_with_ctx(
+                push_footnote_call(
                     doc,
                     style_tree,
                     node_id,
+                    container_style,
                     preserve_ws || style.white_space.preserves_spaces(),
-                    ActiveDecorations::default(),
                     base_dir,
                     active_href,
                     tag_map,
                     counters,
+                    pending_inlines,
                 );
-                body.style.float_mode = FloatMode::None;
-                body.style.display = Display::Block;
-                body.style.position = Position::Static;
-                let ordinal = counters.next_footnote_ordinal();
-                let call_style = style_tree
-                    .footnote_call_style(node_id)
-                    .cloned()
-                    .unwrap_or_else(|| default_footnote_call_style(container_style));
-                let marker_style = style_tree
-                    .footnote_marker_style(node_id)
-                    .cloned()
-                    .unwrap_or_else(|| default_footnote_marker_style(&body.style));
-                let struct_node = match tag_map.tag_for(node_id) {
-                    FragmentTag::Struct(sid) => Some(sid),
-                    _ => None,
-                };
-                pending_inlines.push(InlineItem::FootnoteCall(Box::new(FootnoteItem {
-                    ordinal,
-                    call_style,
-                    marker_style,
-                    body,
-                    struct_node,
-                })));
                 return;
             }
 
@@ -769,9 +1017,7 @@ fn collect_node(
             };
 
             if el.tag.eq_ignore_ascii_case("br") {
-                pending_inlines.push(InlineItem::LineBreak {
-                    style: style.clone(),
-                });
+                push_line_break_inline(style, pending_inlines);
                 return;
             }
             if el.tag.eq_ignore_ascii_case("hr") {
@@ -783,34 +1029,10 @@ fn collect_node(
                     container_tag,
                     out_children,
                 );
-                let mut hr_style = style.clone();
-                if hr_style.borders.top.style == BorderStyle::None
-                    && hr_style.borders.bottom.style == BorderStyle::None
-                {
-                    hr_style.borders.top = BorderSide {
-                        width: Pt(0.75),
-                        style: BorderStyle::Solid,
-                        color: Color::rgb(156, 163, 175),
-                    };
-                }
-                if hr_style.margin.top.raw() == 0.0 && hr_style.margin.bottom.raw() == 0.0 {
-                    hr_style.margin.top = Pt(6.0);
-                    hr_style.margin.bottom = Pt(6.0);
-                }
-                out_children.push(BlockChild::Block(BlockNode {
-                    id: el.id().map(ToString::to_string),
-                    tag: FragmentTag::Artifact(ArtifactKind::Layout),
-                    style: hr_style,
-                    background_layers: Vec::new(),
-                    list_marker: None,
-                    is_hr: true,
-                    string_sets: Vec::new(),
-                    bookmark: None,
-                    children: Vec::new(),
-                }));
+                push_hr_block(el, style, out_children);
                 return;
             }
-            if el.tag.eq_ignore_ascii_case("img") {
+            if el.tag.eq_ignore_ascii_case("img") || el.tag.eq_ignore_ascii_case("svg") {
                 flush_inlines(
                     pending_inlines,
                     pending_anchors,
@@ -819,14 +1041,19 @@ fn collect_node(
                     container_tag,
                     out_children,
                 );
-                if let Some(replaced) =
-                    build_img_node(doc, style_tree, node_id, base_dir, next_href, tag_map)
-                {
-                    out_children.push(BlockChild::Replaced(replaced));
-                }
+                push_replaced_element(
+                    doc,
+                    style_tree,
+                    node_id,
+                    el.tag.eq_ignore_ascii_case("svg"),
+                    base_dir,
+                    next_href,
+                    tag_map,
+                    out_children,
+                );
                 return;
             }
-            if el.tag.eq_ignore_ascii_case("svg") {
+            if crate::forms::is_form_control_tag(&el.tag) {
                 flush_inlines(
                     pending_inlines,
                     pending_anchors,
@@ -835,10 +1062,15 @@ fn collect_node(
                     container_tag,
                     out_children,
                 );
-                if let Some(replaced) = build_svg_node(doc, style_tree, node_id, next_href, tag_map)
-                {
-                    out_children.push(BlockChild::Replaced(replaced));
-                }
+                push_form_control_child(
+                    doc,
+                    style_tree,
+                    node_id,
+                    el,
+                    base_dir,
+                    tag_map,
+                    out_children,
+                );
                 return;
             }
 
@@ -884,44 +1116,6 @@ fn collect_node(
                 if pushed_counter {
                     counters.pop_scope();
                 }
-            } else if is_flex_or_grid(style.display) {
-                flush_inlines(
-                    pending_inlines,
-                    pending_anchors,
-                    pending_string_sets,
-                    container_style,
-                    container_tag,
-                    out_children,
-                );
-                let fg = build_flex_grid_node(
-                    doc,
-                    style_tree,
-                    node_id,
-                    child_preserve,
-                    base_dir,
-                    next_href,
-                    tag_map,
-                );
-                out_children.push(BlockChild::FlexGrid(Box::new(fg)));
-            } else if style.display == Display::Table {
-                flush_inlines(
-                    pending_inlines,
-                    pending_anchors,
-                    pending_string_sets,
-                    container_style,
-                    container_tag,
-                    out_children,
-                );
-                let table = build_table_node(
-                    doc,
-                    style_tree,
-                    node_id,
-                    child_preserve,
-                    base_dir,
-                    next_href,
-                    tag_map,
-                );
-                out_children.push(BlockChild::Table(table));
             } else {
                 flush_inlines(
                     pending_inlines,
@@ -931,36 +1125,57 @@ fn collect_node(
                     container_tag,
                     out_children,
                 );
-                let block = build_block_element_with_ctx(
-                    doc,
-                    style_tree,
-                    node_id,
-                    child_preserve,
-                    active_dec,
-                    base_dir,
-                    next_href,
-                    tag_map,
-                    counters,
-                );
-                out_children.push(BlockChild::Block(block));
+                if is_flex_or_grid(style.display) {
+                    push_flex_grid_child(
+                        doc,
+                        style_tree,
+                        node_id,
+                        child_preserve,
+                        base_dir,
+                        next_href,
+                        tag_map,
+                        out_children,
+                    );
+                } else if style.display == Display::Table {
+                    push_table_child(
+                        doc,
+                        style_tree,
+                        node_id,
+                        child_preserve,
+                        base_dir,
+                        next_href,
+                        tag_map,
+                        out_children,
+                    );
+                } else {
+                    push_block_child(
+                        doc,
+                        style_tree,
+                        node_id,
+                        child_preserve,
+                        active_dec,
+                        base_dir,
+                        next_href,
+                        tag_map,
+                        counters,
+                        out_children,
+                    );
+                }
             }
         }
         NodeData::Text(raw) => {
             if !raw.is_empty() {
-                let struct_node = match tag_map.tag_for(node_id) {
-                    FragmentTag::Struct(sid) => Some(sid),
-                    _ => None,
-                };
-                pending_inlines.push(InlineItem::Text {
-                    text: raw.clone(),
-                    style: style.clone(),
-                    preserve_whitespace: preserve_ws || style.white_space.preserves_spaces(),
-                    decorations: active_dec,
+                push_text_inline(
+                    raw,
+                    node_id,
+                    style,
+                    preserve_ws,
+                    active_dec,
                     inline_opacity,
-                    link_href: active_href.map(ToString::to_string),
-                    struct_node,
-                    link_struct_node: tag_map.link_node_for(node_id),
-                });
+                    active_href,
+                    tag_map,
+                    pending_inlines,
+                );
             }
         }
         NodeData::Document | NodeData::DocumentFragment => {
@@ -1107,9 +1322,16 @@ fn build_block_element_with_ctx(
     tag_map: &DomTagMap,
     counters: &mut CounterEnv,
 ) -> BlockNode {
-    let style = style_tree.get(elem_id).clone();
+    let mut style = style_tree.get(elem_id).clone();
     let elem_tag = tag_map.tag_for(elem_id);
     let el = doc.element(elem_id);
+    if let Some(elem) = el {
+        if elem.tag.eq_ignore_ascii_case("fieldset") {
+            crate::forms::apply_fieldset_defaults(&mut style);
+        } else if elem.tag.eq_ignore_ascii_case("legend") {
+            crate::forms::apply_legend_defaults(&mut style);
+        }
+    }
     let next_href = if el.is_some_and(|e| e.tag.eq_ignore_ascii_case("a")) {
         el.and_then(|e| e.attr("href")).or(active_href)
     } else {
@@ -1279,6 +1501,7 @@ fn build_block_element_with_ctx(
 
     BlockNode {
         id: el.and_then(|e| e.id()).map(ToString::to_string),
+        node_id: Some(elem_id),
         tag: elem_tag,
         style,
         background_layers,
@@ -1333,25 +1556,55 @@ fn flush_inlines(
     }
 }
 
-/// Active container box (chrome, clip, opacity, or 2D transform) being sliced across pages.
+/// Active container box (chrome, clip, clip-path, outline, opacity, or 2D transform) being sliced across pages.
+#[allow(clippy::struct_excessive_bools)]
 pub(crate) struct ActiveBox {
     x: Pt,
     width: Pt,
     background: Color,
+    cmyk_background_color: Option<charta_css::CmykColor>,
     background_layers: Vec<ResolvedBackgroundLayer>,
     borders: Borders,
+    cmyk_border_colors: charta_css::BorderCmykColors,
     border_radius: CornerRadii,
     box_shadows: Vec<BoxShadow>,
+    outline: BorderSide,
+    outline_offset: Pt,
+    cmyk_outline_color: Option<charta_css::CmykColor>,
+    clip_path: charta_css::ClipPath,
     has_box_chrome: bool,
+    has_outline: bool,
     clips: bool,
     opacity: f32,
     transform: Vec<TransformOp>,
     transform_origin: TransformOrigin,
     slice_start_y: Pt,
     box_frag_idx: Option<usize>,
+    outline_frag_idx: Option<usize>,
+    clip_path_frag_idx: Option<usize>,
     clip_frag_idx: Option<usize>,
     transform_frag_idx: Option<usize>,
     is_continuation: bool,
+    clone_decorations: bool,
+    cloned_top_chrome: Pt,
+    cloned_bottom_chrome: Pt,
+}
+
+fn has_visible_outline(style: &ComputedStyle) -> bool {
+    !matches!(style.outline.style, BorderStyle::None | BorderStyle::Hidden)
+        && style.outline.width.raw() > 0.0
+        && style.outline.color.a > 0
+}
+
+fn has_box_cmyk(
+    bg_cmyk: Option<charta_css::CmykColor>,
+    border_cmyk: charta_css::BorderCmykColors,
+) -> bool {
+    bg_cmyk.is_some()
+        || border_cmyk.top.is_some()
+        || border_cmyk.right.is_some()
+        || border_cmyk.bottom.is_some()
+        || border_cmyk.left.is_some()
 }
 
 fn inner_padding_clip(rect: Rect, borders: Borders, radii: CornerRadii) -> (Rect, CornerRadii) {
@@ -1371,6 +1624,52 @@ fn inner_padding_clip(rect: Rect, borders: Borders, radii: CornerRadii) -> (Rect
     (clip_rect, clip_radii)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn push_box_fragment_with_cmyk(
+    out: &mut Vec<Fragment>,
+    rect: Rect,
+    background: Color,
+    background_layers: Vec<ResolvedBackgroundLayer>,
+    borders: Borders,
+    border_radius: CornerRadii,
+    box_shadows: Vec<BoxShadow>,
+    bg_cmyk: Option<charta_css::CmykColor>,
+    border_cmyk: charta_css::BorderCmykColors,
+) -> usize {
+    let use_cmyk = has_box_cmyk(bg_cmyk, border_cmyk);
+    if use_cmyk {
+        out.push(Fragment {
+            rect: Rect::default(),
+            kind: FragmentKind::PushBoxCmyk {
+                background: bg_cmyk,
+                borders: border_cmyk,
+            },
+            tag: FragmentTag::None,
+        });
+    }
+    let idx = out.len();
+    out.push(Fragment {
+        rect,
+        kind: FragmentKind::Box {
+            background,
+            background_layers,
+            borders,
+            border_radius,
+            box_shadows,
+        },
+        tag: FragmentTag::Artifact(ArtifactKind::Layout),
+    });
+    if use_cmyk {
+        out.push(Fragment {
+            rect: Rect::default(),
+            kind: FragmentKind::PopBoxCmyk,
+            tag: FragmentTag::None,
+        });
+    }
+    idx
+}
+
+#[allow(clippy::too_many_lines)]
 fn emit_active_box_open(fragments: &mut Vec<Fragment>, active: &mut ActiveBox, origin_y: Pt) {
     let y = Pt(origin_y.raw() + active.slice_start_y.raw());
     let base_rect = Rect {
@@ -1400,16 +1699,45 @@ fn emit_active_box_open(fragments: &mut Vec<Fragment>, active: &mut ActiveBox, o
         });
     }
 
-    active.box_frag_idx = if active.has_box_chrome {
+    active.clip_path_frag_idx = if matches!(active.clip_path, charta_css::ClipPath::None) {
+        None
+    } else {
         let idx = fragments.len();
         fragments.push(Fragment {
             rect: base_rect,
-            kind: FragmentKind::Box {
-                background: active.background,
-                background_layers: Vec::new(),
-                borders: Borders::default(),
+            kind: FragmentKind::PushClipPath {
+                shape: active.clip_path.clone(),
+            },
+            tag: FragmentTag::None,
+        });
+        Some(idx)
+    };
+
+    active.box_frag_idx = if active.has_box_chrome {
+        Some(push_box_fragment_with_cmyk(
+            fragments,
+            base_rect,
+            active.background,
+            Vec::new(),
+            Borders::default(),
+            CornerRadii::default(),
+            Vec::new(),
+            active.cmyk_background_color,
+            active.cmyk_border_colors,
+        ))
+    } else {
+        None
+    };
+
+    active.outline_frag_idx = if active.has_outline {
+        let idx = fragments.len();
+        fragments.push(Fragment {
+            rect: base_rect,
+            kind: FragmentKind::Outline {
+                side: active.outline,
+                offset: active.outline_offset,
                 border_radius: CornerRadii::default(),
-                box_shadows: Vec::new(),
+                cmyk: active.cmyk_outline_color,
             },
             tag: FragmentTag::Artifact(ArtifactKind::Layout),
         });
@@ -1433,6 +1761,7 @@ fn emit_active_box_open(fragments: &mut Vec<Fragment>, active: &mut ActiveBox, o
     };
 }
 
+#[allow(clippy::too_many_lines)]
 fn finalize_active_box_slice(
     fragments: &mut Vec<Fragment>,
     active: &ActiveBox,
@@ -1447,14 +1776,16 @@ fn finalize_active_box_slice(
         width: active.width,
         height: slice_height,
     };
+    let keep_top = !active.is_continuation || active.clone_decorations;
+    let keep_bottom = is_closing || active.clone_decorations;
     let borders = Borders {
-        top: if active.is_continuation {
-            BorderSide::default()
-        } else {
+        top: if keep_top {
             active.borders.top
+        } else {
+            BorderSide::default()
         },
         right: active.borders.right,
-        bottom: if is_closing {
+        bottom: if keep_bottom {
             active.borders.bottom
         } else {
             BorderSide::default()
@@ -1462,27 +1793,37 @@ fn finalize_active_box_slice(
         left: active.borders.left,
     };
     let radii = CornerRadii {
-        top_left: if active.is_continuation {
-            Pt::ZERO
-        } else {
+        top_left: if keep_top {
             active.border_radius.top_left
-        },
-        top_right: if active.is_continuation {
-            Pt::ZERO
         } else {
-            active.border_radius.top_right
+            Pt::ZERO
         },
-        bottom_right: if is_closing {
+        top_right: if keep_top {
+            active.border_radius.top_right
+        } else {
+            Pt::ZERO
+        },
+        bottom_right: if keep_bottom {
             active.border_radius.bottom_right
         } else {
             Pt::ZERO
         },
-        bottom_left: if is_closing {
+        bottom_left: if keep_bottom {
             active.border_radius.bottom_left
         } else {
             Pt::ZERO
         },
     };
+
+    if let Some(cp_idx) = active.clip_path_frag_idx {
+        fragments[cp_idx] = Fragment {
+            rect,
+            kind: FragmentKind::PushClipPath {
+                shape: active.clip_path.clone(),
+            },
+            tag: FragmentTag::None,
+        };
+    }
 
     if let Some(b_idx) = active.box_frag_idx {
         fragments[b_idx] = Fragment {
@@ -1498,6 +1839,19 @@ fn finalize_active_box_slice(
         };
     }
 
+    if let Some(o_idx) = active.outline_frag_idx {
+        fragments[o_idx] = Fragment {
+            rect,
+            kind: FragmentKind::Outline {
+                side: active.outline,
+                offset: active.outline_offset,
+                border_radius: radii,
+                cmyk: active.cmyk_outline_color,
+            },
+            tag: FragmentTag::Artifact(ArtifactKind::Layout),
+        };
+    }
+
     if let Some(c_idx) = active.clip_frag_idx {
         let (clip_rect, clip_radii) = inner_padding_clip(rect, borders, radii);
         fragments[c_idx] = Fragment {
@@ -1505,6 +1859,14 @@ fn finalize_active_box_slice(
             kind: FragmentKind::PushClip { radii: clip_radii },
             tag: FragmentTag::None,
         };
+        fragments.push(Fragment {
+            rect: Rect::default(),
+            kind: FragmentKind::PopClip,
+            tag: FragmentTag::None,
+        });
+    }
+
+    if active.clip_path_frag_idx.is_some() {
         fragments.push(Fragment {
             rect: Rect::default(),
             kind: FragmentKind::PopClip,
@@ -1574,6 +1936,9 @@ pub(crate) struct Paginator<'a> {
     pub(crate) page_footnote_ordinal: i32,
     pub(crate) next_dom_order: usize,
     pub(crate) timings: LayoutTimings,
+    pub(crate) col_schedule: Option<crate::multicol::ColumnHeightSchedule>,
+    pub(crate) recorded_col_heights: Vec<f32>,
+    active_pseudo_node: Option<NodeId>,
 }
 
 impl<'a> Paginator<'a> {
@@ -1594,6 +1959,7 @@ impl<'a> Paginator<'a> {
                 page_name: None,
                 is_blank: false,
                 style: page_1_style,
+                prepress: crate::PrepressSettings::default(),
                 fragments: Vec::new(),
                 links: Vec::new(),
             }],
@@ -1626,7 +1992,85 @@ impl<'a> Paginator<'a> {
             page_footnote_ordinal: resolved_p1.footnote_counter_reset.unwrap_or(0),
             next_dom_order: 0,
             timings: LayoutTimings::default(),
+            col_schedule: None,
+            recorded_col_heights: Vec::new(),
+            active_pseudo_node: None,
         })
+    }
+
+    pub(crate) fn new_for_columns(
+        style_tree: &'a StyleTree,
+        col_page_style: PageStyle,
+        schedule: crate::multicol::ColumnHeightSchedule,
+        max_virtual_cols: usize,
+        font_cx: &'a mut ParleyFontContext,
+        worker_sync: WorkerFontSync,
+    ) -> Self {
+        Self {
+            pages: vec![PageFragment {
+                page_number: 1,
+                page_name: None,
+                is_blank: false,
+                style: col_page_style,
+                prepress: crate::PrepressSettings::default(),
+                fragments: Vec::new(),
+                links: Vec::new(),
+            }],
+            current_page_idx: 0,
+            base_page: col_page_style,
+            style_tree,
+            current_page_name: None,
+            max_pages: max_virtual_cols,
+            cursor_y: Pt::ZERO,
+            pending_margin_bottom: Pt::ZERO,
+            page_has_content: false,
+            active_boxes: Vec::new(),
+            font_cx,
+            worker_sync,
+            layout_cx: LayoutContext::new(),
+            tracking: PageTrackingState::default(),
+            anchors: Vec::new(),
+            anchor_map: HashMap::new(),
+            bookmarks: Vec::new(),
+            explicit_links: Vec::new(),
+            cb_stack: Vec::new(),
+            page_layers: vec![Vec::new()],
+            fixed_elements: Vec::new(),
+            floats: FloatSpace::default(),
+            deferred_toc: Vec::new(),
+            page_footnotes: Vec::new(),
+            footnote_reserved_height: 0.0,
+            footnote_area_style: ComputedStyle::default(),
+            footnote_counter_reset: None,
+            page_footnote_ordinal: 0,
+            next_dom_order: 0,
+            timings: LayoutTimings::default(),
+            col_schedule: Some(schedule),
+            recorded_col_heights: Vec::new(),
+            active_pseudo_node: None,
+        }
+    }
+
+    pub(crate) const fn max_pages(&self) -> usize {
+        self.max_pages
+    }
+
+    pub(crate) const fn current_page_idx(&self) -> usize {
+        self.current_page_idx
+    }
+
+    pub(crate) const fn style_tree_ref(&self) -> &'a StyleTree {
+        self.style_tree
+    }
+
+    pub(crate) fn layout_children_pub(
+        &mut self,
+        children: &[BlockChild],
+        content_x: Pt,
+        content_width: Pt,
+        is_root: bool,
+    ) -> Result<(), LayoutError> {
+        self.layout_children(children, content_x, content_width, is_root)
     }
 
     pub(crate) fn flush_page_footnotes(&mut self) {
@@ -1808,10 +2252,23 @@ impl<'a> Paginator<'a> {
                 let mut suffix = Vec::new();
                 for active in &saved_boxes {
                     let borders = Borders {
-                        top: BorderSide::default(),
+                        top: if active.clone_decorations {
+                            active.borders.top
+                        } else {
+                            BorderSide::default()
+                        },
                         right: active.borders.right,
-                        bottom: BorderSide::default(),
+                        bottom: if active.clone_decorations {
+                            active.borders.bottom
+                        } else {
+                            BorderSide::default()
+                        },
                         left: active.borders.left,
+                    };
+                    let radii = if active.clone_decorations {
+                        active.border_radius
+                    } else {
+                        CornerRadii::default()
                     };
                     let rect = Rect {
                         x: active.x,
@@ -1841,22 +2298,61 @@ impl<'a> Paginator<'a> {
                             tag: FragmentTag::None,
                         });
                     }
+                    if !matches!(active.clip_path, charta_css::ClipPath::None) {
+                        prefix.push(Fragment {
+                            rect,
+                            kind: FragmentKind::PushClipPath {
+                                shape: active.clip_path.clone(),
+                            },
+                            tag: FragmentTag::None,
+                        });
+                    }
                     if active.has_box_chrome {
+                        let use_cmyk =
+                            has_box_cmyk(active.cmyk_background_color, active.cmyk_border_colors);
+                        if use_cmyk {
+                            prefix.push(Fragment {
+                                rect: Rect::default(),
+                                kind: FragmentKind::PushBoxCmyk {
+                                    background: active.cmyk_background_color,
+                                    borders: active.cmyk_border_colors,
+                                },
+                                tag: FragmentTag::None,
+                            });
+                        }
                         prefix.push(Fragment {
                             rect,
                             kind: FragmentKind::Box {
                                 background: active.background,
                                 background_layers: active.background_layers.clone(),
                                 borders,
-                                border_radius: CornerRadii::default(),
+                                border_radius: radii,
                                 box_shadows: active.box_shadows.clone(),
+                            },
+                            tag: FragmentTag::Artifact(ArtifactKind::Layout),
+                        });
+                        if use_cmyk {
+                            prefix.push(Fragment {
+                                rect: Rect::default(),
+                                kind: FragmentKind::PopBoxCmyk,
+                                tag: FragmentTag::None,
+                            });
+                        }
+                    }
+                    if active.has_outline {
+                        prefix.push(Fragment {
+                            rect,
+                            kind: FragmentKind::Outline {
+                                side: active.outline,
+                                offset: active.outline_offset,
+                                border_radius: radii,
+                                cmyk: active.cmyk_outline_color,
                             },
                             tag: FragmentTag::Artifact(ArtifactKind::Layout),
                         });
                     }
                     if active.clips {
-                        let (clip_rect, clip_radii) =
-                            inner_padding_clip(rect, borders, CornerRadii::default());
+                        let (clip_rect, clip_radii) = inner_padding_clip(rect, borders, radii);
                         prefix.push(Fragment {
                             rect: clip_rect,
                             kind: FragmentKind::PushClip { radii: clip_radii },
@@ -1866,6 +2362,13 @@ impl<'a> Paginator<'a> {
                 }
                 for active in saved_boxes.iter().rev() {
                     if active.clips {
+                        suffix.push(Fragment {
+                            rect: Rect::default(),
+                            kind: FragmentKind::PopClip,
+                            tag: FragmentTag::None,
+                        });
+                    }
+                    if !matches!(active.clip_path, charta_css::ClipPath::None) {
                         suffix.push(Fragment {
                             rect: Rect::default(),
                             kind: FragmentKind::PopClip,
@@ -1928,8 +2431,24 @@ impl<'a> Paginator<'a> {
         (style.margin.left, style.margin.top)
     }
 
+    fn cloned_bottom_chrome_reserve(&self) -> f32 {
+        let sum: f32 = self
+            .active_boxes
+            .iter()
+            .filter(|b| b.clone_decorations)
+            .map(|b| b.cloned_bottom_chrome.raw())
+            .sum();
+        // Cap at 25% of page height so top + bottom cloned chrome always leaves >= 50% usable space.
+        sum.min(self.content_height().raw() * 0.25)
+    }
+
     pub(crate) fn remaining_height(&self) -> f32 {
-        (self.content_height().raw() - self.footnote_reserved_height - self.cursor_y.raw()).max(0.0)
+        let bottom_reserve = self.cloned_bottom_chrome_reserve();
+        (self.content_height().raw()
+            - self.footnote_reserved_height
+            - bottom_reserve
+            - self.cursor_y.raw())
+        .max(0.0)
     }
 
     /// Advances to a fresh page (or reuses an already-allocated next page during multi-column flow),
@@ -1941,10 +2460,15 @@ impl<'a> Paginator<'a> {
         // Finalize open box slices on the outgoing page in reverse (innermost-first) order
         // so clip/opacity/transform stacks unwind strictly LIFO.
         let outgoing_origin_y = self.current_page().style.margin.top;
+        let outgoing_content_h = self.current_page().style.content_height().raw();
         let outgoing_cursor = self.cursor_y;
         let page_idx = self.current_page_idx;
+        let mut close_y = outgoing_cursor.raw();
         for active in self.active_boxes.iter().rev() {
-            let slice_height = Pt((outgoing_cursor.raw() - active.slice_start_y.raw()).max(0.0));
+            if active.clone_decorations {
+                close_y = (close_y + active.cloned_bottom_chrome.raw()).min(outgoing_content_h);
+            }
+            let slice_height = Pt((close_y - active.slice_start_y.raw()).max(0.0));
             finalize_active_box_slice(
                 &mut self.pages[page_idx].fragments,
                 active,
@@ -1952,6 +2476,13 @@ impl<'a> Paginator<'a> {
                 slice_height,
                 false,
             );
+        }
+
+        if self.col_schedule.is_some() {
+            if self.recorded_col_heights.len() <= page_idx {
+                self.recorded_col_heights.resize(page_idx + 1, 0.0);
+            }
+            self.recorded_col_heights[page_idx] = outgoing_cursor.raw().max(0.0);
         }
 
         if self.current_page_idx + 1 < self.pages.len() {
@@ -1964,23 +2495,35 @@ impl<'a> Paginator<'a> {
             }
 
             let next_page_num = self.pages.len() + 1;
-            let resolved_next = self.style_tree.resolve_page(
-                next_page_num,
-                self.current_page_name.as_deref(),
-                false,
-            );
-            let next_style = resolved_next.page;
-            self.footnote_area_style = resolved_next.footnote_area;
-            self.footnote_counter_reset = resolved_next.footnote_counter_reset;
-            if let Some(reset_val) = resolved_next.footnote_counter_reset {
-                self.page_footnote_ordinal = reset_val;
-            }
+            let next_style = if let Some(schedule) = self.col_schedule {
+                PageStyle {
+                    size: charta_css::PageSize {
+                        width: self.base_page.size.width,
+                        height: Pt(schedule.height_for(next_page_num - 1)),
+                    },
+                    margin: charta_css::Edges::default(),
+                }
+            } else {
+                let resolved_next = self.style_tree.resolve_page(
+                    next_page_num,
+                    self.current_page_name.as_deref(),
+                    false,
+                );
+                let style = resolved_next.page;
+                self.footnote_area_style = resolved_next.footnote_area;
+                self.footnote_counter_reset = resolved_next.footnote_counter_reset;
+                if let Some(reset_val) = resolved_next.footnote_counter_reset {
+                    self.page_footnote_ordinal = reset_val;
+                }
+                style
+            };
             self.base_page = next_style;
             self.pages.push(PageFragment {
                 page_number: next_page_num,
                 page_name: self.current_page_name.clone(),
                 is_blank: false,
                 style: next_style,
+                prepress: crate::PrepressSettings::default(),
                 fragments: Vec::new(),
                 links: Vec::new(),
             });
@@ -1996,15 +2539,27 @@ impl<'a> Paginator<'a> {
 
         // Open continuation slices for every enclosing container box on the new page (outermost-first).
         let new_origin_y = self.pages[self.current_page_idx].style.margin.top;
+        let new_content_h = self.pages[self.current_page_idx]
+            .style
+            .content_height()
+            .raw();
         let new_page_idx = self.current_page_idx;
+        let mut open_cursor = 0.0_f32;
         for active in &mut self.active_boxes {
-            active.slice_start_y = Pt::ZERO;
+            active.slice_start_y = Pt(open_cursor);
             active.is_continuation = true;
             emit_active_box_open(
                 &mut self.pages[new_page_idx].fragments,
                 active,
                 new_origin_y,
             );
+            if active.clone_decorations && active.cloned_top_chrome.raw() > 0.0 {
+                open_cursor =
+                    (open_cursor + active.cloned_top_chrome.raw()).min(new_content_h * 0.25);
+            }
+        }
+        if open_cursor > 0.0 {
+            self.cursor_y = Pt(open_cursor);
         }
 
         Ok(())
@@ -2237,7 +2792,21 @@ impl<'a> Paginator<'a> {
             self.cursor_y = Pt(self.cursor_y.raw() + 1.0);
             self.page_has_content = true;
         } else {
-            self.layout_children(&block.children, content_x, content_width, is_root)?;
+            let prev_pseudo = self.active_pseudo_node;
+            self.active_pseudo_node = block.node_id;
+            let res = if !is_root && crate::multicol::is_multicol(style) {
+                crate::multicol::layout_multicol_children(
+                    self,
+                    &block.children,
+                    style,
+                    content_x,
+                    content_width,
+                )
+            } else {
+                self.layout_children(&block.children, content_x, content_width, is_root)
+            };
+            self.active_pseudo_node = prev_pseudo;
+            res?;
         }
 
         // Flush any trailing child margin inside a box that has bottom padding or border.
@@ -2521,24 +3090,48 @@ impl<'a> Paginator<'a> {
         let slice_start_y = self.cursor_y;
         let has_box_chrome =
             style.visibility == Visibility::Visible && has_visible_box(style, background_layers);
+        let clone_decorations = style.box_decoration_break == BoxDecorationBreak::Clone;
+        let bw = style.borders.widths();
+        let cloned_top_chrome = if clone_decorations {
+            Pt(bw.top.raw() + style.padding.top.raw())
+        } else {
+            Pt::ZERO
+        };
+        let cloned_bottom_chrome = if clone_decorations {
+            Pt(bw.bottom.raw() + style.padding.bottom.raw())
+        } else {
+            Pt::ZERO
+        };
         let mut active = ActiveBox {
             x,
             width,
             background: style.background_color,
+            cmyk_background_color: style.cmyk_background_color,
             background_layers: background_layers.to_vec(),
             borders: style.borders,
+            cmyk_border_colors: style.cmyk_border_colors,
             border_radius: style.border_radius,
             box_shadows: style.box_shadows.clone(),
+            outline: style.outline,
+            outline_offset: style.outline_offset,
+            cmyk_outline_color: style.cmyk_outline_color,
+            clip_path: style.clip_path.clone(),
             has_box_chrome,
+            has_outline: style.visibility == Visibility::Visible && has_visible_outline(style),
             clips: style.overflow_x.clips() || style.overflow_y.clips(),
             opacity: style.opacity.clamp(0.0, 1.0),
             transform: style.transform.clone(),
             transform_origin: style.transform_origin,
             slice_start_y,
             box_frag_idx: None,
+            outline_frag_idx: None,
+            clip_path_frag_idx: None,
             clip_frag_idx: None,
             transform_frag_idx: None,
             is_continuation: false,
+            clone_decorations,
+            cloned_top_chrome,
+            cloned_bottom_chrome,
         };
         emit_active_box_open(
             &mut self.current_page_mut().fragments,
@@ -3020,14 +3613,38 @@ impl<'a> Paginator<'a> {
                 content_width,
             );
         }
-        let entries = shape_inline_entries_with_indent(
-            items,
-            style,
-            apply_text_indent,
-            content_width,
-            self.font_cx,
-            &mut self.layout_cx,
-        );
+        let pseudo_node = if apply_text_indent {
+            self.active_pseudo_node.take()
+        } else {
+            None
+        };
+        let (first_letter_style, first_line_style) = pseudo_node.map_or((None, None), |nid| {
+            (
+                self.style_tree.first_letter_style(nid),
+                self.style_tree.first_line_style(nid),
+            )
+        });
+        let entries = if first_letter_style.is_some() || first_line_style.is_some() {
+            shape_inline_entries_with_pseudos(
+                items,
+                style,
+                apply_text_indent,
+                content_width,
+                first_letter_style,
+                first_line_style,
+                self.font_cx,
+                &mut self.layout_cx,
+            )
+        } else {
+            shape_inline_entries_with_indent(
+                items,
+                style,
+                apply_text_indent,
+                content_width,
+                self.font_cx,
+                &mut self.layout_cx,
+            )
+        };
         if entries.is_empty() {
             if !anchors.is_empty() || !string_sets.is_empty() {
                 let (_, origin_y) = self.content_origin();
@@ -3675,7 +4292,17 @@ impl<'a> Paginator<'a> {
             }
         }
         let v_chrome = bw.vertical().raw() + style.padding.vertical().raw();
-        resolve_block_target_height(style, total, v_chrome)
+        let estimated = if crate::multicol::is_multicol(style) {
+            let geom = crate::multicol::resolve_column_geometry(style, content_width);
+            if geom.count > 1 {
+                v_chrome + ((total - v_chrome).max(0.0) / geom.count as f32)
+            } else {
+                total
+            }
+        } else {
+            total
+        };
+        resolve_block_target_height(style, estimated, v_chrome)
     }
 
     /// Measures the minimum height needed to start this block without creating an empty sliver
@@ -3933,6 +4560,7 @@ pub(crate) fn measure_replaced_height(replaced: &ReplacedNode, container_width: 
 /// Lays out a replaced element (`<img>` / `<svg>`) unpaginated at `(container_x, 0)`,
 /// returning `(border_box_height, fragments)`.
 #[must_use]
+#[allow(clippy::too_many_lines)]
 pub(crate) fn layout_replaced_unpaginated(
     replaced: &ReplacedNode,
     container_x: Pt,
@@ -3964,8 +4592,9 @@ pub(crate) fn layout_replaced_unpaginated(
 
     let has_transform = !style.transform.is_empty();
     let has_opacity = style.opacity < 1.0;
+    let has_clip_path = !matches!(style.clip_path, charta_css::ClipPath::None);
 
-    let mut out = Vec::with_capacity(6);
+    let mut out = Vec::with_capacity(8);
     if has_transform {
         let mat = compute_transform_matrix(
             &style.transform,
@@ -3993,8 +4622,29 @@ pub(crate) fn layout_replaced_unpaginated(
         });
     }
 
+    if has_clip_path {
+        out.push(Fragment {
+            rect: border_box_rect,
+            kind: FragmentKind::PushClipPath {
+                shape: style.clip_path.clone(),
+            },
+            tag: FragmentTag::None,
+        });
+    }
+
     if style.visibility == Visibility::Visible {
         if has_visible_box(style, &replaced.background_layers) {
+            let use_cmyk = has_box_cmyk(style.cmyk_background_color, style.cmyk_border_colors);
+            if use_cmyk {
+                out.push(Fragment {
+                    rect: Rect::default(),
+                    kind: FragmentKind::PushBoxCmyk {
+                        background: style.cmyk_background_color,
+                        borders: style.cmyk_border_colors,
+                    },
+                    tag: FragmentTag::None,
+                });
+            }
             out.push(Fragment {
                 rect: border_box_rect,
                 kind: FragmentKind::Box {
@@ -4003,6 +4653,25 @@ pub(crate) fn layout_replaced_unpaginated(
                     borders: style.borders,
                     border_radius: style.border_radius,
                     box_shadows: style.box_shadows.clone(),
+                },
+                tag: FragmentTag::Artifact(ArtifactKind::Layout),
+            });
+            if use_cmyk {
+                out.push(Fragment {
+                    rect: Rect::default(),
+                    kind: FragmentKind::PopBoxCmyk,
+                    tag: FragmentTag::None,
+                });
+            }
+        }
+        if has_visible_outline(style) {
+            out.push(Fragment {
+                rect: border_box_rect,
+                kind: FragmentKind::Outline {
+                    side: style.outline,
+                    offset: style.outline_offset,
+                    border_radius: style.border_radius,
+                    cmyk: style.cmyk_outline_color,
                 },
                 tag: FragmentTag::Artifact(ArtifactKind::Layout),
             });
@@ -4030,6 +4699,13 @@ pub(crate) fn layout_replaced_unpaginated(
         });
     }
 
+    if has_clip_path {
+        out.push(Fragment {
+            rect: Rect::default(),
+            kind: FragmentKind::PopClip,
+            tag: FragmentTag::None,
+        });
+    }
     if has_opacity {
         out.push(Fragment {
             rect: Rect::default(),
@@ -4079,15 +4755,17 @@ pub(crate) fn resolve_block_target_height(
     h.max(0.0)
 }
 
-/// Returns `true` if a box needs an [`ActiveBox`] wrapper (chrome, clip, opacity, or transform).
+/// Returns `true` if a box needs an [`ActiveBox`] wrapper (chrome, outline, clip, clip-path, opacity, or transform).
 #[must_use]
 pub(crate) fn has_active_layer(
     style: &ComputedStyle,
     background_layers: &[ResolvedBackgroundLayer],
 ) -> bool {
-    (style.visibility == Visibility::Visible && has_visible_box(style, background_layers))
+    (style.visibility == Visibility::Visible
+        && (has_visible_box(style, background_layers) || has_visible_outline(style)))
         || style.overflow_x.clips()
         || style.overflow_y.clips()
+        || !matches!(style.clip_path, charta_css::ClipPath::None)
         || style.opacity < 1.0
         || !style.transform.is_empty()
 }
@@ -4116,7 +4794,8 @@ pub(crate) fn has_visible_box(
 }
 
 /// Wraps a fragment slice for an unpaginated box (in tables/flex/grid) with transform, opacity,
-/// box chrome, and overflow clipping.
+/// clip-path, box chrome, outline, and overflow clipping.
+#[allow(clippy::too_many_lines)]
 pub(crate) fn wrap_unpaginated_box(
     box_rect: Rect,
     style: &ComputedStyle,
@@ -4158,15 +4837,41 @@ pub(crate) fn wrap_unpaginated_box(
         false
     };
 
-    if style.visibility == Visibility::Visible && has_visible_box(style, background_layers) {
+    let pushed_clip_path = if matches!(style.clip_path, charta_css::ClipPath::None) {
+        false
+    } else {
         out.push(Fragment {
             rect: box_rect,
-            kind: FragmentKind::Box {
-                background: style.background_color,
-                background_layers: background_layers.to_vec(),
-                borders: style.borders,
+            kind: FragmentKind::PushClipPath {
+                shape: style.clip_path.clone(),
+            },
+            tag: FragmentTag::None,
+        });
+        true
+    };
+
+    if style.visibility == Visibility::Visible && has_visible_box(style, background_layers) {
+        push_box_fragment_with_cmyk(
+            out,
+            box_rect,
+            style.background_color,
+            background_layers.to_vec(),
+            style.borders,
+            style.border_radius,
+            style.box_shadows.clone(),
+            style.cmyk_background_color,
+            style.cmyk_border_colors,
+        );
+    }
+
+    if style.visibility == Visibility::Visible && has_visible_outline(style) {
+        out.push(Fragment {
+            rect: box_rect,
+            kind: FragmentKind::Outline {
+                side: style.outline,
+                offset: style.outline_offset,
                 border_radius: style.border_radius,
-                box_shadows: style.box_shadows.clone(),
+                cmyk: style.cmyk_outline_color,
             },
             tag: FragmentTag::Artifact(ArtifactKind::Layout),
         });
@@ -4188,6 +4893,13 @@ pub(crate) fn wrap_unpaginated_box(
     out.extend(inner_fragments);
 
     if pushed_clip {
+        out.push(Fragment {
+            rect: Rect::default(),
+            kind: FragmentKind::PopClip,
+            tag: FragmentTag::None,
+        });
+    }
+    if pushed_clip_path {
         out.push(Fragment {
             rect: Rect::default(),
             kind: FragmentKind::PopClip,
@@ -4275,5 +4987,146 @@ fn patch_footnote_call_run(
                 r.x_offset = Pt(r.x_offset.raw() + delta_adv);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use charta_css::{Stylesheet, parser::parse_stylesheet_into, resolve_styles};
+
+    #[test]
+    fn box_decoration_break_clone_repeats_borders_padding_and_radii() {
+        use std::fmt::Write;
+        let mut items = String::new();
+        for i in 0..10 {
+            let _ = write!(items, "<p>Row {i}</p>");
+        }
+        let html_clone = format!(
+            r#"
+            <style>
+              @page {{ size: 300pt 120pt; margin: 10pt; }}
+              .card {{
+                border: 2pt solid #1e40af;
+                border-radius: 6pt;
+                padding: 8pt;
+                background-color: #eff6ff;
+                box-decoration-break: clone;
+              }}
+              p {{ margin: 0 0 6pt 0; font-size: 10pt; line-height: 1.2; }}
+            </style>
+            <div class="card">{items}</div>
+            "#
+        );
+        let html_slice = html_clone.replace("clone", "slice");
+
+        let run = |html: &str| {
+            let doc = Document::parse_html(html).unwrap();
+            let mut sheet = Stylesheet::default();
+            for css in doc.style_sheets() {
+                parse_stylesheet_into(&css, &mut sheet);
+            }
+            let tree = resolve_styles(&doc, &sheet, PageStyle::default());
+            let mut font_cx = crate::FontContext::new_without_system_fonts();
+            crate::layout_document(&doc, &tree, &mut font_cx, 10).unwrap()
+        };
+
+        let cloned = run(&html_clone);
+        let sliced = run(&html_slice);
+        assert!(
+            cloned.pages.len() >= 2,
+            "expected card to split across pages"
+        );
+        assert!(sliced.pages.len() >= 2);
+
+        // On page 1 of `clone`, bottom border + bottom radii are retained; on `slice`, they are cleared.
+        let find_card_box = |page: &PageFragment| {
+            page.fragments
+                .iter()
+                .find_map(|f| match &f.kind {
+                    FragmentKind::Box {
+                        background,
+                        borders,
+                        border_radius,
+                        ..
+                    } if *background == Color::rgb(239, 246, 255) => {
+                        Some((f.rect, *borders, *border_radius))
+                    }
+                    _ => None,
+                })
+                .expect("expected .card box fragment")
+        };
+
+        let (_, c_p0_b, c_p0_r) = find_card_box(&cloned.pages[0]);
+        let (c_p1_rect, c_p1_b, c_p1_r) = find_card_box(&cloned.pages[1]);
+        assert_eq!(c_p0_b.bottom.style, BorderStyle::Solid);
+        assert_eq!(c_p0_r.bottom_left, Pt(6.0));
+        assert_eq!(c_p1_b.top.style, BorderStyle::Solid);
+        assert_eq!(c_p1_r.top_left, Pt(6.0));
+
+        // Continuation slice reserves cloned top chrome (2pt border + 8pt padding = 10pt) before content.
+        let p1_first_text_y = cloned.pages[1]
+            .fragments
+            .iter()
+            .find(|f| matches!(f.kind, FragmentKind::TextLine { .. }))
+            .unwrap()
+            .rect
+            .y
+            .raw();
+        assert!(
+            p1_first_text_y >= c_p1_rect.y.raw() + 9.5,
+            "expected cloned top chrome offset >= 9.5pt, got {}",
+            p1_first_text_y - c_p1_rect.y.raw()
+        );
+
+        let (_, s_p0_b, s_p0_r) = find_card_box(&sliced.pages[0]);
+        let (_, s_p1_b, s_p1_r) = find_card_box(&sliced.pages[1]);
+        assert_eq!(s_p0_b.bottom.style, BorderStyle::None);
+        assert_eq!(s_p0_r.bottom_left, Pt::ZERO);
+        assert_eq!(s_p1_b.top.style, BorderStyle::None);
+        assert_eq!(s_p1_r.top_left, Pt::ZERO);
+    }
+
+    #[test]
+    fn wires_first_letter_and_first_line_pseudos_into_inline_shaping() {
+        let html = r"
+            <style>
+              @page { size: 220pt 200pt; margin: 10pt; }
+              p { font-size: 10pt; color: #111827; }
+              p::first-letter { font-size: 22pt; color: #dc2626; }
+              p::first-line { color: #1d4ed8; }
+            </style>
+            <p>Drop caps and styled first line text wrapping cleanly across multiple lines.</p>
+        ";
+        let doc = Document::parse_html(html).unwrap();
+        let mut sheet = Stylesheet::default();
+        for css in doc.style_sheets() {
+            parse_stylesheet_into(&css, &mut sheet);
+        }
+        let tree = resolve_styles(&doc, &sheet, PageStyle::default());
+        let mut font_cx = crate::FontContext::new();
+        let layout = crate::layout_document(&doc, &tree, &mut font_cx, 4).unwrap();
+
+        let first_runs = layout.pages[0]
+            .fragments
+            .iter()
+            .find_map(|f| match &f.kind {
+                FragmentKind::TextLine { runs, .. } => Some(runs),
+                _ => None,
+            })
+            .expect("expected first text line");
+        assert!(
+            first_runs
+                .iter()
+                .any(|r| r.color == Color::rgb(220, 38, 38)
+                    && (r.font_size.raw() - 22.0).abs() < 0.1),
+            "expected ::first-letter run styled at 22pt #dc2626: {first_runs:?}"
+        );
+        assert!(
+            first_runs
+                .iter()
+                .any(|r| r.color == Color::rgb(29, 78, 216)),
+            "expected ::first-line run styled #1d4ed8: {first_runs:?}"
+        );
     }
 }

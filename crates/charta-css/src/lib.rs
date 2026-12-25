@@ -6,6 +6,7 @@
 
 pub mod calc;
 pub mod cascade;
+pub mod modern;
 pub mod parser;
 pub mod selector;
 pub mod values;
@@ -21,6 +22,13 @@ fn default_font_family() -> Arc<[String]> {
 
 pub use calc::CalcExpr;
 pub use cascade::{MarginBoxStyle, ResolvedPageStyle, StyleTree, resolve_styles};
+pub use modern::{
+    BorderCmykColors, BoxDecorationBreak, ClipCornerRadii, ClipFillRule, ClipPath, CmykColor,
+    ColorSpec, ColumnCount, ColumnFill, ColumnSpan, ColumnWidth, FontFeatureSetting,
+    FontVariantNumeric, Hyphens, NumericFigure, NumericFraction, NumericSpacing, PageBleed,
+    PageMarks, RawClipPath, RawColumnWidth, RawColumnsShorthand, RawPageBleed, RawShapeRadius,
+    ShapeRadius, TextOverflow,
+};
 pub use parser::{
     Declaration, FontFaceRule, FontFaceSrc, MarginBoxRule, PagePseudo, PageRule, PageSelector,
     Property, StyleRule, Stylesheet, parse_inline_declarations, parse_stylesheet,
@@ -1144,6 +1152,26 @@ pub struct ComputedStyle {
     pub break_inside: BreakRule,
     pub orphans: u16,
     pub widows: u16,
+    // v0.3.0 additive fields (all default-initialized for backwards compatibility):
+    pub column_count: ColumnCount,
+    pub column_width: ColumnWidth,
+    pub column_rule: BorderSide,
+    pub cmyk_column_rule_color: Option<CmykColor>,
+    pub column_span: ColumnSpan,
+    pub column_fill: ColumnFill,
+    pub hyphens: Hyphens,
+    pub cmyk_color: Option<CmykColor>,
+    pub cmyk_background_color: Option<CmykColor>,
+    pub cmyk_border_colors: BorderCmykColors,
+    pub font_feature_settings: Vec<FontFeatureSetting>,
+    pub font_variant_numeric: FontVariantNumeric,
+    pub word_spacing: Pt,
+    pub box_decoration_break: BoxDecorationBreak,
+    pub text_overflow: TextOverflow,
+    pub outline: BorderSide,
+    pub outline_offset: Pt,
+    pub cmyk_outline_color: Option<CmykColor>,
+    pub clip_path: ClipPath,
 }
 
 impl Default for ComputedStyle {
@@ -1250,6 +1278,25 @@ impl Default for ComputedStyle {
             break_inside: BreakRule::Auto,
             orphans: 2,
             widows: 2,
+            column_count: ColumnCount::Auto,
+            column_width: ColumnWidth::Auto,
+            column_rule: BorderSide::default(),
+            cmyk_column_rule_color: None,
+            column_span: ColumnSpan::None,
+            column_fill: ColumnFill::Balance,
+            hyphens: Hyphens::Manual,
+            cmyk_color: None,
+            cmyk_background_color: None,
+            cmyk_border_colors: BorderCmykColors::default(),
+            font_feature_settings: Vec::new(),
+            font_variant_numeric: FontVariantNumeric::NORMAL,
+            word_spacing: Pt::ZERO,
+            box_decoration_break: BoxDecorationBreak::Slice,
+            text_overflow: TextOverflow::Clip,
+            outline: BorderSide::default(),
+            outline_offset: Pt::ZERO,
+            cmyk_outline_color: None,
+            clip_path: ClipPath::None,
         }
     }
 }

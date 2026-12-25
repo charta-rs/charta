@@ -1,9 +1,12 @@
 //! CSS selector AST, `cssparser`-based parser, specificity, and DOM matching.
 
-use charta_dom::{Document, ElementData, NodeId};
+use charta_dom::{Document, ElementData, NodeData, NodeId};
 use cssparser::{Parser, Token, parse_nth};
 
 use crate::CssParseError;
+
+/// Maximum nesting depth for `:is()`, `:where()`, and `:not()` selector lists.
+const MAX_SELECTOR_DEPTH: usize = 32;
 
 /// CSS selector specificity `(id_count, class_and_attr_count, tag_count)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
@@ -12,6 +15,15 @@ pub struct Specificity(pub u16, pub u16, pub u16);
 impl Specificity {
     /// Specificity of an inline `style="..."` attribute (higher than any selector).
     pub const INLINE: Self = Self(u16::MAX, u16::MAX, u16::MAX);
+
+    #[must_use]
+    const fn add_saturating(self, other: Self) -> Self {
+        Self(
+            self.0.saturating_add(other.0),
+            self.1.saturating_add(other.1),
+            self.2.saturating_add(other.2),
+        )
+    }
 }
 
 /// Combinator linking two compound selectors in a complex selector.
@@ -27,22 +39,62 @@ pub enum Combinator {
     SubsequentSibling,
 }
 
-/// Supported pseudo-elements (`::before`, `::after`, `::footnote-call`, `::footnote-marker`).
+/// Supported pseudo-elements (`::before`, `::after`, `::footnote-call`, `::footnote-marker`, `::first-letter`, `::first-line`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PseudoElement {
     Before,
     After,
     FootnoteCall,
     FootnoteMarker,
+    FirstLetter,
+    FirstLine,
 }
 
-/// Supported structural pseudo-classes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Supported structural and functional pseudo-classes.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PseudoClass {
     Root,
     FirstChild,
     LastChild,
+    OnlyChild,
+    FirstOfType,
+    LastOfType,
+    OnlyOfType,
+    Empty,
     NthChild(i32, i32),
+    NthLastChild(i32, i32),
+    NthOfType(i32, i32),
+    NthLastOfType(i32, i32),
+    Not(Vec<Selector>),
+    Is(Vec<Selector>),
+    Where(Vec<Selector>),
+}
+
+impl PseudoClass {
+    /// Returns this pseudo-class's W3C Selectors Level 4 specificity contribution.
+    #[must_use]
+    pub fn specificity(&self) -> Specificity {
+        match self {
+            Self::Where(_) => Specificity(0, 0, 0),
+            Self::Is(list) | Self::Not(list) => list
+                .iter()
+                .map(|sel| sel.specificity)
+                .max()
+                .unwrap_or_default(),
+            Self::Root
+            | Self::FirstChild
+            | Self::LastChild
+            | Self::OnlyChild
+            | Self::FirstOfType
+            | Self::LastOfType
+            | Self::OnlyOfType
+            | Self::Empty
+            | Self::NthChild(_, _)
+            | Self::NthLastChild(_, _)
+            | Self::NthOfType(_, _)
+            | Self::NthLastOfType(_, _) => Specificity(0, 1, 0),
+        }
+    }
 }
 
 /// Simple attribute selector (`[attr]` or `[attr="value"]`).
@@ -52,12 +104,14 @@ pub struct AttrSelector {
     pub value: Option<String>,
 }
 
-/// Precomputed O(1) element sibling links and 1-based child indices for fast
-/// structural pseudo-class (`:nth-child`, `:first-child`, `:last-child`) and
-/// sibling combinator (`+`, `~`) matching.
+/// Precomputed O(1) element sibling links and 1-based child/type indices for fast
+/// structural pseudo-class and sibling combinator (`+`, `~`) matching.
 #[derive(Debug)]
 pub(crate) struct DomIndex {
     elem_child_index: Vec<i32>,
+    elem_child_index_from_last: Vec<i32>,
+    type_index: Vec<i32>,
+    type_index_from_last: Vec<i32>,
     prev_elem_sibling: Vec<Option<NodeId>>,
     next_elem_sibling: Vec<Option<NodeId>>,
 }
@@ -67,18 +121,31 @@ impl DomIndex {
     pub(crate) fn build(doc: &Document) -> Self {
         let len = doc.len();
         let mut elem_child_index = vec![0_i32; len];
+        let mut elem_child_index_from_last = vec![0_i32; len];
+        let mut type_index = vec![0_i32; len];
+        let mut type_index_from_last = vec![0_i32; len];
         let mut prev_elem_sibling = vec![None; len];
         let mut next_elem_sibling = vec![None; len];
+        let mut elem_children: Vec<NodeId> = Vec::new();
+        let mut tag_counts: std::collections::HashMap<String, i32> =
+            std::collections::HashMap::new();
 
         for parent_idx in 0..len {
             let parent_id = NodeId::from_index(parent_idx);
-            let mut count = 0_i32;
+            elem_children.clear();
+            tag_counts.clear();
             let mut last_elem: Option<NodeId> = None;
+
             for child_id in doc.children(parent_id) {
-                if doc.element(child_id).is_some() {
-                    count = count.saturating_add(1);
+                if let Some(el) = doc.element(child_id) {
+                    elem_children.push(child_id);
                     let ci = child_id.index();
-                    elem_child_index[ci] = count;
+                    elem_child_index[ci] = i32::try_from(elem_children.len()).unwrap_or(i32::MAX);
+                    let key = el.tag.to_ascii_lowercase();
+                    let entry = tag_counts.entry(key).or_insert(0);
+                    *entry = entry.saturating_add(1);
+                    type_index[ci] = *entry;
+
                     prev_elem_sibling[ci] = last_elem;
                     if let Some(prev) = last_elem {
                         next_elem_sibling[prev.index()] = Some(child_id);
@@ -86,10 +153,30 @@ impl DomIndex {
                     last_elem = Some(child_id);
                 }
             }
+
+            let total_elems = i32::try_from(elem_children.len()).unwrap_or(i32::MAX);
+            for &child_id in &elem_children {
+                let ci = child_id.index();
+                elem_child_index_from_last[ci] = total_elems
+                    .saturating_sub(elem_child_index[ci])
+                    .saturating_add(1);
+                if let Some(el) = doc.element(child_id) {
+                    let total_of_type = tag_counts
+                        .get(&el.tag.to_ascii_lowercase())
+                        .copied()
+                        .unwrap_or(0);
+                    type_index_from_last[ci] = total_of_type
+                        .saturating_sub(type_index[ci])
+                        .saturating_add(1);
+                }
+            }
         }
 
         Self {
             elem_child_index,
+            elem_child_index_from_last,
+            type_index,
+            type_index_from_last,
             prev_elem_sibling,
             next_elem_sibling,
         }
@@ -118,12 +205,17 @@ impl CompoundSelector {
 
     #[must_use]
     pub fn specificity(&self) -> Specificity {
-        let ids = u16::from(self.id.is_some());
-        let classes = (self.classes.len() + self.attrs.len() + self.pseudos.len())
-            .try_into()
-            .unwrap_or(u16::MAX);
-        let tags = u16::from(self.tag.is_some());
-        Specificity(ids, classes, tags)
+        let mut spec = Specificity(
+            u16::from(self.id.is_some()),
+            (self.classes.len() + self.attrs.len())
+                .try_into()
+                .unwrap_or(u16::MAX),
+            u16::from(self.tag.is_some()),
+        );
+        for pseudo in &self.pseudos {
+            spec = spec.add_saturating(pseudo.specificity());
+        }
+        spec
     }
 
     #[must_use]
@@ -141,6 +233,7 @@ impl CompoundSelector {
         self.matches_opt_index(doc, node_id, el, Some(dom_index))
     }
 
+    #[allow(clippy::too_many_lines)]
     fn matches_opt_index(
         &self,
         doc: &Document,
@@ -176,20 +269,65 @@ impl CompoundSelector {
                     }
                 }
                 PseudoClass::FirstChild => {
-                    let has_prev = dom_index.map_or_else(
-                        || prev_element_sibling(doc, node_id).is_some(),
-                        |idx| idx.prev_elem_sibling[node_id.index()].is_some(),
-                    );
-                    if has_prev {
+                    if has_prev_elem_sibling(doc, node_id, dom_index) {
                         return false;
                     }
                 }
                 PseudoClass::LastChild => {
-                    let has_next = dom_index.map_or_else(
-                        || next_element_sibling(doc, node_id).is_some(),
-                        |idx| idx.next_elem_sibling[node_id.index()].is_some(),
+                    if has_next_elem_sibling(doc, node_id, dom_index) {
+                        return false;
+                    }
+                }
+                PseudoClass::OnlyChild => {
+                    if has_prev_elem_sibling(doc, node_id, dom_index)
+                        || has_next_elem_sibling(doc, node_id, dom_index)
+                    {
+                        return false;
+                    }
+                }
+                PseudoClass::FirstOfType => {
+                    let idx = dom_index.map_or_else(
+                        || element_type_index(doc, node_id, &el.tag),
+                        |i| i.type_index[node_id.index()],
                     );
-                    if has_next {
+                    if idx != 1 {
+                        return false;
+                    }
+                }
+                PseudoClass::LastOfType => {
+                    let idx = dom_index.map_or_else(
+                        || element_type_index_from_last(doc, node_id, &el.tag),
+                        |i| i.type_index_from_last[node_id.index()],
+                    );
+                    if idx != 1 {
+                        return false;
+                    }
+                }
+                PseudoClass::OnlyOfType => {
+                    let from_start = dom_index.map_or_else(
+                        || element_type_index(doc, node_id, &el.tag),
+                        |i| i.type_index[node_id.index()],
+                    );
+                    if from_start != 1 {
+                        return false;
+                    }
+                    let from_end = dom_index.map_or_else(
+                        || element_type_index_from_last(doc, node_id, &el.tag),
+                        |i| i.type_index_from_last[node_id.index()],
+                    );
+                    if from_end != 1 {
+                        return false;
+                    }
+                }
+                PseudoClass::Empty => {
+                    let is_empty =
+                        doc.children(node_id)
+                            .all(|child_id| match &doc.get(child_id).data {
+                                NodeData::Element(_) => false,
+                                NodeData::Text(t) => t.is_empty(),
+                                _ => true,
+                            });
+                    if !is_empty {
                         return false;
                     }
                 }
@@ -202,6 +340,49 @@ impl CompoundSelector {
                         return false;
                     }
                 }
+                PseudoClass::NthLastChild(a, b) => {
+                    let index = dom_index.map_or_else(
+                        || element_child_index_from_last(doc, node_id),
+                        |idx| idx.elem_child_index_from_last[node_id.index()],
+                    );
+                    if !matches_an_plus_b(*a, *b, index) {
+                        return false;
+                    }
+                }
+                PseudoClass::NthOfType(a, b) => {
+                    let index = dom_index.map_or_else(
+                        || element_type_index(doc, node_id, &el.tag),
+                        |idx| idx.type_index[node_id.index()],
+                    );
+                    if !matches_an_plus_b(*a, *b, index) {
+                        return false;
+                    }
+                }
+                PseudoClass::NthLastOfType(a, b) => {
+                    let index = dom_index.map_or_else(
+                        || element_type_index_from_last(doc, node_id, &el.tag),
+                        |idx| idx.type_index_from_last[node_id.index()],
+                    );
+                    if !matches_an_plus_b(*a, *b, index) {
+                        return false;
+                    }
+                }
+                PseudoClass::Not(list) => {
+                    if list
+                        .iter()
+                        .any(|sel| sel.matches_opt_index(doc, node_id, dom_index))
+                    {
+                        return false;
+                    }
+                }
+                PseudoClass::Is(list) | PseudoClass::Where(list) => {
+                    if !list
+                        .iter()
+                        .any(|sel| sel.matches_opt_index(doc, node_id, dom_index))
+                    {
+                        return false;
+                    }
+                }
             }
         }
         true
@@ -211,7 +392,7 @@ impl CompoundSelector {
 /// A complex CSS selector consisting of one or more compound selectors joined by combinators.
 ///
 /// Stored left-to-right: `first` followed by zero or more `(combinator, compound)` pairs,
-/// with an optional trailing `::before` or `::after` [`PseudoElement`].
+/// with an optional trailing [`PseudoElement`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Selector {
     pub first: CompoundSelector,
@@ -234,10 +415,7 @@ impl Selector {
     ) -> Self {
         let mut spec = first.specificity();
         for (_, compound) in &rest {
-            let s = compound.specificity();
-            spec.0 = spec.0.saturating_add(s.0);
-            spec.1 = spec.1.saturating_add(s.1);
-            spec.2 = spec.2.saturating_add(s.2);
+            spec = spec.add_saturating(compound.specificity());
         }
         if pseudo_element.is_some() {
             spec.2 = spec.2.saturating_add(1);
@@ -366,6 +544,20 @@ impl Selector {
     }
 }
 
+fn has_prev_elem_sibling(doc: &Document, node_id: NodeId, dom_index: Option<&DomIndex>) -> bool {
+    dom_index.map_or_else(
+        || prev_element_sibling(doc, node_id).is_some(),
+        |idx| idx.prev_elem_sibling[node_id.index()].is_some(),
+    )
+}
+
+fn has_next_elem_sibling(doc: &Document, node_id: NodeId, dom_index: Option<&DomIndex>) -> bool {
+    dom_index.map_or_else(
+        || next_element_sibling(doc, node_id).is_some(),
+        |idx| idx.next_elem_sibling[node_id.index()].is_some(),
+    )
+}
+
 fn prev_element_sibling(doc: &Document, node_id: NodeId) -> Option<NodeId> {
     let mut cursor = doc.get(node_id).prev_sibling;
     while let Some(id) = cursor {
@@ -401,13 +593,56 @@ fn element_child_index(doc: &Document, node_id: NodeId) -> i32 {
     index
 }
 
-const fn matches_an_plus_b(a: i32, b: i32, index: i32) -> bool {
-    if a == 0 {
-        index == b
-    } else if a > 0 {
-        index >= b && (index - b) % a == 0
-    } else {
-        index <= b && (b - index) % (-a) == 0
+fn element_child_index_from_last(doc: &Document, node_id: NodeId) -> i32 {
+    let mut index = 1_i32;
+    let mut cursor = doc.get(node_id).next_sibling;
+    while let Some(id) = cursor {
+        if doc.element(id).is_some() {
+            index = index.saturating_add(1);
+        }
+        cursor = doc.get(id).next_sibling;
+    }
+    index
+}
+
+fn element_type_index(doc: &Document, node_id: NodeId, tag: &str) -> i32 {
+    let mut index = 1_i32;
+    let mut cursor = doc.get(node_id).prev_sibling;
+    while let Some(id) = cursor {
+        if doc
+            .element(id)
+            .is_some_and(|el| el.tag.eq_ignore_ascii_case(tag))
+        {
+            index = index.saturating_add(1);
+        }
+        cursor = doc.get(id).prev_sibling;
+    }
+    index
+}
+
+fn element_type_index_from_last(doc: &Document, node_id: NodeId, tag: &str) -> i32 {
+    let mut index = 1_i32;
+    let mut cursor = doc.get(node_id).next_sibling;
+    while let Some(id) = cursor {
+        if doc
+            .element(id)
+            .is_some_and(|el| el.tag.eq_ignore_ascii_case(tag))
+        {
+            index = index.saturating_add(1);
+        }
+        cursor = doc.get(id).next_sibling;
+    }
+    index
+}
+
+fn matches_an_plus_b(a: i32, b: i32, index: i32) -> bool {
+    let a64 = i64::from(a);
+    let b64 = i64::from(b);
+    let idx = i64::from(index);
+    match a64.cmp(&0) {
+        std::cmp::Ordering::Equal => idx == b64,
+        std::cmp::Ordering::Greater => idx >= b64 && (idx - b64) % a64 == 0,
+        std::cmp::Ordering::Less => idx <= b64 && (b64 - idx) % (-a64) == 0,
     }
 }
 
@@ -416,9 +651,19 @@ const fn matches_an_plus_b(a: i32, b: i32, index: i32) -> bool {
 /// # Errors
 /// Returns [`CssParseError`] if the selector list is empty or contains unsupported/malformed syntax.
 pub fn parse_selector_list(input: &mut Parser<'_, '_>) -> Result<Vec<Selector>, CssParseError> {
+    parse_selector_list_depth(input, 0)
+}
+
+fn parse_selector_list_depth(
+    input: &mut Parser<'_, '_>,
+    depth: usize,
+) -> Result<Vec<Selector>, CssParseError> {
+    if depth >= MAX_SELECTOR_DEPTH {
+        return Err(CssParseError);
+    }
     let mut selectors = Vec::new();
     loop {
-        let selector = parse_complex_selector(input)?;
+        let selector = parse_complex_selector(input, depth)?;
         selectors.push(selector);
 
         input.skip_whitespace();
@@ -436,9 +681,54 @@ pub fn parse_selector_list(input: &mut Parser<'_, '_>) -> Result<Vec<Selector>, 
     Ok(selectors)
 }
 
-fn parse_complex_selector(input: &mut Parser<'_, '_>) -> Result<Selector, CssParseError> {
+/// Parses a forgiving selector list for `:is()` and `:where()`, skipping invalid
+/// or pseudo-element-bearing entries while rejecting nesting beyond `MAX_SELECTOR_DEPTH`.
+fn parse_forgiving_selector_list(
+    input: &mut Parser<'_, '_>,
+    depth: usize,
+) -> Result<Vec<Selector>, CssParseError> {
+    if depth >= MAX_SELECTOR_DEPTH {
+        return Err(CssParseError);
+    }
+    let mut valid = Vec::new();
+    loop {
+        input.skip_whitespace();
+        if input.is_exhausted() {
+            break;
+        }
+        let start = input.position();
+        // Scan up to the next top-level comma (respecting nested blocks via `cssparser`).
+        while let Ok(token) = input.next() {
+            if matches!(token, Token::Comma) {
+                break;
+            }
+        }
+        let raw_end = input.position();
+        let slice = input.slice(start..raw_end);
+        let trimmed = slice.trim_end_matches(',').trim();
+        if !trimmed.is_empty() {
+            let mut item_input = cssparser::ParserInput::new(trimmed);
+            let mut item_parser = Parser::new(&mut item_input);
+            if let Ok(sel) = parse_complex_selector(&mut item_parser, depth) {
+                item_parser.skip_whitespace();
+                if item_parser.is_exhausted() && sel.pseudo_element.is_none() {
+                    valid.push(sel);
+                }
+            }
+        }
+    }
+    Ok(valid)
+}
+
+fn parse_complex_selector(
+    input: &mut Parser<'_, '_>,
+    depth: usize,
+) -> Result<Selector, CssParseError> {
+    if depth >= MAX_SELECTOR_DEPTH {
+        return Err(CssParseError);
+    }
     input.skip_whitespace();
-    let (first, mut trailing_pseudo) = parse_compound_selector(input)?;
+    let (first, mut trailing_pseudo) = parse_compound_selector(input, depth)?;
     let mut rest = Vec::new();
 
     loop {
@@ -485,15 +775,56 @@ fn parse_complex_selector(input: &mut Parser<'_, '_>) -> Result<Selector, CssPar
             return Err(CssParseError);
         }
 
-        let (next_compound, next_pseudo) = parse_compound_selector(input)?;
+        let (next_compound, next_pseudo) = parse_compound_selector(input, depth)?;
         trailing_pseudo = next_pseudo;
         rest.push((combinator, next_compound));
+    }
+}
+
+fn parse_pseudo_element_name(name: &str) -> Option<PseudoElement> {
+    if name.eq_ignore_ascii_case("before") {
+        Some(PseudoElement::Before)
+    } else if name.eq_ignore_ascii_case("after") {
+        Some(PseudoElement::After)
+    } else if name.eq_ignore_ascii_case("footnote-call") {
+        Some(PseudoElement::FootnoteCall)
+    } else if name.eq_ignore_ascii_case("footnote-marker") {
+        Some(PseudoElement::FootnoteMarker)
+    } else if name.eq_ignore_ascii_case("first-letter") {
+        Some(PseudoElement::FirstLetter)
+    } else if name.eq_ignore_ascii_case("first-line") {
+        Some(PseudoElement::FirstLine)
+    } else {
+        None
+    }
+}
+
+fn parse_simple_pseudo_class(name: &str) -> Option<PseudoClass> {
+    if name.eq_ignore_ascii_case("root") {
+        Some(PseudoClass::Root)
+    } else if name.eq_ignore_ascii_case("first-child") {
+        Some(PseudoClass::FirstChild)
+    } else if name.eq_ignore_ascii_case("last-child") {
+        Some(PseudoClass::LastChild)
+    } else if name.eq_ignore_ascii_case("only-child") {
+        Some(PseudoClass::OnlyChild)
+    } else if name.eq_ignore_ascii_case("first-of-type") {
+        Some(PseudoClass::FirstOfType)
+    } else if name.eq_ignore_ascii_case("last-of-type") {
+        Some(PseudoClass::LastOfType)
+    } else if name.eq_ignore_ascii_case("only-of-type") {
+        Some(PseudoClass::OnlyOfType)
+    } else if name.eq_ignore_ascii_case("empty") {
+        Some(PseudoClass::Empty)
+    } else {
+        None
     }
 }
 
 #[allow(clippy::too_many_lines)]
 fn parse_compound_selector(
     input: &mut Parser<'_, '_>,
+    depth: usize,
 ) -> Result<(CompoundSelector, Option<PseudoElement>), CssParseError> {
     let mut compound = CompoundSelector::default();
     let mut saw_universal = false;
@@ -570,51 +901,72 @@ fn parse_compound_selector(
             }
             Token::Colon => match input.next_including_whitespace() {
                 Ok(Token::Colon) => match input.next_including_whitespace() {
-                    Ok(Token::Ident(pe)) if pe.eq_ignore_ascii_case("before") => {
-                        pseudo_element = Some(PseudoElement::Before);
-                    }
-                    Ok(Token::Ident(pe)) if pe.eq_ignore_ascii_case("after") => {
-                        pseudo_element = Some(PseudoElement::After);
-                    }
-                    Ok(Token::Ident(pe)) if pe.eq_ignore_ascii_case("footnote-call") => {
-                        pseudo_element = Some(PseudoElement::FootnoteCall);
-                    }
-                    Ok(Token::Ident(pe)) if pe.eq_ignore_ascii_case("footnote-marker") => {
-                        pseudo_element = Some(PseudoElement::FootnoteMarker);
+                    Ok(Token::Ident(pe)) => {
+                        pseudo_element = Some(parse_pseudo_element_name(pe).ok_or(CssParseError)?);
                     }
                     _ => return Err(CssParseError),
                 },
                 Ok(Token::Ident(pseudo)) => {
-                    if pseudo.eq_ignore_ascii_case("root") {
-                        compound.pseudos.push(PseudoClass::Root);
-                    } else if pseudo.eq_ignore_ascii_case("first-child") {
-                        compound.pseudos.push(PseudoClass::FirstChild);
-                    } else if pseudo.eq_ignore_ascii_case("last-child") {
-                        compound.pseudos.push(PseudoClass::LastChild);
-                    } else if pseudo.eq_ignore_ascii_case("before") {
-                        pseudo_element = Some(PseudoElement::Before);
-                    } else if pseudo.eq_ignore_ascii_case("after") {
-                        pseudo_element = Some(PseudoElement::After);
-                    } else if pseudo.eq_ignore_ascii_case("footnote-call") {
-                        pseudo_element = Some(PseudoElement::FootnoteCall);
-                    } else if pseudo.eq_ignore_ascii_case("footnote-marker") {
-                        pseudo_element = Some(PseudoElement::FootnoteMarker);
+                    if let Some(pc) = parse_simple_pseudo_class(pseudo) {
+                        compound.pseudos.push(pc);
+                    } else if let Some(pe) = parse_pseudo_element_name(pseudo) {
+                        pseudo_element = Some(pe);
                     } else {
                         return Err(CssParseError);
                     }
                 }
-                Ok(Token::Function(func)) if func.eq_ignore_ascii_case("nth-child") => {
-                    let (a, b) = input
-                        .parse_nested_block(|nested| {
-                            let res = parse_nth(nested)?;
-                            nested.skip_whitespace();
-                            if !nested.is_exhausted() {
-                                return Err(nested.new_custom_error(()));
-                            }
-                            Ok(res)
-                        })
-                        .map_err(|_: cssparser::ParseError<'_, ()>| CssParseError)?;
-                    compound.pseudos.push(PseudoClass::NthChild(a, b));
+                Ok(Token::Function(func)) => {
+                    let fname = func.to_ascii_lowercase();
+                    match fname.as_str() {
+                        "nth-child" | "nth-last-child" | "nth-of-type" | "nth-last-of-type" => {
+                            let (a, b) = input
+                                .parse_nested_block(|nested| {
+                                    let res = parse_nth(nested)?;
+                                    nested.skip_whitespace();
+                                    if !nested.is_exhausted() {
+                                        return Err(nested.new_custom_error(()));
+                                    }
+                                    Ok(res)
+                                })
+                                .map_err(|_: cssparser::ParseError<'_, ()>| CssParseError)?;
+                            let pc = match fname.as_str() {
+                                "nth-child" => PseudoClass::NthChild(a, b),
+                                "nth-last-child" => PseudoClass::NthLastChild(a, b),
+                                "nth-of-type" => PseudoClass::NthOfType(a, b),
+                                "nth-last-of-type" => PseudoClass::NthLastOfType(a, b),
+                                _ => unreachable!(),
+                            };
+                            compound.pseudos.push(pc);
+                        }
+                        "not" => {
+                            let list = input
+                                .parse_nested_block(|nested| {
+                                    let sels = parse_selector_list_depth(nested, depth + 1)
+                                        .map_err(|_| nested.new_custom_error(()))?;
+                                    if sels.iter().any(|s| s.pseudo_element.is_some()) {
+                                        return Err(nested.new_custom_error(()));
+                                    }
+                                    Ok(sels)
+                                })
+                                .map_err(|_: cssparser::ParseError<'_, ()>| CssParseError)?;
+                            compound.pseudos.push(PseudoClass::Not(list));
+                        }
+                        "is" | "where" => {
+                            let list = input
+                                .parse_nested_block(|nested| {
+                                    parse_forgiving_selector_list(nested, depth + 1)
+                                        .map_err(|_| nested.new_custom_error(()))
+                                })
+                                .map_err(|_: cssparser::ParseError<'_, ()>| CssParseError)?;
+                            let pc = if fname == "is" {
+                                PseudoClass::Is(list)
+                            } else {
+                                PseudoClass::Where(list)
+                            };
+                            compound.pseudos.push(pc);
+                        }
+                        _ => return Err(CssParseError),
+                    }
                 }
                 _ => return Err(CssParseError),
             },
@@ -709,5 +1061,133 @@ mod tests {
         assert!(first_two.matches(&doc, trs[0]));
         assert!(first_two.matches(&doc, trs[1]));
         assert!(!first_two.matches(&doc, trs[2]));
+    }
+
+    #[test]
+    fn modern_functional_pseudo_class_specificity_and_nesting() {
+        assert_eq!(
+            parse(":where(#hero, .card, div)")[0].specificity,
+            Specificity(0, 0, 0)
+        );
+        assert_eq!(
+            parse(":is(div, .card, #hero)")[0].specificity,
+            Specificity(1, 0, 0)
+        );
+        assert_eq!(parse(":not(.a, #b)")[0].specificity, Specificity(1, 0, 0));
+        assert_eq!(
+            parse("p:is(:where(#hero), .lead)")[0].specificity,
+            Specificity(0, 1, 1)
+        );
+        assert_eq!(
+            parse(":is(.a, :not(#b, .c))")[0].specificity,
+            Specificity(1, 0, 0)
+        );
+        // Forgiving list inside :is() and :where() drops invalid entries.
+        let forgiving = parse(":is(:unknown-pseudo, .card)")[0].clone();
+        assert_eq!(forgiving.specificity, Specificity(0, 1, 0));
+        // Unforgiving :not() rejects invalid pseudo-classes and pseudo-elements.
+        let mut bad_not = ParserInput::new(":not(:unknown-pseudo)");
+        assert!(parse_selector_list(&mut Parser::new(&mut bad_not)).is_err());
+        let mut pe_not = ParserInput::new(":not(::before)");
+        assert!(parse_selector_list(&mut Parser::new(&mut pe_not)).is_err());
+        // ::first-letter and ::first-line (single- and double-colon syntax).
+        assert_eq!(
+            parse("p::first-letter")[0].pseudo_element,
+            Some(PseudoElement::FirstLetter)
+        );
+        assert_eq!(
+            parse("p:first-line")[0].pseudo_element,
+            Some(PseudoElement::FirstLine)
+        );
+        assert_eq!(
+            parse("p::first-letter")[0].specificity,
+            Specificity(0, 0, 2)
+        );
+    }
+
+    #[test]
+    fn matches_structural_and_functional_pseudo_classes_indexed_and_unindexed() {
+        let html = r#"
+            <html><body>
+              <div id="wrap">
+                <h2 class="title">H</h2>
+                <p class="first">One</p>
+                <span>S</span>
+                <p class="second">Two</p>
+                <p class="third"></p>
+              </div>
+              <div id="solo"><em id="only">Solo</em></div>
+              <div id="cmt"><!-- comment --></div>
+              <div id="ws">   </div>
+            </body></html>
+        "#;
+        let doc = Document::parse_html(html).unwrap();
+        let idx = DomIndex::build(&doc);
+
+        let by_id = |id: &str| {
+            doc.descendants(doc.root())
+                .find(|&n| doc.element(n).is_some_and(|e| e.id() == Some(id)))
+                .unwrap()
+        };
+        let wrap = by_id("wrap");
+        let ps: Vec<NodeId> = doc
+            .children(wrap)
+            .filter(|&n| doc.element(n).is_some_and(|e| e.tag == "p"))
+            .collect();
+        let span = doc
+            .children(wrap)
+            .find(|&n| doc.element(n).is_some_and(|e| e.tag == "span"))
+            .unwrap();
+        let html_el = doc
+            .children(doc.root())
+            .find(|&n| doc.element(n).is_some_and(|e| e.tag == "html"))
+            .unwrap();
+
+        let check = |sel_str: &str, node: NodeId, expected: bool| {
+            let sel = &parse(sel_str)[0];
+            assert_eq!(
+                sel.matches(&doc, node),
+                expected,
+                "unindexed {sel_str} mismatch"
+            );
+            assert_eq!(
+                sel.matches_indexed(&doc, node, &idx),
+                expected,
+                "indexed {sel_str} mismatch"
+            );
+        };
+
+        check(":root", html_el, true);
+        check(":root", wrap, false);
+        check("p:first-of-type", ps[0], true);
+        check("p:first-of-type", ps[1], false);
+        check("p:last-of-type", ps[2], true);
+        check("p:last-of-type", ps[1], false);
+        check("p:nth-of-type(2)", ps[1], true);
+        check("p:nth-last-of-type(2)", ps[1], true);
+        check("p:nth-last-child(1)", ps[2], true);
+        check("p:nth-last-child(2)", ps[1], true);
+        check("span:only-of-type", span, true);
+        check("p:only-of-type", ps[0], false);
+        check("em:only-child", by_id("only"), true);
+        check("p:only-child", ps[0], false);
+        check(":empty", ps[2], true);
+        check(":empty", ps[0], false);
+        check(":empty", by_id("cmt"), true);
+        check(":empty", by_id("ws"), false);
+        check(":is(span, p.second)", span, true);
+        check(":is(span, p.second)", ps[1], true);
+        check(":is(span, p.second)", ps[0], false);
+        check(":where(#wrap > p):not(.first, .third)", ps[1], true);
+        check(":where(#wrap > p):not(.first, .third)", ps[0], false);
+        check(":is(:unknown, p.first)", ps[0], true);
+    }
+
+    #[test]
+    fn matches_an_plus_b_handles_extreme_i32_without_overflow() {
+        assert!(!matches_an_plus_b(i32::MIN, 0, 1));
+        assert!(!matches_an_plus_b(2, i32::MIN, 1));
+        assert!(matches_an_plus_b(i32::MIN, 1, 1));
+        assert!(!matches_an_plus_b(1, i32::MAX, 1));
     }
 }

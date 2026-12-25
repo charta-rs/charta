@@ -122,11 +122,38 @@ impl BoxLengths {
     }
 }
 
-/// Un-resolved CSS color value (supports `currentColor`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Un-resolved CSS color value (supports `currentColor` and `device-cmyk()`).
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ColorValue {
     Color(Color),
+    Cmyk(crate::modern::CmykColor),
     CurrentColor,
+}
+
+impl ColorValue {
+    /// Resolves to `(srgb_color, optional_cmyk)`.
+    #[must_use]
+    pub fn resolve(
+        self,
+        current_color: Color,
+        current_cmyk: Option<crate::modern::CmykColor>,
+    ) -> (Color, Option<crate::modern::CmykColor>) {
+        match self {
+            Self::Color(c) => (c, None),
+            Self::Cmyk(cmyk) => (cmyk.to_srgb(), Some(cmyk)),
+            Self::CurrentColor => (current_color, current_cmyk),
+        }
+    }
+
+    /// Resolves to an sRGB [`Color`] fallback.
+    #[must_use]
+    pub fn to_srgb(self, current_color: Color) -> Color {
+        match self {
+            Self::Color(c) => c,
+            Self::Cmyk(cmyk) => cmyk.to_srgb(),
+            Self::CurrentColor => current_color,
+        }
+    }
 }
 
 /// Un-resolved `font-size` declaration value.
@@ -335,6 +362,12 @@ pub fn parse_color(input: &mut Parser<'_, '_>) -> Result<ColorValue, CssParseErr
                 .map_err(|_: cssparser::ParseError<'_, ()>| CssParseError)
                 .map(ColorValue::Color)
         }
+        Token::Function(name) if name.eq_ignore_ascii_case("device-cmyk") => input
+            .parse_nested_block(|args| {
+                crate::modern::parse_device_cmyk_args(args).map_err(|_| args.new_custom_error(()))
+            })
+            .map_err(|_: cssparser::ParseError<'_, ()>| CssParseError)
+            .map(ColorValue::Cmyk),
         _ => Err(CssParseError),
     }
 }

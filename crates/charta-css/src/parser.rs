@@ -8,6 +8,14 @@ use cssparser::{
     StyleSheetParser, Token, parse_important,
 };
 
+use crate::modern::{
+    BoxDecorationBreak, ColumnCount, ColumnFill, ColumnSpan, FontFeatureSetting,
+    FontVariantNumeric, Hyphens, PageMarks, RawClipPath, RawColumnWidth, RawColumnsShorthand,
+    RawPageBleed, TextOverflow, parse_box_decoration_break, parse_clip_path, parse_column_count,
+    parse_column_fill, parse_column_span, parse_column_width, parse_columns_shorthand,
+    parse_font_feature_settings, parse_font_variant_numeric, parse_hyphens, parse_page_bleed,
+    parse_page_marks, parse_text_overflow, parse_word_spacing,
+};
 use crate::selector::{Selector, parse_selector_list};
 use crate::values::{
     BorderRadiusLengths, BorderShorthand, BoxLengths, ColorValue, FlexShorthand, FontSizeValue,
@@ -49,6 +57,9 @@ use crate::{
     TableLayout, TextAlign, TextTransform, UnicodeBidi, VerticalAlign, ZIndex,
 };
 
+/// Maximum recursion depth for CSS Nesting and nested `@media` / `@supports` / `@layer` blocks.
+const MAX_NESTING_DEPTH: usize = 32;
+
 /// One `src` entry inside an `@font-face` rule.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FontFaceSrc {
@@ -68,12 +79,15 @@ pub struct FontFaceRule {
     pub style: Option<FontStyle>,
 }
 
-/// A parsed CSS stylesheet containing style rules, `@page` rules, and `@font-face` rules in source order.
+/// A parsed CSS stylesheet containing style rules, `@page` rules, `@font-face` rules,
+/// and declared `@layer` cascade layer names in source order.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Stylesheet {
     pub rules: Vec<StyleRule>,
     pub page_rules: Vec<PageRule>,
     pub font_faces: Vec<FontFaceRule>,
+    pub layers: Vec<String>,
+    next_anon_layer: usize,
 }
 
 /// A qualified CSS style rule (`selector, ... { declarations }`).
@@ -81,6 +95,8 @@ pub struct Stylesheet {
 pub struct StyleRule {
     pub selectors: Vec<Selector>,
     pub declarations: Vec<Declaration>,
+    /// Optional cascade layer path (e.g. `"base"` or `"framework.reset"`). `None` means unlayered.
+    pub layer: Option<String>,
 }
 
 /// Optional `@page` pseudo-class selector (`:first`, `:left`, `:right`, `:blank`).
@@ -149,8 +165,8 @@ pub struct MarginBoxRule {
     pub declarations: Vec<Declaration>,
 }
 
-/// A parsed `@page` rule with selectors, page geometry, page-context declarations, margin boxes,
-/// and optional `@footnote` area declarations.
+/// A parsed `@page` rule with selectors, page geometry, pre-press descriptors,
+/// page-context declarations, margin boxes, and optional `@footnote` area declarations.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct PageRule {
     pub selectors: Vec<PageSelector>,
@@ -159,6 +175,9 @@ pub struct PageRule {
     pub margin_right: Option<Length>,
     pub margin_bottom: Option<Length>,
     pub margin_left: Option<Length>,
+    pub bleed: Option<RawPageBleed>,
+    pub marks: Option<PageMarks>,
+    pub layer: Option<String>,
     pub declarations: Vec<Declaration>,
     pub margin_boxes: Vec<MarginBoxRule>,
     pub footnote_area: Vec<Declaration>,
@@ -322,6 +341,28 @@ pub enum Property {
     BreakInside(BreakRule),
     Orphans(u16),
     Widows(u16),
+    // v0.3.0 properties:
+    ColumnCount(ColumnCount),
+    ColumnWidth(RawColumnWidth),
+    Columns(RawColumnsShorthand),
+    ColumnRule(BorderShorthand),
+    ColumnRuleWidth(Length),
+    ColumnRuleStyle(BorderStyle),
+    ColumnRuleColor(ColorValue),
+    ColumnSpan(ColumnSpan),
+    ColumnFill(ColumnFill),
+    Hyphens(Hyphens),
+    FontFeatureSettings(Vec<FontFeatureSetting>),
+    FontVariantNumeric(FontVariantNumeric),
+    WordSpacing(Length),
+    BoxDecorationBreak(BoxDecorationBreak),
+    TextOverflow(TextOverflow),
+    Outline(BorderShorthand),
+    OutlineWidth(Length),
+    OutlineStyle(BorderStyle),
+    OutlineColor(ColorValue),
+    OutlineOffset(Length),
+    ClipPath(RawClipPath),
     /// A CSS custom property declaration (`--name: <raw value>`).
     Custom {
         name: String,
@@ -347,7 +388,7 @@ pub fn parse_stylesheet(css: &str) -> Stylesheet {
 pub fn parse_stylesheet_into(css: &str, sheet: &mut Stylesheet) {
     let mut input = ParserInput::new(css);
     let mut parser = Parser::new(&mut input);
-    parse_top_level_rules(&mut parser, sheet);
+    parse_top_level_rules(&mut parser, sheet, None, 0);
 }
 
 /// Parses an HTML inline `style="..."` attribute into a list of [`Declaration`]s.
@@ -358,19 +399,209 @@ pub fn parse_inline_declarations(style_attr: &str) -> Vec<Declaration> {
     parse_declaration_block(&mut parser)
 }
 
-fn parse_top_level_rules(parser: &mut Parser<'_, '_>, sheet: &mut Stylesheet) {
-    let mut rule_parser = TopLevelRuleParser;
+fn register_layer(layers: &mut Vec<String>, prefix: Option<&str>, raw_name: &str) -> String {
+    let full = match prefix {
+        Some(p) => format!("{p}.{raw_name}"),
+        None => raw_name.to_string(),
+    };
+    // Ensure every ancestor prefix exists in first-declared order (e.g. `a`, then `a.b`, then `a.b.c`).
+    let mut accum = String::new();
+    for part in full.split('.') {
+        if !accum.is_empty() {
+            accum.push('.');
+        }
+        accum.push_str(part);
+        if !layers.iter().any(|existing| existing == &accum) {
+            layers.push(accum.clone());
+        }
+    }
+    full
+}
+
+fn alloc_anon_layer(
+    layers: &mut Vec<String>,
+    next_anon_layer: &mut usize,
+    prefix: Option<&str>,
+) -> String {
+    let id = *next_anon_layer;
+    *next_anon_layer = next_anon_layer.saturating_add(1);
+    let anon = format!("\0anon_{id}");
+    register_layer(layers, prefix, &anon)
+}
+
+fn parse_layer_name(input: &mut Parser<'_, '_>) -> Result<String, ()> {
+    input.skip_whitespace();
+    let first = input.expect_ident().map_err(|_| ())?.to_string();
+    let mut name = first;
+    loop {
+        let state = input.state();
+        if let Ok(Token::Delim('.')) = input.next_including_whitespace() {
+            match input.next_including_whitespace() {
+                Ok(Token::Ident(seg)) => {
+                    name.push('.');
+                    name.push_str(seg);
+                }
+                _ => return Err(()),
+            }
+        } else {
+            input.reset(&state);
+            break;
+        }
+    }
+    Ok(name)
+}
+
+fn parse_layer_prelude(input: &mut Parser<'_, '_>) -> Result<AtRulePrelude, ()> {
+    input.skip_whitespace();
+    if input.is_exhausted() {
+        return Ok(AtRulePrelude::LayerBlockAnon);
+    }
+    let first = parse_layer_name(input)?;
+    input.skip_whitespace();
+    if input.is_exhausted() {
+        return Ok(AtRulePrelude::LayerSingle(first));
+    }
+    let mut names = vec![first];
+    while input.try_parse(Parser::expect_comma).is_ok() {
+        names.push(parse_layer_name(input)?);
+    }
+    input.skip_whitespace();
+    if !input.is_exhausted() {
+        return Err(());
+    }
+    Ok(AtRulePrelude::LayerStmt(names))
+}
+
+fn parse_supports_condition(input: &mut Parser<'_, '_>, depth: usize) -> bool {
+    if depth >= MAX_NESTING_DEPTH {
+        return false;
+    }
+    input.skip_whitespace();
+    if input.try_parse(|p| p.expect_ident_matching("not")).is_ok() {
+        let val = parse_supports_in_parens(input, depth + 1);
+        input.skip_whitespace();
+        if !input.is_exhausted() {
+            return false;
+        }
+        return val.is_some_and(|b| !b);
+    }
+
+    let Some(mut acc) = parse_supports_in_parens(input, depth + 1) else {
+        return false;
+    };
+    let mut op_kind: Option<bool> = None; // Some(true) = and, Some(false) = or
+    loop {
+        input.skip_whitespace();
+        if input.is_exhausted() {
+            break;
+        }
+        let is_and = if input.try_parse(|p| p.expect_ident_matching("and")).is_ok() {
+            true
+        } else if input.try_parse(|p| p.expect_ident_matching("or")).is_ok() {
+            false
+        } else {
+            return false;
+        };
+        if let Some(prev) = op_kind
+            && prev != is_and
+        {
+            // Mixing `and` and `or` without parentheses is invalid per CSS Conditional 3.
+            return false;
+        }
+        op_kind = Some(is_and);
+        let Some(rhs) = parse_supports_in_parens(input, depth + 1) else {
+            return false;
+        };
+        acc = if is_and { acc && rhs } else { acc || rhs };
+    }
+    acc
+}
+
+fn parse_supports_in_parens(input: &mut Parser<'_, '_>, depth: usize) -> Option<bool> {
+    if depth >= MAX_NESTING_DEPTH {
+        return None;
+    }
+    input.skip_whitespace();
+    let token = input.next().ok()?.clone();
+    match token {
+        Token::ParenthesisBlock => input
+            .parse_nested_block(|nested| {
+                nested.skip_whitespace();
+                // Try parenthesized condition (`not ...`, nested `(...)`, etc.) first.
+                let state = nested.state();
+                let starts_with_cond = matches!(nested.next(), Ok(Token::ParenthesisBlock)) || {
+                    nested.reset(&state);
+                    nested.try_parse(|p| p.expect_ident_matching("not")).is_ok()
+                };
+                nested.reset(&state);
+                let result = if starts_with_cond {
+                    parse_supports_condition(nested, depth + 1)
+                } else {
+                    supports_declaration(nested)
+                };
+                // `cssparser::parse_nested_block` treats unconsumed tokens as an error,
+                // so drain the block so failed declarations evaluate to `Some(false)`.
+                while nested.next().is_ok() {}
+                Ok::<bool, ParseError<'_, ()>>(result)
+            })
+            .ok(),
+        _ => None,
+    }
+}
+
+fn supports_declaration(input: &mut Parser<'_, '_>) -> bool {
+    input.skip_whitespace();
+    let Ok(prop_name) = input.expect_ident_cloned() else {
+        return false;
+    };
+    if input.expect_colon().is_err() {
+        return false;
+    }
+    input.skip_whitespace();
+    if input.is_exhausted() {
+        return false;
+    }
+    if prop_name.starts_with("--") {
+        while input.next().is_ok() {}
+        return true;
+    }
+    let lower = prop_name.to_ascii_lowercase();
+    if parser_contains_var(input) {
+        while input.next().is_ok() {}
+        return is_supported_property_name(&lower);
+    }
+    let ok = parse_property(&lower, input).is_ok();
+    input.skip_whitespace();
+    ok && input.is_exhausted()
+}
+
+fn parse_top_level_rules(
+    parser: &mut Parser<'_, '_>,
+    sheet: &mut Stylesheet,
+    layer_prefix: Option<&str>,
+    depth: usize,
+) {
+    if depth >= MAX_NESTING_DEPTH {
+        return;
+    }
+    let mut rule_parser = TopLevelRuleParser {
+        layer_prefix,
+        layers: &mut sheet.layers,
+        next_anon_layer: &mut sheet.next_anon_layer,
+        depth,
+    };
     let iter = StyleSheetParser::new(parser, &mut rule_parser);
     for parsed in iter.flatten() {
         match parsed {
-            TopLevelRule::Style(rule) => sheet.rules.push(rule),
+            TopLevelRule::Empty => {}
+            TopLevelRule::StyleRules(rules) => sheet.rules.extend(rules),
             TopLevelRule::Page(page) => sheet.page_rules.push(page),
             TopLevelRule::FontFace(ff) => {
                 if !ff.family.is_empty() && !ff.sources.is_empty() {
                     sheet.font_faces.push(ff);
                 }
             }
-            TopLevelRule::Media(nested) => {
+            TopLevelRule::NestedSheet(nested) => {
                 sheet.rules.extend(nested.rules);
                 sheet.page_rules.extend(nested.page_rules);
                 sheet.font_faces.extend(nested.font_faces);
@@ -380,22 +611,32 @@ fn parse_top_level_rules(parser: &mut Parser<'_, '_>, sheet: &mut Stylesheet) {
 }
 
 enum TopLevelRule {
-    Style(StyleRule),
+    Empty,
+    StyleRules(Vec<StyleRule>),
     Page(PageRule),
     FontFace(FontFaceRule),
-    Media(Stylesheet),
+    NestedSheet(Stylesheet),
 }
 
 enum AtRulePrelude {
     Page(Vec<PageSelector>),
     FontFace,
     Media { matches_print: bool },
+    Supports { matches: bool },
+    LayerStmt(Vec<String>),
+    LayerSingle(String),
+    LayerBlockAnon,
 }
 
-struct TopLevelRuleParser;
+struct TopLevelRuleParser<'a> {
+    layer_prefix: Option<&'a str>,
+    layers: &'a mut Vec<String>,
+    next_anon_layer: &'a mut usize,
+    depth: usize,
+}
 
-impl<'i> QualifiedRuleParser<'i> for TopLevelRuleParser {
-    type Prelude = Vec<Selector>;
+impl<'i> QualifiedRuleParser<'i> for TopLevelRuleParser<'_> {
+    type Prelude = (Vec<Selector>, String);
     type QualifiedRule = TopLevelRule;
     type Error = ();
 
@@ -403,24 +644,34 @@ impl<'i> QualifiedRuleParser<'i> for TopLevelRuleParser {
         &mut self,
         input: &mut Parser<'i, 't>,
     ) -> Result<Self::Prelude, ParseError<'i, Self::Error>> {
-        parse_selector_list(input).map_err(|_| input.new_custom_error(()))
+        let start = input.position();
+        let selectors = parse_selector_list(input).map_err(|_| input.new_custom_error(()))?;
+        let raw = input.slice_from(start).trim().to_string();
+        Ok((selectors, raw))
     }
 
     fn parse_block<'t>(
         &mut self,
-        prelude: Self::Prelude,
+        (selectors, raw): Self::Prelude,
         _start: &ParserState,
         input: &mut Parser<'i, 't>,
     ) -> Result<Self::QualifiedRule, ParseError<'i, Self::Error>> {
-        let declarations = parse_declaration_block(input);
-        Ok(TopLevelRule::Style(StyleRule {
-            selectors: prelude,
-            declarations,
-        }))
+        let mut rules = Vec::new();
+        parse_style_body(
+            input,
+            &selectors,
+            &raw,
+            self.layer_prefix,
+            self.layers,
+            self.next_anon_layer,
+            self.depth,
+            &mut rules,
+        );
+        Ok(TopLevelRule::StyleRules(rules))
     }
 }
 
-impl<'i> AtRuleParser<'i> for TopLevelRuleParser {
+impl<'i> AtRuleParser<'i> for TopLevelRuleParser<'_> {
     type Prelude = AtRulePrelude;
     type AtRule = TopLevelRule;
     type Error = ();
@@ -442,11 +693,38 @@ impl<'i> AtRuleParser<'i> for TopLevelRuleParser {
         } else if name.eq_ignore_ascii_case("media") {
             let matches_print = parse_media_matches_print(input);
             Ok(AtRulePrelude::Media { matches_print })
+        } else if name.eq_ignore_ascii_case("supports") {
+            let matches = parse_supports_condition(input, self.depth);
+            while input.next().is_ok() {}
+            Ok(AtRulePrelude::Supports { matches })
+        } else if name.eq_ignore_ascii_case("layer") {
+            parse_layer_prelude(input).map_err(|()| input.new_custom_error(()))
         } else {
             Err(input.new_error(BasicParseErrorKind::AtRuleInvalid(name)))
         }
     }
 
+    fn rule_without_block(
+        &mut self,
+        prelude: Self::Prelude,
+        _start: &ParserState,
+    ) -> Result<Self::AtRule, ()> {
+        match prelude {
+            AtRulePrelude::LayerStmt(names) => {
+                for name in names {
+                    let _ = register_layer(self.layers, self.layer_prefix, &name);
+                }
+                Ok(TopLevelRule::Empty)
+            }
+            AtRulePrelude::LayerSingle(name) => {
+                let _ = register_layer(self.layers, self.layer_prefix, &name);
+                Ok(TopLevelRule::Empty)
+            }
+            _ => Err(()),
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
     fn parse_block<'t>(
         &mut self,
         prelude: Self::Prelude,
@@ -457,23 +735,62 @@ impl<'i> AtRuleParser<'i> for TopLevelRuleParser {
             AtRulePrelude::Page(selectors) => {
                 let mut page_rule = PageRule {
                     selectors,
+                    layer: self.layer_prefix.map(ToString::to_string),
                     ..PageRule::default()
                 };
                 let mut decl_parser = PageBodyParser;
                 let iter = RuleBodyParser::new(input, &mut decl_parser);
                 for item in iter.flatten() {
+                    let shadow_var = |decls: &mut Vec<Declaration>, names: &[&str]| {
+                        decls.retain(|d| {
+                            !matches!(&d.property, Property::DeferredVar { name, .. } if names.contains(&name.as_str()))
+                        });
+                    };
                     match item {
-                        PageDescriptor::Size(size) => page_rule.size = Some(size),
+                        PageDescriptor::Size(size) => {
+                            shadow_var(&mut page_rule.declarations, &["size"]);
+                            page_rule.size = Some(size);
+                        }
                         PageDescriptor::Margin(box_len) => {
+                            shadow_var(
+                                &mut page_rule.declarations,
+                                &[
+                                    "margin",
+                                    "margin-top",
+                                    "margin-right",
+                                    "margin-bottom",
+                                    "margin-left",
+                                ],
+                            );
                             page_rule.margin_top = Some(box_len.top);
                             page_rule.margin_right = Some(box_len.right);
                             page_rule.margin_bottom = Some(box_len.bottom);
                             page_rule.margin_left = Some(box_len.left);
                         }
-                        PageDescriptor::MarginTop(v) => page_rule.margin_top = Some(v),
-                        PageDescriptor::MarginRight(v) => page_rule.margin_right = Some(v),
-                        PageDescriptor::MarginBottom(v) => page_rule.margin_bottom = Some(v),
-                        PageDescriptor::MarginLeft(v) => page_rule.margin_left = Some(v),
+                        PageDescriptor::MarginTop(v) => {
+                            shadow_var(&mut page_rule.declarations, &["margin-top"]);
+                            page_rule.margin_top = Some(v);
+                        }
+                        PageDescriptor::MarginRight(v) => {
+                            shadow_var(&mut page_rule.declarations, &["margin-right"]);
+                            page_rule.margin_right = Some(v);
+                        }
+                        PageDescriptor::MarginBottom(v) => {
+                            shadow_var(&mut page_rule.declarations, &["margin-bottom"]);
+                            page_rule.margin_bottom = Some(v);
+                        }
+                        PageDescriptor::MarginLeft(v) => {
+                            shadow_var(&mut page_rule.declarations, &["margin-left"]);
+                            page_rule.margin_left = Some(v);
+                        }
+                        PageDescriptor::Bleed(b) => {
+                            shadow_var(&mut page_rule.declarations, &["bleed"]);
+                            page_rule.bleed = Some(b);
+                        }
+                        PageDescriptor::Marks(m) => {
+                            shadow_var(&mut page_rule.declarations, &["marks"]);
+                            page_rule.marks = Some(m);
+                        }
                         PageDescriptor::StyleDecl(decl) => page_rule.declarations.push(decl),
                         PageDescriptor::MarginBox(mbox) => page_rule.margin_boxes.push(mbox),
                         PageDescriptor::FootnoteArea(decls) => {
@@ -501,11 +818,472 @@ impl<'i> AtRuleParser<'i> for TopLevelRuleParser {
             AtRulePrelude::Media { matches_print } => {
                 let mut nested = Stylesheet::default();
                 if matches_print {
-                    parse_top_level_rules(input, &mut nested);
+                    let mut tmp = Stylesheet {
+                        layers: std::mem::take(self.layers),
+                        next_anon_layer: *self.next_anon_layer,
+                        ..Stylesheet::default()
+                    };
+                    parse_top_level_rules(input, &mut tmp, self.layer_prefix, self.depth + 1);
+                    *self.layers = tmp.layers;
+                    *self.next_anon_layer = tmp.next_anon_layer;
+                    nested.rules = tmp.rules;
+                    nested.page_rules = tmp.page_rules;
+                    nested.font_faces = tmp.font_faces;
                 }
-                Ok(TopLevelRule::Media(nested))
+                Ok(TopLevelRule::NestedSheet(nested))
+            }
+            AtRulePrelude::Supports { matches } => {
+                let mut nested = Stylesheet::default();
+                if matches {
+                    let mut tmp = Stylesheet {
+                        layers: std::mem::take(self.layers),
+                        next_anon_layer: *self.next_anon_layer,
+                        ..Stylesheet::default()
+                    };
+                    parse_top_level_rules(input, &mut tmp, self.layer_prefix, self.depth + 1);
+                    *self.layers = tmp.layers;
+                    *self.next_anon_layer = tmp.next_anon_layer;
+                    nested.rules = tmp.rules;
+                    nested.page_rules = tmp.page_rules;
+                    nested.font_faces = tmp.font_faces;
+                }
+                Ok(TopLevelRule::NestedSheet(nested))
+            }
+            AtRulePrelude::LayerSingle(name) => {
+                let full_layer = register_layer(self.layers, self.layer_prefix, &name);
+                let mut tmp = Stylesheet {
+                    layers: std::mem::take(self.layers),
+                    next_anon_layer: *self.next_anon_layer,
+                    ..Stylesheet::default()
+                };
+                parse_top_level_rules(input, &mut tmp, Some(&full_layer), self.depth + 1);
+                *self.layers = tmp.layers;
+                *self.next_anon_layer = tmp.next_anon_layer;
+                Ok(TopLevelRule::NestedSheet(Stylesheet {
+                    rules: tmp.rules,
+                    page_rules: tmp.page_rules,
+                    font_faces: tmp.font_faces,
+                    layers: Vec::new(),
+                    next_anon_layer: 0,
+                }))
+            }
+            AtRulePrelude::LayerBlockAnon => {
+                let full_layer =
+                    alloc_anon_layer(self.layers, self.next_anon_layer, self.layer_prefix);
+                let mut tmp = Stylesheet {
+                    layers: std::mem::take(self.layers),
+                    next_anon_layer: *self.next_anon_layer,
+                    ..Stylesheet::default()
+                };
+                parse_top_level_rules(input, &mut tmp, Some(&full_layer), self.depth + 1);
+                *self.layers = tmp.layers;
+                *self.next_anon_layer = tmp.next_anon_layer;
+                Ok(TopLevelRule::NestedSheet(Stylesheet {
+                    rules: tmp.rules,
+                    page_rules: tmp.page_rules,
+                    font_faces: tmp.font_faces,
+                    layers: Vec::new(),
+                    next_anon_layer: 0,
+                }))
+            }
+            AtRulePrelude::LayerStmt(_) => Err(input.new_custom_error(())),
+        }
+    }
+}
+
+/// Builds the CSS Nesting `&` replacement reference for a parent rule.
+///
+/// Always wraps in `:is(...)` per CSS Nesting Level 1 so single-tag parents
+/// never glue into invalid compounds (e.g. `div { .active& {} }` -> `.active:is(div)`).
+fn build_parent_ref(parent_selectors: &[Selector], parent_raw: &str) -> String {
+    let trimmed = parent_raw.trim();
+    if parent_selectors.iter().any(|s| s.pseudo_element.is_some()) {
+        // Per CSS Nesting, `&` does not match pseudo-elements.
+        let parts = split_top_level_selectors(trimmed);
+        let kept: Vec<&str> = parts
+            .into_iter()
+            .zip(parent_selectors.iter())
+            .filter_map(|(raw, sel)| sel.pseudo_element.is_none().then_some(raw))
+            .collect();
+        format!(":is({})", kept.join(", "))
+    } else {
+        format!(":is({trimmed})")
+    }
+}
+
+fn split_top_level_selectors(raw: &str) -> Vec<&str> {
+    let mut input = ParserInput::new(raw);
+    let mut parser = Parser::new(&mut input);
+    let mut items = Vec::new();
+    loop {
+        parser.skip_whitespace();
+        if parser.is_exhausted() {
+            break;
+        }
+        let start = parser.position();
+        let mut comma_end = None;
+        while let Ok(tok) = parser.next() {
+            if matches!(tok, Token::Comma) {
+                comma_end = Some(parser.position());
+                break;
             }
         }
+        let end = comma_end.unwrap_or_else(|| parser.position());
+        let slice = parser.slice(start..end).trim_end_matches(',').trim();
+        if !slice.is_empty() {
+            items.push(slice);
+        }
+    }
+    items
+}
+
+fn substitute_nesting_selector(
+    raw: &str,
+    parent_ref: &str,
+    depth: usize,
+) -> Option<(String, bool)> {
+    if depth >= MAX_NESTING_DEPTH {
+        return None;
+    }
+    let mut input = ParserInput::new(raw);
+    let mut parser = Parser::new(&mut input);
+    let mut out = String::with_capacity(raw.len());
+    let mut had_ampersand = false;
+    let mut copied_until = parser.position();
+
+    loop {
+        let before = parser.position();
+        let Ok(token) = parser.next_including_whitespace_and_comments().cloned() else {
+            break;
+        };
+        match token {
+            Token::Delim('&') => {
+                out.push_str(parser.slice(copied_until..before));
+                out.push_str(parent_ref);
+                copied_until = parser.position();
+                had_ampersand = true;
+            }
+            Token::Function(_) => {
+                let after_open = parser.position();
+                let open_str = parser.slice(before..after_open).to_string();
+                let inner_raw = parser
+                    .parse_nested_block(|nested| {
+                        let inner_start = nested.position();
+                        while nested.next_including_whitespace_and_comments().is_ok() {}
+                        Ok::<_, ParseError<'_, ()>>(nested.slice_from(inner_start).to_string())
+                    })
+                    .unwrap_or_default();
+                let (sub, nested_had) =
+                    substitute_nesting_selector(&inner_raw, parent_ref, depth + 1)?;
+                if nested_had {
+                    out.push_str(parser.slice(copied_until..before));
+                    out.push_str(&open_str);
+                    out.push_str(&sub);
+                    out.push(')');
+                    copied_until = parser.position();
+                    had_ampersand = true;
+                }
+            }
+            Token::ParenthesisBlock | Token::SquareBracketBlock => {
+                let (open_ch, close_ch) = match token {
+                    Token::ParenthesisBlock => ("(", ")"),
+                    Token::SquareBracketBlock => ("[", "]"),
+                    _ => unreachable!(),
+                };
+                let inner_raw = parser
+                    .parse_nested_block(|nested| {
+                        let inner_start = nested.position();
+                        while nested.next_including_whitespace_and_comments().is_ok() {}
+                        Ok::<_, ParseError<'_, ()>>(nested.slice_from(inner_start).to_string())
+                    })
+                    .unwrap_or_default();
+                let (sub, nested_had) =
+                    substitute_nesting_selector(&inner_raw, parent_ref, depth + 1)?;
+                if nested_had {
+                    out.push_str(parser.slice(copied_until..before));
+                    out.push_str(open_ch);
+                    out.push_str(&sub);
+                    out.push_str(close_ch);
+                    copied_until = parser.position();
+                    had_ampersand = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    out.push_str(parser.slice_from(copied_until));
+    Some((out, had_ampersand))
+}
+
+fn resolve_nested_selector_list(
+    raw_child_list: &str,
+    parent_selectors: &[Selector],
+    parent_raw: &str,
+) -> Option<(Vec<Selector>, String)> {
+    let parent_ref = build_parent_ref(parent_selectors, parent_raw);
+    let parts = split_top_level_selectors(raw_child_list);
+    if parts.is_empty() {
+        return None;
+    }
+    let mut resolved_parts = Vec::with_capacity(parts.len());
+    let mut selectors = Vec::with_capacity(parts.len());
+    for part in parts {
+        let (substituted, had_amp) = substitute_nesting_selector(part, &parent_ref, 0)?;
+        let full = if had_amp {
+            substituted
+        } else {
+            format!("{parent_ref} {part}")
+        };
+        let parsed = {
+            let mut p_in = ParserInput::new(&full);
+            let mut p = Parser::new(&mut p_in);
+            let parsed = parse_selector_list(&mut p).ok()?;
+            p.skip_whitespace();
+            if !p.is_exhausted() {
+                return None;
+            }
+            parsed
+        };
+        selectors.extend(parsed);
+        resolved_parts.push(full);
+    }
+    Some((selectors, resolved_parts.join(", ")))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parse_style_body(
+    input: &mut Parser<'_, '_>,
+    parent_selectors: &[Selector],
+    parent_raw: &str,
+    layer_prefix: Option<&str>,
+    layers: &mut Vec<String>,
+    next_anon_layer: &mut usize,
+    depth: usize,
+    out: &mut Vec<StyleRule>,
+) {
+    if depth >= MAX_NESTING_DEPTH {
+        return;
+    }
+    let mut current_decls = Vec::new();
+    let mut saw_nested = false;
+    let mut body_parser = StyleBodyParser {
+        parent_selectors,
+        parent_raw,
+        layer_prefix,
+        layers,
+        next_anon_layer,
+        depth,
+    };
+    let iter = RuleBodyParser::new(input, &mut body_parser);
+    for item in iter.flatten() {
+        match item {
+            StyleBodyItem::Empty => {}
+            StyleBodyItem::Decl(decl) => current_decls.push(decl),
+            StyleBodyItem::NestedRules(nested_rules) => {
+                saw_nested = true;
+                if !current_decls.is_empty() {
+                    out.push(StyleRule {
+                        selectors: parent_selectors.to_vec(),
+                        declarations: std::mem::take(&mut current_decls),
+                        layer: layer_prefix.map(ToString::to_string),
+                    });
+                }
+                out.extend(nested_rules);
+            }
+        }
+    }
+    if !current_decls.is_empty() || !saw_nested {
+        out.push(StyleRule {
+            selectors: parent_selectors.to_vec(),
+            declarations: current_decls,
+            layer: layer_prefix.map(ToString::to_string),
+        });
+    }
+}
+
+enum StyleBodyItem {
+    Empty,
+    Decl(Declaration),
+    NestedRules(Vec<StyleRule>),
+}
+
+enum NestedAtPrelude {
+    Media { matches_print: bool },
+    Supports { matches: bool },
+    LayerStmt(Vec<String>),
+    LayerSingle(String),
+    LayerBlockAnon,
+}
+
+struct StyleBodyParser<'a> {
+    parent_selectors: &'a [Selector],
+    parent_raw: &'a str,
+    layer_prefix: Option<&'a str>,
+    layers: &'a mut Vec<String>,
+    next_anon_layer: &'a mut usize,
+    depth: usize,
+}
+
+impl<'i> DeclarationParser<'i> for StyleBodyParser<'_> {
+    type Declaration = StyleBodyItem;
+    type Error = ();
+
+    fn parse_value<'t>(
+        &mut self,
+        name: CowRcStr<'i>,
+        input: &mut Parser<'i, 't>,
+        declaration_start: &ParserState,
+    ) -> Result<Self::Declaration, ParseError<'i, Self::Error>> {
+        StyleDeclarationParser
+            .parse_value(name, input, declaration_start)
+            .map(StyleBodyItem::Decl)
+    }
+}
+
+impl<'i> QualifiedRuleParser<'i> for StyleBodyParser<'_> {
+    type Prelude = String;
+    type QualifiedRule = StyleBodyItem;
+    type Error = ();
+
+    fn parse_prelude<'t>(
+        &mut self,
+        input: &mut Parser<'i, 't>,
+    ) -> Result<Self::Prelude, ParseError<'i, Self::Error>> {
+        let start = input.position();
+        while input.next_including_whitespace_and_comments().is_ok() {}
+        let raw = input.slice_from(start).trim().to_string();
+        if raw.is_empty() {
+            return Err(input.new_custom_error(()));
+        }
+        Ok(raw)
+    }
+
+    fn parse_block<'t>(
+        &mut self,
+        prelude: Self::Prelude,
+        _start: &ParserState,
+        input: &mut Parser<'i, 't>,
+    ) -> Result<Self::QualifiedRule, ParseError<'i, Self::Error>> {
+        let Some((child_selectors, child_raw)) =
+            resolve_nested_selector_list(&prelude, self.parent_selectors, self.parent_raw)
+        else {
+            return Ok(StyleBodyItem::Empty);
+        };
+        let mut nested_rules = Vec::new();
+        parse_style_body(
+            input,
+            &child_selectors,
+            &child_raw,
+            self.layer_prefix,
+            self.layers,
+            self.next_anon_layer,
+            self.depth + 1,
+            &mut nested_rules,
+        );
+        Ok(StyleBodyItem::NestedRules(nested_rules))
+    }
+}
+
+impl<'i> AtRuleParser<'i> for StyleBodyParser<'_> {
+    type Prelude = NestedAtPrelude;
+    type AtRule = StyleBodyItem;
+    type Error = ();
+
+    fn parse_prelude<'t>(
+        &mut self,
+        name: CowRcStr<'i>,
+        input: &mut Parser<'i, 't>,
+    ) -> Result<Self::Prelude, ParseError<'i, Self::Error>> {
+        if name.eq_ignore_ascii_case("media") {
+            let matches_print = parse_media_matches_print(input);
+            Ok(NestedAtPrelude::Media { matches_print })
+        } else if name.eq_ignore_ascii_case("supports") {
+            let matches = parse_supports_condition(input, self.depth);
+            while input.next().is_ok() {}
+            Ok(NestedAtPrelude::Supports { matches })
+        } else if name.eq_ignore_ascii_case("layer") {
+            match parse_layer_prelude(input).map_err(|()| input.new_custom_error(()))? {
+                AtRulePrelude::LayerStmt(names) => Ok(NestedAtPrelude::LayerStmt(names)),
+                AtRulePrelude::LayerSingle(n) => Ok(NestedAtPrelude::LayerSingle(n)),
+                AtRulePrelude::LayerBlockAnon => Ok(NestedAtPrelude::LayerBlockAnon),
+                _ => Err(input.new_custom_error(())),
+            }
+        } else {
+            Err(input.new_error(BasicParseErrorKind::AtRuleInvalid(name)))
+        }
+    }
+
+    fn rule_without_block(
+        &mut self,
+        prelude: Self::Prelude,
+        _start: &ParserState,
+    ) -> Result<Self::AtRule, ()> {
+        match prelude {
+            NestedAtPrelude::LayerStmt(names) => {
+                for n in names {
+                    let _ = register_layer(self.layers, self.layer_prefix, &n);
+                }
+                Ok(StyleBodyItem::Empty)
+            }
+            NestedAtPrelude::LayerSingle(n) => {
+                let _ = register_layer(self.layers, self.layer_prefix, &n);
+                Ok(StyleBodyItem::Empty)
+            }
+            _ => Err(()),
+        }
+    }
+
+    fn parse_block<'t>(
+        &mut self,
+        prelude: Self::Prelude,
+        _start: &ParserState,
+        input: &mut Parser<'i, 't>,
+    ) -> Result<Self::AtRule, ParseError<'i, Self::Error>> {
+        let (active, next_layer) = match prelude {
+            NestedAtPrelude::Media { matches_print } => {
+                (matches_print, self.layer_prefix.map(ToString::to_string))
+            }
+            NestedAtPrelude::Supports { matches } => {
+                (matches, self.layer_prefix.map(ToString::to_string))
+            }
+            NestedAtPrelude::LayerSingle(n) => (
+                true,
+                Some(register_layer(self.layers, self.layer_prefix, &n)),
+            ),
+            NestedAtPrelude::LayerBlockAnon => (
+                true,
+                Some(alloc_anon_layer(
+                    self.layers,
+                    self.next_anon_layer,
+                    self.layer_prefix,
+                )),
+            ),
+            NestedAtPrelude::LayerStmt(_) => return Err(input.new_custom_error(())),
+        };
+        let mut nested_rules = Vec::new();
+        if active {
+            parse_style_body(
+                input,
+                self.parent_selectors,
+                self.parent_raw,
+                next_layer.as_deref(),
+                self.layers,
+                self.next_anon_layer,
+                self.depth + 1,
+                &mut nested_rules,
+            );
+        }
+        Ok(StyleBodyItem::NestedRules(nested_rules))
+    }
+}
+
+impl RuleBodyItemParser<'_, StyleBodyItem, ()> for StyleBodyParser<'_> {
+    fn parse_declarations(&self) -> bool {
+        true
+    }
+
+    fn parse_qualified(&self) -> bool {
+        true
     }
 }
 
@@ -615,6 +1393,11 @@ impl<'i> AtRuleParser<'i> for ImportScanParser {
             while input.next().is_ok() {}
             return Ok(None);
         }
+        if name.eq_ignore_ascii_case("layer") {
+            // Only statement `@layer a, b;` (without block) may precede `@import`.
+            while input.next().is_ok() {}
+            return Ok(None);
+        }
         if !name.eq_ignore_ascii_case("import") {
             return Err(input.new_custom_error(()));
         }
@@ -685,6 +1468,8 @@ enum PageDescriptor {
     MarginRight(Length),
     MarginBottom(Length),
     MarginLeft(Length),
+    Bleed(RawPageBleed),
+    Marks(PageMarks),
     StyleDecl(Declaration),
     MarginBox(MarginBoxRule),
     FootnoteArea(Vec<Declaration>),
@@ -748,6 +1533,10 @@ impl<'i> DeclarationParser<'i> for PageBodyParser {
             )
         } else if name.eq_ignore_ascii_case("margin-left") {
             PageDescriptor::MarginLeft(parse_length(input).map_err(|_| input.new_custom_error(()))?)
+        } else if name.eq_ignore_ascii_case("bleed") {
+            PageDescriptor::Bleed(parse_page_bleed(input).map_err(|_| input.new_custom_error(()))?)
+        } else if name.eq_ignore_ascii_case("marks") {
+            PageDescriptor::Marks(parse_page_marks(input).map_err(|_| input.new_custom_error(()))?)
         } else {
             let property = parse_property(&name, input).map_err(|_| input.new_custom_error(()))?;
             let important = input.try_parse(parse_important).is_ok();
@@ -1269,8 +2058,219 @@ pub(crate) fn parse_property(
         "break-inside" | "page-break-inside" => parse_break_rule(input).map(Property::BreakInside),
         "orphans" => parse_positive_u16(input).map(Property::Orphans),
         "widows" => parse_positive_u16(input).map(Property::Widows),
+        "column-count" => parse_column_count(input).map(Property::ColumnCount),
+        "column-width" => parse_column_width(input).map(Property::ColumnWidth),
+        "columns" => parse_columns_shorthand(input).map(Property::Columns),
+        "column-rule" => parse_border_shorthand(input).map(Property::ColumnRule),
+        "column-rule-width" => parse_border_width(input).map(Property::ColumnRuleWidth),
+        "column-rule-style" => parse_border_style(input).map(Property::ColumnRuleStyle),
+        "column-rule-color" => parse_color(input).map(Property::ColumnRuleColor),
+        "column-span" => parse_column_span(input).map(Property::ColumnSpan),
+        "column-fill" => parse_column_fill(input).map(Property::ColumnFill),
+        "hyphens" => parse_hyphens(input).map(Property::Hyphens),
+        "font-feature-settings" => {
+            parse_font_feature_settings(input).map(Property::FontFeatureSettings)
+        }
+        "font-variant-numeric" => {
+            parse_font_variant_numeric(input).map(Property::FontVariantNumeric)
+        }
+        "word-spacing" => parse_word_spacing(input).map(Property::WordSpacing),
+        "box-decoration-break" => {
+            parse_box_decoration_break(input).map(Property::BoxDecorationBreak)
+        }
+        "text-overflow" => parse_text_overflow(input).map(Property::TextOverflow),
+        "outline" => parse_border_shorthand(input).map(Property::Outline),
+        "outline-width" => parse_border_width(input).map(Property::OutlineWidth),
+        "outline-style" => parse_border_style(input).map(Property::OutlineStyle),
+        "outline-color" => parse_color(input).map(Property::OutlineColor),
+        "outline-offset" => parse_length(input).map(Property::OutlineOffset),
+        "clip-path" => parse_clip_path(input).map(Property::ClipPath),
         _ => Err(crate::CssParseError),
     }
+}
+
+/// Returns `true` if `lower_name` is a CSS property supported by Charta (used for `@supports (prop: var(--x))`).
+#[allow(clippy::too_many_lines)]
+fn is_supported_property_name(lower_name: &str) -> bool {
+    matches!(
+        lower_name,
+        "display"
+            | "box-sizing"
+            | "width"
+            | "height"
+            | "min-width"
+            | "max-width"
+            | "min-height"
+            | "max-height"
+            | "aspect-ratio"
+            | "color"
+            | "background"
+            | "background-color"
+            | "background-image"
+            | "background-size"
+            | "background-position"
+            | "background-repeat"
+            | "box-shadow"
+            | "opacity"
+            | "visibility"
+            | "overflow"
+            | "overflow-x"
+            | "overflow-y"
+            | "transform"
+            | "transform-origin"
+            | "font-family"
+            | "font-size"
+            | "font-weight"
+            | "font-style"
+            | "line-height"
+            | "letter-spacing"
+            | "direction"
+            | "unicode-bidi"
+            | "text-align"
+            | "text-transform"
+            | "text-decoration"
+            | "text-decoration-line"
+            | "text-decoration-style"
+            | "text-decoration-color"
+            | "text-decoration-thickness"
+            | "white-space"
+            | "overflow-wrap"
+            | "word-wrap"
+            | "word-break"
+            | "text-indent"
+            | "list-style"
+            | "list-style-type"
+            | "list-style-position"
+            | "list-style-image"
+            | "vertical-align"
+            | "margin"
+            | "margin-top"
+            | "margin-right"
+            | "margin-bottom"
+            | "margin-left"
+            | "margin-inline-start"
+            | "margin-inline-end"
+            | "margin-block-start"
+            | "margin-block-end"
+            | "padding"
+            | "padding-top"
+            | "padding-right"
+            | "padding-bottom"
+            | "padding-left"
+            | "padding-inline-start"
+            | "padding-inline-end"
+            | "padding-block-start"
+            | "padding-block-end"
+            | "border"
+            | "border-top"
+            | "border-right"
+            | "border-bottom"
+            | "border-left"
+            | "border-inline-start"
+            | "border-inline-end"
+            | "border-width"
+            | "border-top-width"
+            | "border-right-width"
+            | "border-bottom-width"
+            | "border-left-width"
+            | "border-style"
+            | "border-top-style"
+            | "border-right-style"
+            | "border-bottom-style"
+            | "border-left-style"
+            | "border-color"
+            | "border-top-color"
+            | "border-right-color"
+            | "border-bottom-color"
+            | "border-left-color"
+            | "border-radius"
+            | "border-top-left-radius"
+            | "border-top-right-radius"
+            | "border-bottom-right-radius"
+            | "border-bottom-left-radius"
+            | "border-collapse"
+            | "border-spacing"
+            | "table-layout"
+            | "caption-side"
+            | "flex-direction"
+            | "flex-wrap"
+            | "flex-flow"
+            | "flex-grow"
+            | "flex-shrink"
+            | "flex-basis"
+            | "flex"
+            | "justify-content"
+            | "align-items"
+            | "align-self"
+            | "align-content"
+            | "justify-items"
+            | "justify-self"
+            | "gap"
+            | "grid-gap"
+            | "row-gap"
+            | "grid-row-gap"
+            | "column-gap"
+            | "grid-column-gap"
+            | "order"
+            | "grid-template-columns"
+            | "grid-template-rows"
+            | "grid-auto-columns"
+            | "grid-auto-rows"
+            | "grid-auto-flow"
+            | "grid-column"
+            | "grid-column-start"
+            | "grid-column-end"
+            | "grid-row"
+            | "grid-row-start"
+            | "grid-row-end"
+            | "object-fit"
+            | "page"
+            | "position"
+            | "top"
+            | "right"
+            | "bottom"
+            | "left"
+            | "inset"
+            | "z-index"
+            | "float"
+            | "clear"
+            | "string-set"
+            | "content"
+            | "bookmark-level"
+            | "bookmark-label"
+            | "bookmark-state"
+            | "counter-reset"
+            | "counter-increment"
+            | "break-before"
+            | "page-break-before"
+            | "break-after"
+            | "page-break-after"
+            | "break-inside"
+            | "page-break-inside"
+            | "orphans"
+            | "widows"
+            | "column-count"
+            | "column-width"
+            | "columns"
+            | "column-rule"
+            | "column-rule-width"
+            | "column-rule-style"
+            | "column-rule-color"
+            | "column-span"
+            | "column-fill"
+            | "hyphens"
+            | "font-feature-settings"
+            | "font-variant-numeric"
+            | "word-spacing"
+            | "box-decoration-break"
+            | "text-overflow"
+            | "outline"
+            | "outline-width"
+            | "outline-style"
+            | "outline-color"
+            | "outline-offset"
+            | "clip-path"
+    )
 }
 
 #[cfg(test)]
@@ -1406,5 +2406,205 @@ mod tests {
         assert_eq!(f1.family, "PrintMono");
         assert_eq!(f1.weight, Some((700, 700)));
         assert_eq!(f1.sources.len(), 1);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn parses_layers_supports_nesting_and_prepress_page_descriptors() {
+        let css = r#"
+            @layer reset, base, theme;
+            @layer base.forms {
+                input { color: black; }
+            }
+            @layer {
+                p { margin: 0; }
+            }
+            @supports (display: grid) and (not (bogus-prop: 1px)) {
+                .ok { display: grid; }
+            }
+            @supports not (bogus-prop: 1px) {
+                .not-ok { color: #000; }
+            }
+            @supports (bogus-prop: 1px) or (color: device-cmyk(0 1 1 0)) {
+                .cmyk-ok { color: device-cmyk(0 1 1 0); }
+            }
+            @supports (display: bogus) or (columns: 2 100pt) {
+                .fallback { columns: 2 100pt; }
+            }
+            @supports (display: grid) and (display: flex) or (display: block) {
+                .mixed-invalid { color: red; }
+            }
+            @supports (color: var(--brand)) {
+                .var-ok { color: #112233; }
+            }
+            @supports (not-real: var(--brand)) {
+                .var-bad { color: red; }
+            }
+            @page {
+                size: A4;
+                bleed: 3mm;
+                marks: crop cross;
+            }
+            .card {
+                color: #111;
+                & .title { font-weight: bold; }
+                &.active { color: #00f; }
+                > p { margin: 4pt; }
+                span:first-child { letter-spacing: 0.5pt; }
+                span[data-x="&"] { opacity: 0.5; }
+                &:not(.disabled) { opacity: 1; }
+                @media print {
+                    padding: 8pt;
+                    .note { font-size: 9pt; }
+                }
+                @supports (text-overflow: ellipsis) {
+                    text-overflow: ellipsis;
+                }
+                margin-top: 2pt;
+            }
+        "#;
+        let sheet = parse_stylesheet(css);
+        assert!(sheet.layers.contains(&String::from("reset")));
+        assert!(sheet.layers.contains(&String::from("base")));
+        assert!(sheet.layers.contains(&String::from("theme")));
+        assert!(sheet.layers.contains(&String::from("base.forms")));
+        assert!(sheet.layers.iter().any(|l| l.starts_with("\0anon_")));
+
+        // `@page` pre-press descriptors.
+        assert_eq!(sheet.page_rules.len(), 1);
+        assert_eq!(
+            sheet.page_rules[0].bleed,
+            Some(RawPageBleed::Length(Length::Mm(3.0)))
+        );
+        assert_eq!(
+            sheet.page_rules[0].marks,
+            Some(PageMarks {
+                crop: true,
+                cross: true
+            })
+        );
+
+        // `@supports` filtering.
+        let has_class = |cls: &str| {
+            sheet.rules.iter().any(|r| {
+                r.selectors.iter().any(|s| {
+                    s.first.classes.iter().any(|c| c == cls)
+                        || s.rest
+                            .iter()
+                            .any(|(_, c)| c.classes.iter().any(|x| x == cls))
+                })
+            })
+        };
+        assert!(has_class("ok"));
+        assert!(has_class("not-ok"));
+        assert!(has_class("cmyk-ok"));
+        assert!(has_class("fallback"));
+        assert!(!has_class("mixed-invalid"));
+        assert!(has_class("var-ok"));
+        assert!(!has_class("var-bad"));
+
+        // CSS nesting desugaring.
+        assert!(has_class("title"));
+        assert!(has_class("active"));
+        assert!(has_class("note"));
+        assert!(sheet.rules.iter().any(|r| {
+            r.selectors.iter().any(|s| {
+                s.rest.len() == 1
+                    && s.rest[0].1.tag.as_deref() == Some("span")
+                    && s.rest[0]
+                        .1
+                        .pseudos
+                        .contains(&crate::selector::PseudoClass::FirstChild)
+            })
+        }));
+        assert!(sheet.rules.iter().any(|r| {
+            r.selectors.iter().any(|s| {
+                s.first
+                    .pseudos
+                    .iter()
+                    .any(|p| matches!(p, crate::selector::PseudoClass::Is(_)))
+                    && s.first
+                        .pseudos
+                        .iter()
+                        .any(|p| matches!(p, crate::selector::PseudoClass::Not(_)))
+            })
+        }));
+        let active_rule = sheet
+            .rules
+            .iter()
+            .find(|r| {
+                r.selectors[0]
+                    .first
+                    .pseudos
+                    .iter()
+                    .any(|p| matches!(p, crate::selector::PseudoClass::Is(list) if list[0].first.classes.contains(&String::from("card"))))
+                    && r.selectors[0]
+                        .first
+                        .classes
+                        .contains(&String::from("active"))
+            })
+            .expect("expected :is(.card).active rule");
+        assert_eq!(active_rule.declarations.len(), 1);
+
+        // Trailing declaration after nested rules kept as separate rule in source order.
+        let last_rule = sheet.rules.last().unwrap();
+        assert_eq!(
+            last_rule.selectors[0].first.classes,
+            vec![String::from("card")]
+        );
+        assert!(matches!(
+            last_rule.declarations[0].property,
+            Property::MarginTop(_)
+        ));
+    }
+
+    #[test]
+    fn wraps_single_tag_nesting_parent_in_is_and_bounds_substitution_depth() {
+        let css = r"
+            div {
+                .active& { color: red; }
+                #hero& { color: blue; }
+                :first-child& { color: green; }
+            }
+        ";
+        let sheet = parse_stylesheet(css);
+        assert_eq!(sheet.rules.len(), 3);
+        for rule in &sheet.rules {
+            let sel = &rule.selectors[0];
+            assert!(
+                sel.first
+                    .pseudos
+                    .iter()
+                    .any(|p| matches!(p, crate::selector::PseudoClass::Is(list) if list[0].first.tag.as_deref() == Some("div"))),
+                "expected :is(div) in nested selector, got {sel:?}"
+            );
+        }
+        assert_eq!(
+            sheet.rules[0].selectors[0].first.classes,
+            vec![String::from("active")]
+        );
+        assert_eq!(
+            sheet.rules[1].selectors[0].first.id.as_deref(),
+            Some("hero")
+        );
+        assert!(
+            sheet.rules[2].selectors[0]
+                .first
+                .pseudos
+                .contains(&crate::selector::PseudoClass::FirstChild)
+        );
+
+        let deep = format!(
+            "{}&{}",
+            ":is(".repeat(MAX_NESTING_DEPTH + 4),
+            ")".repeat(MAX_NESTING_DEPTH + 4)
+        );
+        assert!(substitute_nesting_selector(&deep, ":is(div)", 0).is_none());
+    }
+
+    #[test]
+    fn supports_extract_import_after_layer_statement() {
+        let css = r#"@layer reset, base; @import "print.css" print; body { color: black; }"#;
+        assert_eq!(extract_import_urls(css), vec![String::from("print.css")]);
     }
 }
