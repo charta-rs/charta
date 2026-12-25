@@ -1,8 +1,8 @@
 //! Block formatting context (BFC), box model, margin collapsing, and
 //! fragmentation-first line-level pagination with `orphans`/`widows` and `break-*`.
 
+use crate::resources::AssetContext;
 use std::collections::HashMap;
-use std::path::Path;
 
 use charta_css::{
     BookmarkLevel, BookmarkState, BorderSide, BorderStyle, Borders, BoxDecorationBreak, BoxShadow,
@@ -344,7 +344,7 @@ pub(crate) fn build_pseudo_block(
     elem_id: NodeId,
     pseudo_style: &ComputedStyle,
     elem_tag: FragmentTag,
-    base_dir: Option<&Path>,
+    assets: AssetContext<'_>,
     counters: &mut CounterEnv,
 ) -> Option<BlockNode> {
     if !pseudo_style.counter_reset.is_empty() {
@@ -377,7 +377,7 @@ pub(crate) fn build_pseudo_block(
         counters.pop_scope();
     }
     let inline_items = inline_items?;
-    let background_layers = resolve_background_layers(pseudo_style, base_dir);
+    let background_layers = resolve_background_layers(pseudo_style, assets);
     let mut children = Vec::new();
     if !inline_items.is_empty() {
         children.push(BlockChild::Inline {
@@ -528,13 +528,13 @@ fn build_pending_bookmark(
 pub(crate) fn build_block_tree(
     doc: &Document,
     style_tree: &StyleTree,
-    base_dir: Option<&Path>,
+    assets: AssetContext<'_>,
     tag_map: &DomTagMap,
 ) -> BlockNode {
     let start = doc.body().unwrap_or_else(|| doc.root());
     let root_style = style_tree.get(start).clone();
     let root_tag = tag_map.tag_for(start);
-    let root_bg_layers = resolve_background_layers(&root_style, base_dir);
+    let root_bg_layers = resolve_background_layers(&root_style, assets);
     let root_dec =
         ActiveDecorations::default().merge_with(root_style.text_decoration, root_style.color, 1.0);
     let mut counters = CounterEnv::default();
@@ -555,7 +555,7 @@ pub(crate) fn build_block_tree(
             root_tag,
             tag_map.link_node_for(start),
             root_dec,
-            base_dir,
+            assets,
             None,
             &mut counters,
             &mut pending_inlines,
@@ -575,7 +575,7 @@ pub(crate) fn build_block_tree(
             root_style.white_space.preserves_spaces(),
             root_dec,
             1.0,
-            base_dir,
+            assets,
             None,
             tag_map,
             &mut counters,
@@ -595,7 +595,7 @@ pub(crate) fn build_block_tree(
             root_tag,
             tag_map.link_node_for(start),
             root_dec,
-            base_dir,
+            assets,
             None,
             &mut counters,
             &mut pending_inlines,
@@ -640,7 +640,7 @@ fn emit_pseudo_into_block(
     elem_tag: FragmentTag,
     link_struct_node: Option<StructNodeId>,
     parent_dec: ActiveDecorations,
-    base_dir: Option<&Path>,
+    assets: AssetContext<'_>,
     active_href: Option<&str>,
     counters: &mut CounterEnv,
     pending_inlines: &mut Vec<InlineItem>,
@@ -682,7 +682,7 @@ fn emit_pseudo_into_block(
             pending_inlines.extend(items);
         }
     } else if let Some(block) =
-        build_pseudo_block(doc, elem_id, pseudo_style, elem_tag, base_dir, counters)
+        build_pseudo_block(doc, elem_id, pseudo_style, elem_tag, assets, counters)
     {
         flush_inlines(
             pending_inlines,
@@ -705,7 +705,7 @@ fn push_running_element(
     name: &str,
     child_preserve: bool,
     active_dec: ActiveDecorations,
-    base_dir: Option<&Path>,
+    assets: AssetContext<'_>,
     active_href: Option<&str>,
     tag_map: &DomTagMap,
     counters: &mut CounterEnv,
@@ -717,7 +717,7 @@ fn push_running_element(
         node_id,
         child_preserve,
         active_dec,
-        base_dir,
+        assets,
         active_href,
         tag_map,
         counters,
@@ -737,7 +737,7 @@ fn push_footnote_call(
     node_id: NodeId,
     container_style: &ComputedStyle,
     child_preserve: bool,
-    base_dir: Option<&Path>,
+    assets: AssetContext<'_>,
     active_href: Option<&str>,
     tag_map: &DomTagMap,
     counters: &mut CounterEnv,
@@ -749,7 +749,7 @@ fn push_footnote_call(
         node_id,
         child_preserve,
         ActiveDecorations::default(),
-        base_dir,
+        assets,
         active_href,
         tag_map,
         counters,
@@ -816,15 +816,15 @@ fn push_replaced_element(
     style_tree: &StyleTree,
     node_id: NodeId,
     is_svg: bool,
-    base_dir: Option<&Path>,
+    assets: AssetContext<'_>,
     next_href: Option<&str>,
     tag_map: &DomTagMap,
     out: &mut Vec<BlockChild>,
 ) {
     let node = if is_svg {
-        build_svg_node(doc, style_tree, node_id, next_href, tag_map)
+        build_svg_node(doc, style_tree, node_id, assets, next_href, tag_map)
     } else {
-        build_img_node(doc, style_tree, node_id, base_dir, next_href, tag_map)
+        build_img_node(doc, style_tree, node_id, assets, next_href, tag_map)
     };
     if let Some(replaced) = node {
         out.push(BlockChild::Replaced(replaced));
@@ -837,7 +837,7 @@ fn push_form_control_child(
     style_tree: &StyleTree,
     node_id: NodeId,
     el: &charta_dom::ElementData,
-    base_dir: Option<&Path>,
+    assets: AssetContext<'_>,
     tag_map: &DomTagMap,
     out: &mut Vec<BlockChild>,
 ) {
@@ -847,7 +847,7 @@ fn push_form_control_child(
         node_id,
         el,
         tag_map.tag_for(node_id),
-        base_dir,
+        assets,
     ) {
         out.push(BlockChild::Block(widget));
     }
@@ -860,7 +860,7 @@ fn push_flex_grid_child(
     style_tree: &StyleTree,
     node_id: NodeId,
     child_preserve: bool,
-    base_dir: Option<&Path>,
+    assets: AssetContext<'_>,
     next_href: Option<&str>,
     tag_map: &DomTagMap,
     out: &mut Vec<BlockChild>,
@@ -870,7 +870,7 @@ fn push_flex_grid_child(
         style_tree,
         node_id,
         child_preserve,
-        base_dir,
+        assets,
         next_href,
         tag_map,
     );
@@ -884,7 +884,7 @@ fn push_table_child(
     style_tree: &StyleTree,
     node_id: NodeId,
     child_preserve: bool,
-    base_dir: Option<&Path>,
+    assets: AssetContext<'_>,
     next_href: Option<&str>,
     tag_map: &DomTagMap,
     out: &mut Vec<BlockChild>,
@@ -894,7 +894,7 @@ fn push_table_child(
         style_tree,
         node_id,
         child_preserve,
-        base_dir,
+        assets,
         next_href,
         tag_map,
     );
@@ -909,7 +909,7 @@ fn push_block_child(
     node_id: NodeId,
     child_preserve: bool,
     active_dec: ActiveDecorations,
-    base_dir: Option<&Path>,
+    assets: AssetContext<'_>,
     next_href: Option<&str>,
     tag_map: &DomTagMap,
     counters: &mut CounterEnv,
@@ -921,7 +921,7 @@ fn push_block_child(
         node_id,
         child_preserve,
         active_dec,
-        base_dir,
+        assets,
         next_href,
         tag_map,
         counters,
@@ -975,7 +975,7 @@ fn collect_node(
     preserve_ws: bool,
     active_dec: ActiveDecorations,
     inline_opacity: f32,
-    base_dir: Option<&Path>,
+    assets: AssetContext<'_>,
     active_href: Option<&str>,
     tag_map: &DomTagMap,
     counters: &mut CounterEnv,
@@ -1006,7 +1006,7 @@ fn collect_node(
                     name,
                     preserve_ws || style.white_space.preserves_spaces(),
                     active_dec,
-                    base_dir,
+                    assets,
                     active_href,
                     tag_map,
                     counters,
@@ -1022,7 +1022,7 @@ fn collect_node(
                     node_id,
                     container_style,
                     preserve_ws || style.white_space.preserves_spaces(),
-                    base_dir,
+                    assets,
                     active_href,
                     tag_map,
                     counters,
@@ -1067,7 +1067,7 @@ fn collect_node(
                     style_tree,
                     node_id,
                     el.tag.eq_ignore_ascii_case("svg"),
-                    base_dir,
+                    assets,
                     next_href,
                     tag_map,
                     out_children,
@@ -1088,7 +1088,7 @@ fn collect_node(
                     style_tree,
                     node_id,
                     el,
-                    base_dir,
+                    assets,
                     tag_map,
                     out_children,
                 );
@@ -1125,7 +1125,7 @@ fn collect_node(
                     child_preserve,
                     next_dec,
                     next_opacity,
-                    base_dir,
+                    assets,
                     next_href,
                     tag_map,
                     counters,
@@ -1152,7 +1152,7 @@ fn collect_node(
                         style_tree,
                         node_id,
                         child_preserve,
-                        base_dir,
+                        assets,
                         next_href,
                         tag_map,
                         out_children,
@@ -1163,7 +1163,7 @@ fn collect_node(
                         style_tree,
                         node_id,
                         child_preserve,
-                        base_dir,
+                        assets,
                         next_href,
                         tag_map,
                         out_children,
@@ -1175,7 +1175,7 @@ fn collect_node(
                         node_id,
                         child_preserve,
                         active_dec,
-                        base_dir,
+                        assets,
                         next_href,
                         tag_map,
                         counters,
@@ -1210,7 +1210,7 @@ fn collect_node(
                     preserve_ws,
                     active_dec,
                     inline_opacity,
-                    base_dir,
+                    assets,
                     active_href,
                     tag_map,
                     counters,
@@ -1236,7 +1236,7 @@ fn collect_inline_subtree(
     preserve_ws: bool,
     active_dec: ActiveDecorations,
     inline_opacity: f32,
-    base_dir: Option<&Path>,
+    assets: AssetContext<'_>,
     active_href: Option<&str>,
     tag_map: &DomTagMap,
     counters: &mut CounterEnv,
@@ -1257,7 +1257,7 @@ fn collect_inline_subtree(
             elem_tag,
             tag_map.link_node_for(elem_id),
             active_dec,
-            base_dir,
+            assets,
             active_href,
             counters,
             pending_inlines,
@@ -1277,7 +1277,7 @@ fn collect_inline_subtree(
             preserve_ws,
             active_dec,
             inline_opacity,
-            base_dir,
+            assets,
             active_href,
             tag_map,
             counters,
@@ -1297,7 +1297,7 @@ fn collect_inline_subtree(
             elem_tag,
             tag_map.link_node_for(elem_id),
             active_dec,
-            base_dir,
+            assets,
             active_href,
             counters,
             pending_inlines,
@@ -1313,7 +1313,7 @@ pub(crate) fn build_block_element(
     style_tree: &StyleTree,
     elem_id: NodeId,
     preserve_ws: bool,
-    base_dir: Option<&Path>,
+    assets: AssetContext<'_>,
     active_href: Option<&str>,
     tag_map: &DomTagMap,
 ) -> BlockNode {
@@ -1324,7 +1324,7 @@ pub(crate) fn build_block_element(
         elem_id,
         preserve_ws,
         ActiveDecorations::default(),
-        base_dir,
+        assets,
         active_href,
         tag_map,
         &mut counters,
@@ -1338,7 +1338,7 @@ fn build_block_element_with_ctx(
     elem_id: NodeId,
     preserve_ws: bool,
     parent_dec: ActiveDecorations,
-    base_dir: Option<&Path>,
+    assets: AssetContext<'_>,
     active_href: Option<&str>,
     tag_map: &DomTagMap,
     counters: &mut CounterEnv,
@@ -1358,7 +1358,7 @@ fn build_block_element_with_ctx(
     } else {
         active_href
     };
-    let background_layers = resolve_background_layers(&style, base_dir);
+    let background_layers = resolve_background_layers(&style, assets);
     let elem_dec = parent_dec.merge_with(style.text_decoration, style.color, 1.0);
 
     let pushed_counter = !style.counter_reset.is_empty();
@@ -1387,23 +1387,21 @@ fn build_block_element_with_ctx(
         let marker_tag = label_struct.map_or(elem_tag, FragmentTag::Struct);
 
         let image_marker = match &style.list_style_image {
-            ListStyleImage::Url(url) => {
-                load_image_src(url.trim(), base_dir).map(|(src, nw, nh)| {
-                    let max_h = style.font_size.raw().max(6.0);
-                    let (w, h) = if nh.raw() > max_h && nh.raw() > 0.0 {
-                        let scale = max_h / nh.raw();
-                        (Pt(nw.raw() * scale), Pt(max_h))
-                    } else {
-                        (nw, nh)
-                    };
-                    ListMarker::Image {
-                        source: src,
-                        width: w,
-                        height: h,
-                        tag: marker_tag,
-                    }
-                })
-            }
+            ListStyleImage::Url(url) => load_image_src(url.trim(), assets).map(|(src, nw, nh)| {
+                let max_h = style.font_size.raw().max(6.0);
+                let (w, h) = if nh.raw() > max_h && nh.raw() > 0.0 {
+                    let scale = max_h / nh.raw();
+                    (Pt(nw.raw() * scale), Pt(max_h))
+                } else {
+                    (nw, nh)
+                };
+                ListMarker::Image {
+                    source: src,
+                    width: w,
+                    height: h,
+                    tag: marker_tag,
+                }
+            }),
             ListStyleImage::None => None,
         };
 
@@ -1461,7 +1459,7 @@ fn build_block_element_with_ctx(
             elem_tag,
             tag_map.link_node_for(elem_id),
             elem_dec,
-            base_dir,
+            assets,
             next_href,
             counters,
             &mut pending_inlines,
@@ -1482,7 +1480,7 @@ fn build_block_element_with_ctx(
             child_preserve,
             elem_dec,
             1.0,
-            base_dir,
+            assets,
             next_href,
             tag_map,
             counters,
@@ -1502,7 +1500,7 @@ fn build_block_element_with_ctx(
             elem_tag,
             tag_map.link_node_for(elem_id),
             elem_dec,
-            base_dir,
+            assets,
             next_href,
             counters,
             &mut pending_inlines,
@@ -1609,6 +1607,7 @@ pub(crate) struct ActiveBox {
     has_outline: bool,
     clips: bool,
     opacity: f32,
+    blend_mode: charta_css::MixBlendMode,
     transform: Vec<TransformOp>,
     transform_origin: TransformOrigin,
     slice_start_y: Pt,
@@ -1728,6 +1727,14 @@ fn emit_active_box_open(fragments: &mut Vec<Fragment>, active: &mut ActiveBox, o
         fragments.push(Fragment {
             rect: base_rect,
             kind: FragmentKind::PushOpacity(active.opacity),
+            tag: FragmentTag::None,
+        });
+    }
+
+    if active.blend_mode != charta_css::MixBlendMode::Normal {
+        fragments.push(Fragment {
+            rect: base_rect,
+            kind: FragmentKind::PushBlendMode(active.blend_mode),
             tag: FragmentTag::None,
         });
     }
@@ -1903,6 +1910,14 @@ fn finalize_active_box_slice(
         fragments.push(Fragment {
             rect: Rect::default(),
             kind: FragmentKind::PopClip,
+            tag: FragmentTag::None,
+        });
+    }
+
+    if active.blend_mode != charta_css::MixBlendMode::Normal {
+        fragments.push(Fragment {
+            rect: Rect::default(),
+            kind: FragmentKind::PopBlendMode,
             tag: FragmentTag::None,
         });
     }
@@ -2331,6 +2346,13 @@ impl<'a> Paginator<'a> {
                             tag: FragmentTag::None,
                         });
                     }
+                    if active.blend_mode != charta_css::MixBlendMode::Normal {
+                        prefix.push(Fragment {
+                            rect,
+                            kind: FragmentKind::PushBlendMode(active.blend_mode),
+                            tag: FragmentTag::None,
+                        });
+                    }
                     if !matches!(active.clip_path, charta_css::ClipPath::None) {
                         prefix.push(Fragment {
                             rect,
@@ -2405,6 +2427,13 @@ impl<'a> Paginator<'a> {
                         suffix.push(Fragment {
                             rect: Rect::default(),
                             kind: FragmentKind::PopClip,
+                            tag: FragmentTag::None,
+                        });
+                    }
+                    if active.blend_mode != charta_css::MixBlendMode::Normal {
+                        suffix.push(Fragment {
+                            rect: Rect::default(),
+                            kind: FragmentKind::PopBlendMode,
                             tag: FragmentTag::None,
                         });
                     }
@@ -3188,6 +3217,7 @@ impl<'a> Paginator<'a> {
             has_outline: style.visibility == Visibility::Visible && has_visible_outline(style),
             clips: style.overflow_x.clips() || style.overflow_y.clips(),
             opacity: style.opacity.clamp(0.0, 1.0),
+            blend_mode: style.mix_blend_mode,
             transform: style.transform.clone(),
             transform_origin: style.transform_origin,
             slice_start_y,
@@ -4446,7 +4476,7 @@ pub(crate) fn layout_tree(
     worker_sync: WorkerFontSync,
     max_pages: usize,
     max_nesting_depth: usize,
-    base_dir: Option<&Path>,
+    assets: AssetContext<'_>,
     enable_tagging: bool,
 ) -> Result<(LayoutDocument, LayoutTimings), LayoutError> {
     let total_start = Stopwatch::start();
@@ -4472,7 +4502,7 @@ pub(crate) fn layout_tree(
     };
 
     let t_block_tree = Stopwatch::start();
-    let root = build_block_tree(doc, style_tree, base_dir, &tag_map);
+    let root = build_block_tree(doc, style_tree, assets, &tag_map);
     let block_tree_us = t_block_tree.elapsed_us();
 
     let mut paginator = Paginator::new(style_tree, max_pages, font_cx, worker_sync)?;
@@ -4660,6 +4690,7 @@ pub(crate) fn layout_replaced_unpaginated(
 
     let has_transform = !style.transform.is_empty();
     let has_opacity = style.opacity < 1.0;
+    let has_blend = style.mix_blend_mode != charta_css::MixBlendMode::Normal;
     let has_clip_path = !matches!(style.clip_path, charta_css::ClipPath::None);
 
     let mut out = Vec::with_capacity(8);
@@ -4686,6 +4717,14 @@ pub(crate) fn layout_replaced_unpaginated(
         out.push(Fragment {
             rect: border_box_rect,
             kind: FragmentKind::PushOpacity(style.opacity.clamp(0.0, 1.0)),
+            tag: FragmentTag::None,
+        });
+    }
+
+    if has_blend {
+        out.push(Fragment {
+            rect: border_box_rect,
+            kind: FragmentKind::PushBlendMode(style.mix_blend_mode),
             tag: FragmentTag::None,
         });
     }
@@ -4774,6 +4813,13 @@ pub(crate) fn layout_replaced_unpaginated(
             tag: FragmentTag::None,
         });
     }
+    if has_blend {
+        out.push(Fragment {
+            rect: Rect::default(),
+            kind: FragmentKind::PopBlendMode,
+            tag: FragmentTag::None,
+        });
+    }
     if has_opacity {
         out.push(Fragment {
             rect: Rect::default(),
@@ -4835,6 +4881,7 @@ pub(crate) fn has_active_layer(
         || style.overflow_y.clips()
         || !matches!(style.clip_path, charta_css::ClipPath::None)
         || style.opacity < 1.0
+        || style.mix_blend_mode != charta_css::MixBlendMode::Normal
         || !style.transform.is_empty()
 }
 
@@ -4862,7 +4909,7 @@ pub(crate) fn has_visible_box(
 }
 
 /// Wraps a fragment slice for an unpaginated box (in tables/flex/grid) with transform, opacity,
-/// clip-path, box chrome, outline, and overflow clipping.
+/// blend mode, clip-path, box chrome, outline, and overflow clipping.
 #[allow(clippy::too_many_lines)]
 pub(crate) fn wrap_unpaginated_box(
     box_rect: Rect,
@@ -4903,6 +4950,17 @@ pub(crate) fn wrap_unpaginated_box(
         true
     } else {
         false
+    };
+
+    let pushed_blend = if style.mix_blend_mode == charta_css::MixBlendMode::Normal {
+        false
+    } else {
+        out.push(Fragment {
+            rect: box_rect,
+            kind: FragmentKind::PushBlendMode(style.mix_blend_mode),
+            tag: FragmentTag::None,
+        });
+        true
     };
 
     let pushed_clip_path = if matches!(style.clip_path, charta_css::ClipPath::None) {
@@ -4971,6 +5029,13 @@ pub(crate) fn wrap_unpaginated_box(
         out.push(Fragment {
             rect: Rect::default(),
             kind: FragmentKind::PopClip,
+            tag: FragmentTag::None,
+        });
+    }
+    if pushed_blend {
+        out.push(Fragment {
+            rect: Rect::default(),
+            kind: FragmentKind::PopBlendMode,
             tag: FragmentTag::None,
         });
     }

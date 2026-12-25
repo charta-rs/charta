@@ -8,11 +8,11 @@ use charta_css::{
     Color, ComputedStyle, CounterStyle, Direction, FontStyle as CssFontStyle, Hyphens,
     LeaderPattern, NumericFigure, NumericFraction, NumericSpacing, Overflow,
     OverflowWrap as CssOverflowWrap, Pt, TextAlign, TextDecoration, TextDecorationStyle,
-    TextDecorationThickness, TextIndent, TextOverflow, TextTransform, UnicodeBidi, VerticalAlign,
-    Visibility, WhiteSpace, WordBreak as CssWordBreak,
+    TextDecorationThickness, TextIndent, TextOverflow, TextShadow, TextTransform, UnicodeBidi,
+    VerticalAlign, Visibility, WhiteSpace, WordBreak as CssWordBreak,
 };
-use parley::setting::{FontFeature, Tag};
-use parley::style::FontFeatures;
+use parley::setting::{FontFeature, FontVariation, Tag};
+use parley::style::{FontFeatures, FontVariations};
 use parley::{
     Alignment, AlignmentOptions, BaseDirection, FontContext as ParleyFontContext, FontFamily,
     FontFamilyName, FontStyle as ParleyFontStyle, FontWeight, GenericFamily, IndentOptions,
@@ -133,6 +133,8 @@ pub(crate) struct TextBrush {
     pub link_id: u32,
     /// `0` = no decorations; `n >= 1` indexes `decorations_table[n - 1]`.
     pub decorations_id: u32,
+    /// `0` = no text-shadow; `n >= 1` indexes `text_shadows_table[n - 1]`.
+    pub text_shadows_id: u32,
     /// Whether this span is visually painted (`false` for `visibility: hidden`).
     pub visible: bool,
     /// Inline vertical alignment (`super` / `sub` baseline shift).
@@ -150,6 +152,7 @@ impl Default for TextBrush {
             cmyk_color: None,
             link_id: 0,
             decorations_id: 0,
+            text_shadows_id: 0,
             visible: true,
             vertical_align: VerticalAlign::Baseline,
             footnote_id: 0,
@@ -227,6 +230,7 @@ pub(crate) struct PreparedInline {
     text: String,
     link_table: Vec<String>,
     decorations_table: Vec<ActiveDecorations>,
+    text_shadows_table: Vec<Vec<TextShadow>>,
     footnotes_table: Vec<FootnoteItem>,
     text_indent: TextIndent,
     block_hyphens: Hyphens,
@@ -295,6 +299,7 @@ impl PreparedInline {
                 text: String::new(),
                 link_table: Vec::new(),
                 decorations_table: Vec::new(),
+                text_shadows_table: Vec::new(),
                 footnotes_table: Vec::new(),
                 text_indent,
                 block_hyphens: block_style.hyphens,
@@ -311,43 +316,6 @@ impl PreparedInline {
             };
         }
 
-        let mut resolved_markers: Vec<&'static str> = Vec::new();
-        for item in items {
-            if let InlineItem::ListMarker {
-                text,
-                fallback,
-                style,
-                ..
-            } = item
-            {
-                let probe = text.trim_end();
-                let chosen = if font_covers_text(style, probe, font_cx, layout_cx) {
-                    *text
-                } else {
-                    *fallback
-                };
-                resolved_markers.push(chosen);
-            }
-        }
-        let mut marker_idx = 0usize;
-
-        let root_families = to_parley_families(&block_style.font_family);
-        let root_features = build_font_features(block_style);
-        let root_text_style = make_text_style(
-            block_style,
-            &root_families,
-            &root_features,
-            false,
-            0,
-            0,
-            0,
-            1.0,
-            None,
-            None,
-        );
-
-        // `scale = 1.0`, `quantize = false`: PDF output is vector-space points, not pixel-snapped.
-        let mut builder = layout_cx.tree_builder(font_cx, 1.0, false, &root_text_style);
         let base_dir = if block_style.dir_auto || block_style.unicode_bidi == UnicodeBidi::Plaintext
         {
             BaseDirection::Auto
@@ -356,256 +324,437 @@ impl PreparedInline {
         } else {
             BaseDirection::Ltr
         };
-        builder.set_base_direction(base_dir);
+
         let mut link_table: Vec<String> = Vec::new();
         let mut decorations_table: Vec<ActiveDecorations> = Vec::new();
+        let mut text_shadows_table: Vec<Vec<TextShadow>> = Vec::new();
         let mut footnotes_table: Vec<FootnoteItem> = Vec::new();
         let mut soft_hyphen_positions: Vec<usize> = Vec::new();
-        let has_shy_items = items.iter().any(|item| match item {
-            InlineItem::Text { text, style, .. } => {
-                style.hyphens != Hyphens::None && text.contains(SOFT_HYPHEN)
-            }
-            _ => false,
-        });
-        let mut raw_text_for_shy = has_shy_items.then(String::new);
-        let mut any_preserved = false;
 
-        let mut push_link = |href_opt: &Option<String>| -> u32 {
-            if let Some(href) = href_opt {
-                if let Some(pos) = link_table.iter().position(|h| h == href) {
-                    u32::try_from(pos + 1).unwrap_or(0)
+        // Fast path for single-text-item blocks (the overwhelming majority of table cells,
+        // paragraphs, and headings) whose font/strut metrics match the enclosing block style:
+        // resolve the text style once as the root style instead of twice (root + child span).
+        let (mut layout, text, any_preserved, raw_text_for_shy) = if let [
+            InlineItem::Text {
+                text,
+                style,
+                preserve_whitespace,
+                decorations,
+                inline_opacity,
+                link_href,
+                struct_node,
+                link_struct_node,
+            },
+        ] = items
+            && style.font_size.raw().to_bits() == block_style.font_size.raw().to_bits()
+            && style.line_height.to_bits() == block_style.line_height.to_bits()
+            && style.font_weight == block_style.font_weight
+            && style.font_style == block_style.font_style
+            && style.font_family == block_style.font_family
+        {
+            let any_preserved = *preserve_whitespace || style.white_space.preserves_spaces();
+            if text.is_empty() {
+                (Layout::new(), String::new(), any_preserved, None)
+            } else {
+                let transformed = apply_text_transform(text, style.text_transform);
+                let bidi_wrapped = apply_inline_bidi_controls(&transformed, style, block_style);
+                let has_shy = style.hyphens != Hyphens::None && bidi_wrapped.contains(SOFT_HYPHEN);
+                let clean_text = if bidi_wrapped.contains(SOFT_HYPHEN) {
+                    let mut stripped = String::with_capacity(bidi_wrapped.len());
+                    for ch in bidi_wrapped.chars() {
+                        if ch == SOFT_HYPHEN {
+                            if has_shy {
+                                soft_hyphen_positions.push(stripped.len());
+                            }
+                        } else {
+                            stripped.push(ch);
+                        }
+                    }
+                    Cow::Owned(stripped)
                 } else {
-                    link_table.push(href.clone());
-                    u32::try_from(link_table.len()).unwrap_or(0)
-                }
-            } else {
-                0
-            }
-        };
-        let mut push_dec = |decorations: &ActiveDecorations| -> u32 {
-            if decorations.is_empty() {
-                0
-            } else if let Some(pos) = decorations_table.iter().position(|d| d == decorations) {
-                u32::try_from(pos + 1).unwrap_or(0)
-            } else {
-                decorations_table.push(*decorations);
-                u32::try_from(decorations_table.len()).unwrap_or(0)
-            }
-        };
-
-        for item in items {
-            match item {
-                InlineItem::Text {
-                    text,
-                    style,
-                    preserve_whitespace,
-                    decorations,
-                    inline_opacity,
-                    link_href,
-                    struct_node,
-                    link_struct_node,
-                } => {
-                    if text.is_empty() {
-                        continue;
-                    }
-                    if *preserve_whitespace || style.white_space.preserves_spaces() {
-                        any_preserved = true;
-                    }
-                    let link_id = push_link(link_href);
-                    let decorations_id = push_dec(decorations);
+                    bidi_wrapped
+                };
+                if clean_text.is_empty() {
+                    (Layout::new(), String::new(), any_preserved, None)
+                } else {
+                    let link_id = if let Some(href) = link_href {
+                        link_table.push(href.clone());
+                        1
+                    } else {
+                        0
+                    };
+                    let decorations_id = if decorations.is_empty() {
+                        0
+                    } else {
+                        decorations_table.push(*decorations);
+                        1
+                    };
+                    let text_shadows_id = if style.text_shadows.is_empty() {
+                        0
+                    } else {
+                        text_shadows_table.push(style.text_shadows.clone());
+                        1
+                    };
                     let families = to_parley_families(&style.font_family);
                     let features = build_font_features(style);
-                    let span_style = make_text_style(
+                    let variations = build_font_variations(style);
+                    let root_text_style = make_text_style(
                         style,
                         &families,
                         &features,
+                        &variations,
                         *preserve_whitespace,
                         link_id,
                         decorations_id,
+                        text_shadows_id,
                         0,
                         *inline_opacity,
                         *struct_node,
                         *link_struct_node,
                     );
-                    let transformed = apply_text_transform(text, style.text_transform);
-                    let bidi_wrapped = apply_inline_bidi_controls(&transformed, style, block_style);
-                    let raw_base = raw_text_for_shy.as_ref().map_or(0, String::len);
-                    let clean_text = if bidi_wrapped.contains(SOFT_HYPHEN) {
-                        let record_shy = style.hyphens != Hyphens::None;
-                        let mut stripped = String::with_capacity(bidi_wrapped.len());
-                        for ch in bidi_wrapped.chars() {
-                            if ch == SOFT_HYPHEN {
-                                if record_shy {
-                                    soft_hyphen_positions.push(raw_base + stripped.len());
-                                }
-                            } else {
-                                stripped.push(ch);
-                            }
-                        }
-                        Cow::Owned(stripped)
-                    } else {
-                        bidi_wrapped
-                    };
-                    if clean_text.is_empty() {
-                        continue;
-                    }
-                    if let Some(ref mut raw) = raw_text_for_shy {
-                        raw.push_str(&clean_text);
-                    }
-                    builder.push_style_span(span_style);
+                    let mut builder = layout_cx.tree_builder(font_cx, 1.0, false, &root_text_style);
+                    builder.set_base_direction(base_dir);
                     builder.push_text(&clean_text);
-                    builder.pop_style_span();
-                }
-                InlineItem::LineBreak { style } => {
-                    let families = to_parley_families(&style.font_family);
-                    let features = build_font_features(style);
-                    let mut span_style = make_text_style(
-                        style, &families, &features, false, 0, 0, 0, 1.0, None, None,
-                    );
-                    span_style.white_space_collapse = WhiteSpaceCollapse::PreserveBreaks;
-                    if let Some(ref mut raw) = raw_text_for_shy {
-                        raw.push('\n');
-                    }
-                    builder.push_style_span(span_style);
-                    builder.push_text("\n");
-                    builder.pop_style_span();
-                }
-                InlineItem::TargetCounter {
-                    style,
-                    decorations,
-                    inline_opacity,
-                    link_href,
-                    struct_node,
-                    link_struct_node,
-                    ..
-                } => {
-                    any_preserved = true;
-                    let link_id = push_link(link_href);
-                    let decorations_id = push_dec(decorations);
-                    let families = to_parley_families(&style.font_family);
-                    let features = build_font_features(style);
-                    let span_style = make_text_style(
-                        style,
-                        &families,
-                        &features,
-                        true,
-                        link_id,
-                        decorations_id,
-                        0,
-                        *inline_opacity,
-                        *struct_node,
-                        *link_struct_node,
-                    );
-                    if let Some(ref mut raw) = raw_text_for_shy {
-                        raw.push_str("00");
-                    }
-                    builder.push_style_span(span_style);
-                    builder.push_text("00");
-                    builder.pop_style_span();
-                }
-                InlineItem::Leader {
-                    style,
-                    decorations,
-                    inline_opacity,
-                    link_href,
-                    struct_node,
-                    link_struct_node,
-                    ..
-                } => {
-                    any_preserved = true;
-                    let link_id = push_link(link_href);
-                    let decorations_id = push_dec(decorations);
-                    let families = to_parley_families(&style.font_family);
-                    let features = build_font_features(style);
-                    let span_style = make_text_style(
-                        style,
-                        &families,
-                        &features,
-                        true,
-                        link_id,
-                        decorations_id,
-                        0,
-                        *inline_opacity,
-                        *struct_node,
-                        *link_struct_node,
-                    );
-                    if let Some(ref mut raw) = raw_text_for_shy {
-                        raw.push(' ');
-                    }
-                    builder.push_style_span(span_style);
-                    builder.push_text(" ");
-                    builder.pop_style_span();
-                }
-                InlineItem::FootnoteCall(fn_item) => {
-                    any_preserved = true;
-                    footnotes_table.push((**fn_item).clone());
-                    let fn_id = u32::try_from(footnotes_table.len()).unwrap_or(0);
-                    let call_text =
-                        eval_footnote_pseudo_text(&fn_item.call_style.content, fn_item.ordinal);
-                    let families = to_parley_families(&fn_item.call_style.font_family);
-                    let features = build_font_features(&fn_item.call_style);
-                    let span_style = make_text_style(
-                        &fn_item.call_style,
-                        &families,
-                        &features,
-                        true,
-                        0,
-                        0,
-                        fn_id,
-                        fn_item.call_style.opacity,
-                        fn_item.struct_node,
-                        None,
-                    );
-                    builder.push_style_span(span_style);
-                    // Always emit at least a zero-width placeholder so the cluster carries `fn_id`.
-                    let pushed = if call_text.is_empty() {
-                        "\u{200B}"
-                    } else {
-                        call_text.as_str()
-                    };
-                    if let Some(ref mut raw) = raw_text_for_shy {
-                        raw.push_str(pushed);
-                    }
-                    builder.push_text(pushed);
-                    builder.pop_style_span();
-                }
-                InlineItem::ListMarker {
-                    fallback,
-                    style,
-                    struct_node,
-                    ..
-                } => {
-                    any_preserved = true;
-                    let chosen = resolved_markers
-                        .get(marker_idx)
-                        .copied()
-                        .unwrap_or(*fallback);
-                    marker_idx += 1;
-                    let families = to_parley_families(&style.font_family);
-                    let features = build_font_features(style);
-                    let span_style = make_text_style(
-                        style,
-                        &families,
-                        &features,
-                        true,
-                        0,
-                        0,
-                        0,
-                        1.0,
-                        *struct_node,
-                        None,
-                    );
-                    builder.push_style_span(span_style);
-                    if let Some(ref mut raw) = raw_text_for_shy {
-                        raw.push_str(chosen);
-                    }
-                    builder.push_text(chosen);
-                    builder.pop_style_span();
+                    let (layout, built_text) = builder.build();
+                    let raw = has_shy.then(|| clean_text.into_owned());
+                    (layout, built_text, any_preserved, raw)
                 }
             }
-        }
+        } else {
+            let mut resolved_markers: Vec<&'static str> = Vec::new();
+            for item in items {
+                if let InlineItem::ListMarker {
+                    text,
+                    fallback,
+                    style,
+                    ..
+                } = item
+                {
+                    let probe = text.trim_end();
+                    let chosen = if font_covers_text(style, probe, font_cx, layout_cx) {
+                        *text
+                    } else {
+                        *fallback
+                    };
+                    resolved_markers.push(chosen);
+                }
+            }
+            let mut marker_idx = 0usize;
 
-        let (mut layout, text) = builder.build();
+            let root_families = to_parley_families(&block_style.font_family);
+            let root_features = build_font_features(block_style);
+            let root_variations = build_font_variations(block_style);
+            let root_text_style = make_text_style(
+                block_style,
+                &root_families,
+                &root_features,
+                &root_variations,
+                false,
+                0,
+                0,
+                0,
+                0,
+                1.0,
+                None,
+                None,
+            );
+
+            // `scale = 1.0`, `quantize = false`: PDF output is vector-space points, not pixel-snapped.
+            let mut builder = layout_cx.tree_builder(font_cx, 1.0, false, &root_text_style);
+            builder.set_base_direction(base_dir);
+            let has_shy_items = items.iter().any(|item| match item {
+                InlineItem::Text { text, style, .. } => {
+                    style.hyphens != Hyphens::None && text.contains(SOFT_HYPHEN)
+                }
+                _ => false,
+            });
+            let mut raw_text_for_shy = has_shy_items.then(String::new);
+            let mut any_preserved = false;
+
+            let mut push_link = |href_opt: &Option<String>| -> u32 {
+                if let Some(href) = href_opt {
+                    if let Some(pos) = link_table.iter().position(|h| h == href) {
+                        u32::try_from(pos + 1).unwrap_or(0)
+                    } else {
+                        link_table.push(href.clone());
+                        u32::try_from(link_table.len()).unwrap_or(0)
+                    }
+                } else {
+                    0
+                }
+            };
+            let mut push_dec = |decorations: &ActiveDecorations| -> u32 {
+                if decorations.is_empty() {
+                    0
+                } else if let Some(pos) = decorations_table.iter().position(|d| d == decorations) {
+                    u32::try_from(pos + 1).unwrap_or(0)
+                } else {
+                    decorations_table.push(*decorations);
+                    u32::try_from(decorations_table.len()).unwrap_or(0)
+                }
+            };
+            let mut push_shadows = |shadows: &[TextShadow]| -> u32 {
+                if shadows.is_empty() {
+                    0
+                } else if let Some(pos) = text_shadows_table
+                    .iter()
+                    .position(|s| s.as_slice() == shadows)
+                {
+                    u32::try_from(pos + 1).unwrap_or(0)
+                } else {
+                    text_shadows_table.push(shadows.to_vec());
+                    u32::try_from(text_shadows_table.len()).unwrap_or(0)
+                }
+            };
+
+            for item in items {
+                match item {
+                    InlineItem::Text {
+                        text,
+                        style,
+                        preserve_whitespace,
+                        decorations,
+                        inline_opacity,
+                        link_href,
+                        struct_node,
+                        link_struct_node,
+                    } => {
+                        if text.is_empty() {
+                            continue;
+                        }
+                        if *preserve_whitespace || style.white_space.preserves_spaces() {
+                            any_preserved = true;
+                        }
+                        let link_id = push_link(link_href);
+                        let decorations_id = push_dec(decorations);
+                        let text_shadows_id = push_shadows(&style.text_shadows);
+                        let families = to_parley_families(&style.font_family);
+                        let features = build_font_features(style);
+                        let variations = build_font_variations(style);
+                        let span_style = make_text_style(
+                            style,
+                            &families,
+                            &features,
+                            &variations,
+                            *preserve_whitespace,
+                            link_id,
+                            decorations_id,
+                            text_shadows_id,
+                            0,
+                            *inline_opacity,
+                            *struct_node,
+                            *link_struct_node,
+                        );
+                        let transformed = apply_text_transform(text, style.text_transform);
+                        let bidi_wrapped =
+                            apply_inline_bidi_controls(&transformed, style, block_style);
+                        let raw_base = raw_text_for_shy.as_ref().map_or(0, String::len);
+                        let clean_text = if bidi_wrapped.contains(SOFT_HYPHEN) {
+                            let record_shy = style.hyphens != Hyphens::None;
+                            let mut stripped = String::with_capacity(bidi_wrapped.len());
+                            for ch in bidi_wrapped.chars() {
+                                if ch == SOFT_HYPHEN {
+                                    if record_shy {
+                                        soft_hyphen_positions.push(raw_base + stripped.len());
+                                    }
+                                } else {
+                                    stripped.push(ch);
+                                }
+                            }
+                            Cow::Owned(stripped)
+                        } else {
+                            bidi_wrapped
+                        };
+                        if clean_text.is_empty() {
+                            continue;
+                        }
+                        if let Some(ref mut raw) = raw_text_for_shy {
+                            raw.push_str(&clean_text);
+                        }
+                        builder.push_style_span(span_style);
+                        builder.push_text(&clean_text);
+                        builder.pop_style_span();
+                    }
+                    InlineItem::LineBreak { style } => {
+                        let families = to_parley_families(&style.font_family);
+                        let features = build_font_features(style);
+                        let variations = build_font_variations(style);
+                        let mut span_style = make_text_style(
+                            style,
+                            &families,
+                            &features,
+                            &variations,
+                            false,
+                            0,
+                            0,
+                            0,
+                            0,
+                            1.0,
+                            None,
+                            None,
+                        );
+                        span_style.white_space_collapse = WhiteSpaceCollapse::PreserveBreaks;
+                        if let Some(ref mut raw) = raw_text_for_shy {
+                            raw.push('\n');
+                        }
+                        builder.push_style_span(span_style);
+                        builder.push_text("\n");
+                        builder.pop_style_span();
+                    }
+                    InlineItem::TargetCounter {
+                        style,
+                        decorations,
+                        inline_opacity,
+                        link_href,
+                        struct_node,
+                        link_struct_node,
+                        ..
+                    } => {
+                        any_preserved = true;
+                        let link_id = push_link(link_href);
+                        let decorations_id = push_dec(decorations);
+                        let text_shadows_id = push_shadows(&style.text_shadows);
+                        let families = to_parley_families(&style.font_family);
+                        let features = build_font_features(style);
+                        let variations = build_font_variations(style);
+                        let span_style = make_text_style(
+                            style,
+                            &families,
+                            &features,
+                            &variations,
+                            true,
+                            link_id,
+                            decorations_id,
+                            text_shadows_id,
+                            0,
+                            *inline_opacity,
+                            *struct_node,
+                            *link_struct_node,
+                        );
+                        if let Some(ref mut raw) = raw_text_for_shy {
+                            raw.push_str("00");
+                        }
+                        builder.push_style_span(span_style);
+                        builder.push_text("00");
+                        builder.pop_style_span();
+                    }
+                    InlineItem::Leader {
+                        style,
+                        decorations,
+                        inline_opacity,
+                        link_href,
+                        struct_node,
+                        link_struct_node,
+                        ..
+                    } => {
+                        any_preserved = true;
+                        let link_id = push_link(link_href);
+                        let decorations_id = push_dec(decorations);
+                        let text_shadows_id = push_shadows(&style.text_shadows);
+                        let families = to_parley_families(&style.font_family);
+                        let features = build_font_features(style);
+                        let variations = build_font_variations(style);
+                        let span_style = make_text_style(
+                            style,
+                            &families,
+                            &features,
+                            &variations,
+                            true,
+                            link_id,
+                            decorations_id,
+                            text_shadows_id,
+                            0,
+                            *inline_opacity,
+                            *struct_node,
+                            *link_struct_node,
+                        );
+                        if let Some(ref mut raw) = raw_text_for_shy {
+                            raw.push(' ');
+                        }
+                        builder.push_style_span(span_style);
+                        builder.push_text(" ");
+                        builder.pop_style_span();
+                    }
+                    InlineItem::FootnoteCall(fn_item) => {
+                        any_preserved = true;
+                        footnotes_table.push((**fn_item).clone());
+                        let fn_id = u32::try_from(footnotes_table.len()).unwrap_or(0);
+                        let call_text =
+                            eval_footnote_pseudo_text(&fn_item.call_style.content, fn_item.ordinal);
+                        let text_shadows_id = push_shadows(&fn_item.call_style.text_shadows);
+                        let families = to_parley_families(&fn_item.call_style.font_family);
+                        let features = build_font_features(&fn_item.call_style);
+                        let variations = build_font_variations(&fn_item.call_style);
+                        let span_style = make_text_style(
+                            &fn_item.call_style,
+                            &families,
+                            &features,
+                            &variations,
+                            true,
+                            0,
+                            0,
+                            text_shadows_id,
+                            fn_id,
+                            fn_item.call_style.opacity,
+                            fn_item.struct_node,
+                            None,
+                        );
+                        builder.push_style_span(span_style);
+                        // Always emit at least a zero-width placeholder so the cluster carries `fn_id`.
+                        let pushed = if call_text.is_empty() {
+                            "\u{200B}"
+                        } else {
+                            call_text.as_str()
+                        };
+                        if let Some(ref mut raw) = raw_text_for_shy {
+                            raw.push_str(pushed);
+                        }
+                        builder.push_text(pushed);
+                        builder.pop_style_span();
+                    }
+                    InlineItem::ListMarker {
+                        fallback,
+                        style,
+                        struct_node,
+                        ..
+                    } => {
+                        any_preserved = true;
+                        let chosen = resolved_markers
+                            .get(marker_idx)
+                            .copied()
+                            .unwrap_or(*fallback);
+                        marker_idx += 1;
+                        let text_shadows_id = push_shadows(&style.text_shadows);
+                        let families = to_parley_families(&style.font_family);
+                        let features = build_font_features(style);
+                        let variations = build_font_variations(style);
+                        let span_style = make_text_style(
+                            style,
+                            &families,
+                            &features,
+                            &variations,
+                            true,
+                            0,
+                            0,
+                            text_shadows_id,
+                            0,
+                            1.0,
+                            *struct_node,
+                            None,
+                        );
+                        builder.push_style_span(span_style);
+                        if let Some(ref mut raw) = raw_text_for_shy {
+                            raw.push_str(chosen);
+                        }
+                        builder.push_text(chosen);
+                        builder.pop_style_span();
+                    }
+                }
+            }
+
+            let (layout, text) = builder.build();
+            (layout, text, any_preserved, raw_text_for_shy)
+        };
         let soft_hyphen_positions = if let Some(raw) = raw_text_for_shy {
             remap_soft_hyphen_offsets(&raw, &text, &soft_hyphen_positions)
         } else {
@@ -617,6 +766,7 @@ impl PreparedInline {
                 text,
                 link_table,
                 decorations_table,
+                text_shadows_table,
                 footnotes_table,
                 text_indent,
                 block_hyphens: block_style.hyphens,
@@ -664,6 +814,7 @@ impl PreparedInline {
             text,
             link_table,
             decorations_table,
+            text_shadows_table,
             footnotes_table,
             text_indent,
             block_hyphens: block_style.hyphens,
@@ -717,6 +868,7 @@ impl PreparedInline {
             &self.text,
             &self.link_table,
             &self.decorations_table,
+            &self.text_shadows_table,
             &self.footnotes_table,
         );
 
@@ -827,6 +979,7 @@ impl PreparedInline {
             &self.text,
             &self.link_table,
             &self.decorations_table,
+            &self.text_shadows_table,
             &self.footnotes_table,
         );
 
@@ -1162,14 +1315,27 @@ fn build_font_features(style: &ComputedStyle) -> Vec<FontFeature> {
     features
 }
 
+fn build_font_variations(style: &ComputedStyle) -> Vec<FontVariation> {
+    if style.font_variation_settings.is_empty() {
+        return Vec::new();
+    }
+    style
+        .font_variation_settings
+        .iter()
+        .map(|v| FontVariation::new(Tag::from_bytes(v.tag), v.value))
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn make_text_style<'a, 'b>(
     style: &ComputedStyle,
     families: &'a [FontFamilyName<'a>],
     features: &'b [FontFeature],
+    variations: &'b [FontVariation],
     preserve_whitespace: bool,
     link_id: u32,
     decorations_id: u32,
+    text_shadows_id: u32,
     footnote_id: u32,
     inline_opacity: f32,
     struct_node: Option<StructNodeId>,
@@ -1217,6 +1383,12 @@ fn make_text_style<'a, 'b>(
         FontFeatures::List(Cow::Borrowed(features))
     };
 
+    let font_variations = if variations.is_empty() {
+        FontVariations::empty()
+    } else {
+        FontVariations::List(Cow::Borrowed(variations))
+    };
+
     TextStyle {
         font_family: FontFamily::List(Cow::Borrowed(families)),
         font_size: style.font_size.raw().max(0.1),
@@ -1227,6 +1399,7 @@ fn make_text_style<'a, 'b>(
             CssFontStyle::Oblique => ParleyFontStyle::Oblique(None),
         },
         font_features,
+        font_variations,
         line_height: LineHeight::FontSizeRelative(style.line_height.max(0.5)),
         letter_spacing: style.letter_spacing.raw(),
         word_spacing: style.word_spacing.raw(),
@@ -1236,6 +1409,7 @@ fn make_text_style<'a, 'b>(
             cmyk_color: cmyk_to_bits(apply_cmyk_alpha_scale(style.cmyk_color, inline_opacity)),
             link_id,
             decorations_id,
+            text_shadows_id,
             visible: style.visibility == Visibility::Visible,
             vertical_align: style.vertical_align,
             footnote_id,
@@ -1296,6 +1470,7 @@ struct AtomEntry {
     cmyk_color: Option<[u32; 5]>,
     link_id: u32,
     decorations_id: u32,
+    text_shadows_id: u32,
     visible: bool,
     vertical_align: VerticalAlign,
     struct_node: Option<StructNodeId>,
@@ -1312,6 +1487,7 @@ fn extract_shaped_lines_with_footnotes(
     text: &str,
     link_table: &[String],
     decorations_table: &[ActiveDecorations],
+    text_shadows_table: &[Vec<TextShadow>],
     footnotes_table: &[FootnoteItem],
 ) -> Vec<ShapedLineEntry> {
     let mut shaped_lines = Vec::with_capacity(layout.len());
@@ -1340,6 +1516,7 @@ fn extract_shaped_lines_with_footnotes(
                 text,
                 link_table,
                 decorations_table,
+                text_shadows_table,
                 baseline,
                 &mut cursor_x,
                 &mut runs_out,
@@ -1439,12 +1616,13 @@ fn build_run_decorations(
     }
 }
 
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 fn extract_run_groups(
     run: &parley::Run<'_, TextBrush>,
     text: &str,
     link_table: &[String],
     decorations_table: &[ActiveDecorations],
+    text_shadows_table: &[Vec<TextShadow>],
     baseline: Pt,
     cursor_x: &mut f32,
     runs_out: &mut Vec<ShapedGlyphRun>,
@@ -1479,6 +1657,7 @@ fn extract_run_groups(
         let group_cmyk = atom_entries[group_start].cmyk_color;
         let group_link_id = atom_entries[group_start].link_id;
         let group_dec_id = atom_entries[group_start].decorations_id;
+        let group_shadows_id = atom_entries[group_start].text_shadows_id;
         let group_visible = atom_entries[group_start].visible;
         let group_valign = atom_entries[group_start].vertical_align;
         let group_struct_node = atom_entries[group_start].struct_node;
@@ -1489,6 +1668,7 @@ fn extract_run_groups(
             && atom_entries[group_end].cmyk_color == group_cmyk
             && atom_entries[group_end].link_id == group_link_id
             && atom_entries[group_end].decorations_id == group_dec_id
+            && atom_entries[group_end].text_shadows_id == group_shadows_id
             && atom_entries[group_end].visible == group_visible
             && atom_entries[group_end].vertical_align == group_valign
             && atom_entries[group_end].struct_node == group_struct_node
@@ -1567,6 +1747,14 @@ fn extract_run_groups(
                 } else {
                     ActiveDecorations::default()
                 };
+                let text_shadows = if group_shadows_id > 0 {
+                    text_shadows_table
+                        .get((group_shadows_id - 1) as usize)
+                        .cloned()
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
                 let decorations = build_run_decorations(
                     active_dec,
                     font_size_f32,
@@ -1593,6 +1781,7 @@ fn extract_run_groups(
                     decorations,
                     visible: group_visible,
                     cmyk_color: bits_to_cmyk(group_cmyk),
+                    text_shadows,
                     link_href,
                     struct_node: group_struct_node,
                     link_struct_node: group_link_struct_node,
@@ -1620,6 +1809,7 @@ fn merge_visual_atoms(
         let cmyk_color = brush.cmyk_color;
         let link_id = brush.link_id;
         let decorations_id = brush.decorations_id;
+        let text_shadows_id = brush.text_shadows_id;
         let visible = brush.visible;
         let vertical_align = brush.vertical_align;
         let struct_node = brush.struct_node;
@@ -1668,6 +1858,7 @@ fn merge_visual_atoms(
             cmyk_color,
             link_id,
             decorations_id,
+            text_shadows_id,
             visible,
             vertical_align,
             struct_node,
@@ -1715,12 +1906,26 @@ pub(crate) fn font_covers_text(
     }
     let families = to_parley_families(&style.font_family);
     let features = build_font_features(style);
-    let ts = make_text_style(style, &families, &features, true, 0, 0, 0, 1.0, None, None);
+    let variations = build_font_variations(style);
+    let ts = make_text_style(
+        style,
+        &families,
+        &features,
+        &variations,
+        true,
+        0,
+        0,
+        0,
+        0,
+        1.0,
+        None,
+        None,
+    );
     let mut builder = layout_cx.tree_builder(font_cx, 1.0, false, &ts);
     builder.push_text(sample);
     let (mut layout, text) = builder.build();
     layout.break_all_lines(None);
-    let entries = extract_shaped_lines_with_footnotes(&layout, &text, &[], &[], &[]);
+    let entries = extract_shaped_lines_with_footnotes(&layout, &text, &[], &[], &[], &[]);
     let Some(first) = entries.first() else {
         return false;
     };
@@ -1740,12 +1945,26 @@ fn resolve_special_glyph(
 ) -> Option<SpecialGlyph> {
     let families = to_parley_families(&style.font_family);
     let features = build_font_features(style);
-    let ts = make_text_style(style, &families, &features, true, 0, 0, 0, 1.0, None, None);
+    let variations = build_font_variations(style);
+    let ts = make_text_style(
+        style,
+        &families,
+        &features,
+        &variations,
+        true,
+        0,
+        0,
+        0,
+        0,
+        1.0,
+        None,
+        None,
+    );
     let mut builder = layout_cx.tree_builder(font_cx, 1.0, false, &ts);
     builder.push_text(sample);
     let (mut layout, text) = builder.build();
     layout.break_all_lines(None);
-    let entries = extract_shaped_lines_with_footnotes(&layout, &text, &[], &[], &[]);
+    let entries = extract_shaped_lines_with_footnotes(&layout, &text, &[], &[], &[], &[]);
     let run = entries.first()?.line.runs.first()?;
     if run.glyphs.is_empty() || run.glyphs.iter().any(|g| g.glyph_id == 0) {
         return None;
@@ -1777,6 +1996,7 @@ fn make_run_from_special(
     let (
         color,
         cmyk_color,
+        text_shadows,
         baseline_offset,
         decorations,
         visible,
@@ -1787,6 +2007,7 @@ fn make_run_from_special(
         (
             t.color,
             t.cmyk_color,
+            t.text_shadows.clone(),
             t.baseline_offset,
             t.decorations,
             t.visible,
@@ -1798,6 +2019,7 @@ fn make_run_from_special(
         (
             Color::BLACK,
             None,
+            Vec::new(),
             fallback_baseline,
             RunDecorations::default(),
             true,
@@ -1818,6 +2040,7 @@ fn make_run_from_special(
         decorations,
         visible,
         cmyk_color,
+        text_shadows,
         link_href,
         struct_node,
         link_struct_node,
@@ -1930,6 +2153,7 @@ fn split_run_at_byte(
         decorations: run.decorations,
         visible: run.visible,
         cmyk_color: run.cmyk_color,
+        text_shadows: run.text_shadows.clone(),
         link_href: run.link_href.clone(),
         struct_node: run.struct_node,
         link_struct_node: run.link_struct_node,
@@ -1946,6 +2170,7 @@ fn split_run_at_byte(
         decorations: run.decorations,
         visible: run.visible,
         cmyk_color: run.cmyk_color,
+        text_shadows: run.text_shadows.clone(),
         link_href: run.link_href.clone(),
         struct_node: run.struct_node,
         link_struct_node: run.link_struct_node,

@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use charta_css::{Edges, Pt};
 use charta_layout::{
-    BookmarkItem, DocumentMetadata, FragmentTag, LayoutDocument, LinkTarget, NamedAnchor, Rect,
-    StructNode, StructNodeId, StructRole, StructTree,
+    ArtifactKind, BookmarkItem, DocumentMetadata, FragmentTag, LayoutDocument, LinkTarget,
+    NamedAnchor, Rect, StructNode, StructNodeId, StructRole, StructTree,
 };
 use charta_paint::PageDisplayList;
 use charta_pdf_backend::{
@@ -15,6 +15,15 @@ use charta_pdf_backend::{
 };
 
 use crate::ChartaError;
+
+/// Controls whether an overlay document is stamped behind or in front of base page content.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OverlayMode {
+    /// Stamp the overlay behind the base page content (ideal for letterheads and stationery).
+    Background,
+    /// Stamp the overlay in front of the base page content (ideal for translucent watermarks and stamps).
+    Foreground,
+}
 
 /// Read-only geometry and metadata summary for a single paginated page inside a [`Document`].
 #[derive(Debug, Clone, PartialEq)]
@@ -453,6 +462,101 @@ impl Document {
     pub fn merge_to_pdf(docs: &[&Self]) -> Result<Vec<u8>, ChartaError> {
         Self::merge(docs)?.to_pdf()
     }
+
+    /// Stamps `overlay` onto every page of `self`, cycling overlay pages modulo
+    /// `overlay.page_count()` (so a 1-page watermark or letterhead stamps every page,
+    /// and a 2-page recto/verso template alternates across odd and even pages).
+    ///
+    /// All overlay draw commands are automatically retagged as PDF artifacts
+    /// ([`ArtifactKind::Background`] for [`OverlayMode::Background`],
+    /// [`ArtifactKind::PaginationOther`] for [`OverlayMode::Foreground`]) so strict
+    /// `PDF/UA-1` and `PDF/A-2a/3a` conformance is preserved without duplicating
+    /// screen-reader content or breaking the logical structure tree.
+    ///
+    /// # Errors
+    /// Returns [`ChartaError::Pdf`] if either `self` or `overlay` contains zero pages.
+    pub fn overlay(&self, overlay: &Self, mode: OverlayMode) -> Result<Self, ChartaError> {
+        use charta_paint::DrawCommand;
+
+        if self.display_lists.is_empty() || overlay.display_lists.is_empty() {
+            return Err(ChartaError::Pdf(PdfError::EmptyDocument));
+        }
+
+        let artifact_tag = match mode {
+            OverlayMode::Background => FragmentTag::Artifact(ArtifactKind::Background),
+            OverlayMode::Foreground => FragmentTag::Artifact(ArtifactKind::PaginationOther),
+        };
+
+        let mut new_display_lists = Vec::with_capacity(self.display_lists.len());
+        let ov_len = overlay.display_lists.len();
+
+        for (idx, base_dl) in self.display_lists.iter().enumerate() {
+            let ov_dl = &overlay.display_lists[idx % ov_len];
+            let mut ov_cmds = ov_dl.commands.clone();
+            rewrite_overlay_commands(&mut ov_cmds, artifact_tag);
+
+            // If the base page has a prepress trim_box offset (bleed/marks) and the overlay
+            // does not, translate the overlay onto the base page's trim area.
+            let needs_trim_translate = match (base_dl.trim_box, ov_dl.trim_box) {
+                (Some(base_trim), None)
+                    if base_trim.x.raw().abs() > 1e-3 || base_trim.y.raw().abs() > 1e-3 =>
+                {
+                    Some((base_trim.x.raw(), base_trim.y.raw()))
+                }
+                _ => None,
+            };
+
+            let mut combined = Vec::with_capacity(base_dl.commands.len() + ov_cmds.len() + 4);
+            match mode {
+                OverlayMode::Background => {
+                    if let Some((tx, ty)) = needs_trim_translate {
+                        combined.push(DrawCommand::PushTransform([1.0, 0.0, 0.0, 1.0, tx, ty]));
+                    }
+                    combined.extend(ov_cmds);
+                    if needs_trim_translate.is_some() {
+                        combined.push(DrawCommand::PopTransform);
+                    }
+                    combined.push(DrawCommand::SetActiveCmyk(None));
+                    combined.extend(base_dl.commands.iter().cloned());
+                }
+                OverlayMode::Foreground => {
+                    combined.extend(base_dl.commands.iter().cloned());
+                    combined.push(DrawCommand::SetActiveCmyk(None));
+                    if let Some((tx, ty)) = needs_trim_translate {
+                        combined.push(DrawCommand::PushTransform([1.0, 0.0, 0.0, 1.0, tx, ty]));
+                    }
+                    combined.extend(ov_cmds);
+                    if needs_trim_translate.is_some() {
+                        combined.push(DrawCommand::PopTransform);
+                    }
+                    combined.push(DrawCommand::SetActiveCmyk(None));
+                }
+            }
+
+            let mut cloned_dl = base_dl.clone();
+            cloned_dl.commands = combined;
+            new_display_lists.push(cloned_dl);
+        }
+
+        let mut new_meta = self.pdf_metadata.clone();
+        let mut seen_font_keys: HashSet<(usize, u64)> = new_meta
+            .svg_fonts
+            .iter()
+            .map(|f| (f.len(), fnv1a_64(f)))
+            .collect();
+        for font in &overlay.pdf_metadata.svg_fonts {
+            let key = (font.len(), fnv1a_64(font));
+            if seen_font_keys.insert(key) {
+                new_meta.svg_fonts.push(Arc::clone(font));
+            }
+        }
+
+        Ok(Self {
+            pages: self.pages.clone(),
+            display_lists: new_display_lists,
+            pdf_metadata: new_meta,
+        })
+    }
 }
 
 const fn merge_pdf_standards(a: PdfStandard, b: PdfStandard) -> PdfStandard {
@@ -605,6 +709,44 @@ fn offset_display_list_tags(dl: &mut PageDisplayList, offset: u32) {
             | DrawCommand::SetActiveCmyk(_)
             | DrawCommand::PushOpacity(_)
             | DrawCommand::PopOpacity
+            | DrawCommand::PushBlendMode(_)
+            | DrawCommand::PopBlendMode
+            | DrawCommand::PushTransform(_)
+            | DrawCommand::PopTransform => {}
+        }
+    }
+}
+
+fn rewrite_overlay_commands(commands: &mut [charta_paint::DrawCommand], artifact_tag: FragmentTag) {
+    use charta_paint::DrawCommand;
+
+    for cmd in commands {
+        match cmd {
+            DrawCommand::FillRect { tag, .. }
+            | DrawCommand::FillRoundedRect { tag, .. }
+            | DrawCommand::FillLinearGradient { tag, .. }
+            | DrawCommand::FillRadialGradient { tag, .. }
+            | DrawCommand::FillConicGradient { tag, .. }
+            | DrawCommand::FillRoundedRing { tag, .. }
+            | DrawCommand::StrokeRoundedRect { tag, .. }
+            | DrawCommand::StrokeLine { tag, .. }
+            | DrawCommand::StrokeWavyLine { tag, .. }
+            | DrawCommand::DrawImage { tag, .. } => *tag = artifact_tag,
+            DrawCommand::DrawGlyphRun { run, tag, .. } => {
+                *tag = artifact_tag;
+                run.struct_node = None;
+                run.link_struct_node = None;
+                run.link_href = None;
+            }
+            DrawCommand::PushClip { .. }
+            | DrawCommand::PushClipPath { .. }
+            | DrawCommand::PushClipOut { .. }
+            | DrawCommand::PopClip
+            | DrawCommand::SetActiveCmyk(_)
+            | DrawCommand::PushOpacity(_)
+            | DrawCommand::PopOpacity
+            | DrawCommand::PushBlendMode(_)
+            | DrawCommand::PopBlendMode
             | DrawCommand::PushTransform(_)
             | DrawCommand::PopTransform => {}
         }

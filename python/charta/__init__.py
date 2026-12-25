@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import IO, Iterable, Union, overload
+from typing import Any, Callable, IO, Iterable, Mapping, Union, overload
 
 from ._charta import (
     Attachment,
@@ -47,6 +47,14 @@ __all__ = [
 
 PathLike = Union[str, os.PathLike[str]]
 CssInput = Union["CSS", str, os.PathLike[str]]
+ResourceMap = Mapping[str, Union[bytes, str]]
+UrlFetcher = Callable[[str], Any]
+
+
+def _normalize_resources(resources: ResourceMap | None) -> dict[str, bytes | str] | None:
+    if resources is None:
+        return None
+    return dict(resources)
 
 
 class Engine:
@@ -85,6 +93,8 @@ class Engine:
         description: str | None = None,
         creation_date: str | None = None,
         attachments: list[Attachment] | None = None,
+        resources: ResourceMap | None = None,
+        url_fetcher: UrlFetcher | None = None,
     ) -> bytes:
         return self._inner.render(
             html,
@@ -100,6 +110,8 @@ class Engine:
             description=description,
             creation_date=creation_date,
             attachments=attachments,
+            resources=_normalize_resources(resources),
+            url_fetcher=url_fetcher,
         )
 
     def render_profiled(
@@ -118,6 +130,8 @@ class Engine:
         description: str | None = None,
         creation_date: str | None = None,
         attachments: list[Attachment] | None = None,
+        resources: ResourceMap | None = None,
+        url_fetcher: UrlFetcher | None = None,
     ) -> tuple[bytes, RenderProfile]:
         return self._inner.render_profiled(
             html,
@@ -133,6 +147,8 @@ class Engine:
             description=description,
             creation_date=creation_date,
             attachments=attachments,
+            resources=_normalize_resources(resources),
+            url_fetcher=url_fetcher,
         )
 
     def render_document(
@@ -151,6 +167,8 @@ class Engine:
         description: str | None = None,
         creation_date: str | None = None,
         attachments: Iterable[Attachment] | None = None,
+        resources: ResourceMap | None = None,
+        url_fetcher: UrlFetcher | None = None,
     ) -> Document:
         """Lay out and paint HTML into a unified ``charta.Document``."""
         extra_css = _normalize_stylesheets(stylesheets)
@@ -170,6 +188,8 @@ class Engine:
                 description=description,
                 creation_date=creation_date,
                 attachments=att_list,
+                resources=_normalize_resources(resources),
+                url_fetcher=url_fetcher,
             )
         )
 
@@ -189,6 +209,8 @@ class Engine:
         description: str | None = None,
         creation_date: str | None = None,
         attachments: list[Attachment] | None = None,
+        resources: ResourceMap | None = None,
+        url_fetcher: UrlFetcher | None = None,
     ) -> list[bytes]:
         return self._inner.render_batch(
             htmls,
@@ -204,11 +226,13 @@ class Engine:
             description=description,
             creation_date=creation_date,
             attachments=attachments,
+            resources=_normalize_resources(resources),
+            url_fetcher=url_fetcher,
         )
 
 
 class Document:
-    """WeasyPrint-compatible laid-out document supporting page inspection, slicing, and merging."""
+    """WeasyPrint-compatible laid-out document supporting page inspection, slicing, merging, and overlays."""
 
     def __init__(self, inner: _Document) -> None:
         self._inner = inner
@@ -238,6 +262,15 @@ class Document:
         if pages is None:
             return Document(self._inner.copy(None))
         return Document(self._inner.copy(list(pages)))
+
+    def overlay(self, overlay: Document | _Document, *, background: bool = False) -> Document:
+        """Stamp ``overlay`` onto every page of this Document (cycling modulo overlay page count).
+
+        Pass ``background=True`` for letterheads/stationery behind page content, or
+        ``background=False`` (default) for foreground watermarks and stamps.
+        """
+        raw_overlay = overlay._inner if isinstance(overlay, Document) else overlay
+        return Document(self._inner.overlay(raw_overlay, background=background))
 
     def to_pdf(self) -> bytes:
         """Serialize this Document to deterministic PDF bytes."""
@@ -285,6 +318,8 @@ def render_document(
     description: str | None = None,
     creation_date: str | None = None,
     attachments: Iterable[Attachment] | None = None,
+    resources: ResourceMap | None = None,
+    url_fetcher: UrlFetcher | None = None,
 ) -> Document:
     """One-shot helper returning a laid-out, sliceable, mergeable ``Document``."""
     extra_css = _normalize_stylesheets(stylesheets)
@@ -304,6 +339,8 @@ def render_document(
             description=description,
             creation_date=creation_date,
             attachments=att_list,
+            resources=_normalize_resources(resources),
+            url_fetcher=url_fetcher,
         )
     )
 
@@ -384,6 +421,8 @@ class HTML:
         string: str | bytes | None = None,
         base_url: PathLike | None = None,
         encoding: str = "utf-8",
+        url_fetcher: UrlFetcher | None = None,
+        resources: ResourceMap | None = None,
     ) -> None:
         sources = sum(x is not None for x in (guess, filename, file_obj, string))
         if sources != 1:
@@ -392,6 +431,8 @@ class HTML:
             )
 
         self.base_dir: str | None = _resolve_base_dir(base_url)
+        self.url_fetcher: UrlFetcher | None = url_fetcher
+        self.resources: dict[str, bytes | str] | None = _normalize_resources(resources)
 
         if string is not None:
             self.html = string.decode(encoding) if isinstance(string, bytes) else string
@@ -414,6 +455,17 @@ class HTML:
                 if self.base_dir is None:
                     self.base_dir = str(path.resolve().parent)
 
+    def _effective_resources(
+        self, resources: ResourceMap | None
+    ) -> dict[str, bytes | str] | None:
+        if resources is None:
+            return self.resources
+        if self.resources is None:
+            return _normalize_resources(resources)
+        merged = dict(self.resources)
+        merged.update(resources)
+        return merged
+
     def render(
         self,
         stylesheets: Iterable[CssInput] | None = None,
@@ -429,10 +481,14 @@ class HTML:
         description: str | None = None,
         creation_date: str | None = None,
         attachments: Iterable[Attachment] | None = None,
+        resources: ResourceMap | None = None,
+        url_fetcher: UrlFetcher | None = None,
     ) -> Document:
         """Lay out and paint the HTML document into an inspectable, sliceable, mergeable ``Document``."""
         extra_css = _normalize_stylesheets(stylesheets)
         att_list = list(attachments) if attachments is not None else None
+        eff_resources = self._effective_resources(resources)
+        eff_fetcher = url_fetcher if url_fetcher is not None else self.url_fetcher
         if engine is not None:
             doc = engine.render_document(
                 self.html,
@@ -448,6 +504,8 @@ class HTML:
                 description=description,
                 creation_date=creation_date,
                 attachments=att_list,
+                resources=eff_resources,
+                url_fetcher=eff_fetcher,
             )
             return doc if isinstance(doc, Document) else Document(doc)
         return Document(
@@ -465,6 +523,8 @@ class HTML:
                 description=description,
                 creation_date=creation_date,
                 attachments=att_list,
+                resources=eff_resources,
+                url_fetcher=eff_fetcher,
             )
         )
 
@@ -485,6 +545,8 @@ class HTML:
         description: str | None = None,
         creation_date: str | None = None,
         attachments: Iterable[Attachment] | None = None,
+        resources: ResourceMap | None = None,
+        url_fetcher: UrlFetcher | None = None,
     ) -> bytes: ...
 
     @overload
@@ -504,6 +566,8 @@ class HTML:
         description: str | None = None,
         creation_date: str | None = None,
         attachments: Iterable[Attachment] | None = None,
+        resources: ResourceMap | None = None,
+        url_fetcher: UrlFetcher | None = None,
     ) -> None: ...
 
     def write_pdf(
@@ -522,10 +586,14 @@ class HTML:
         description: str | None = None,
         creation_date: str | None = None,
         attachments: Iterable[Attachment] | None = None,
+        resources: ResourceMap | None = None,
+        url_fetcher: UrlFetcher | None = None,
     ) -> bytes | None:
         """Render the HTML document to PDF bytes, a file path, or a binary file-like object."""
         extra_css = _normalize_stylesheets(stylesheets)
         att_list = list(attachments) if attachments is not None else None
+        eff_resources = self._effective_resources(resources)
+        eff_fetcher = url_fetcher if url_fetcher is not None else self.url_fetcher
         if engine is not None:
             pdf_bytes = engine.render(
                 self.html,
@@ -541,6 +609,8 @@ class HTML:
                 description=description,
                 creation_date=creation_date,
                 attachments=att_list,
+                resources=eff_resources,
+                url_fetcher=eff_fetcher,
             )
         else:
             pdf_bytes = render(
@@ -557,6 +627,8 @@ class HTML:
                 description=description,
                 creation_date=creation_date,
                 attachments=att_list,
+                resources=eff_resources,
+                url_fetcher=eff_fetcher,
             )
 
         if target is None:
@@ -582,10 +654,14 @@ class HTML:
         description: str | None = None,
         creation_date: str | None = None,
         attachments: Iterable[Attachment] | None = None,
+        resources: ResourceMap | None = None,
+        url_fetcher: UrlFetcher | None = None,
     ) -> tuple[bytes, RenderProfile]:
         """Render the HTML document and return ``(pdf_bytes, RenderProfile)``."""
         extra_css = _normalize_stylesheets(stylesheets)
         att_list = list(attachments) if attachments is not None else None
+        eff_resources = self._effective_resources(resources)
+        eff_fetcher = url_fetcher if url_fetcher is not None else self.url_fetcher
         if engine is not None:
             return engine.render_profiled(
                 self.html,
@@ -601,6 +677,8 @@ class HTML:
                 description=description,
                 creation_date=creation_date,
                 attachments=att_list,
+                resources=eff_resources,
+                url_fetcher=eff_fetcher,
             )
         return render_profiled(
             self.html,
@@ -616,4 +694,6 @@ class HTML:
             description=description,
             creation_date=creation_date,
             attachments=att_list,
+            resources=eff_resources,
+            url_fetcher=eff_fetcher,
         )

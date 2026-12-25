@@ -6,7 +6,7 @@
   <title>Charta WASM Playground — Live HTML+CSS Paged Media to PDF</title>
   <meta
     name="description"
-    content="Interactive browser-based HTML and CSS Paged Media to PDF playground powered by pure-Rust Charta WebAssembly, with PDF/UA-1, PDF/A-2b, PDF/A-3b Factur-X, and byte-for-byte determinism verification."
+    content="Interactive browser-based HTML and CSS Paged Media to PDF playground powered by pure-Rust Charta WebAssembly, with PDF/UA-1, PDF/A-2a/2b/3a/3b, PDF/A-4/4f/4e, page slicing, and byte-for-byte determinism verification."
   />
   <link
     rel="icon"
@@ -41,8 +41,13 @@
           <option value="standard">Standard PDF 1.7</option>
           <option value="tagged">Tagged PDF</option>
           <option value="pdf/ua-1">PDF/UA-1 (Accessible)</option>
+          <option value="pdf/a-2a">PDF/A-2a (Archival + Tagged)</option>
           <option value="pdf/a-2b">PDF/A-2b (Archival)</option>
+          <option value="pdf/a-3a">PDF/A-3a (Archival + Tagged + Factur-X)</option>
           <option value="pdf/a-3b">PDF/A-3b (Archival + Factur-X)</option>
+          <option value="pdf/a-4">PDF/A-4 (PDF 2.0 Archival)</option>
+          <option value="pdf/a-4f">PDF/A-4f (PDF 2.0 + Embedded Files)</option>
+          <option value="pdf/a-4e">PDF/A-4e (PDF 2.0 Engineering)</option>
         </select>
       </label>
 
@@ -98,6 +103,11 @@
       <label class="option-field option-field-sm">
         <span>Override Lang</span>
         <input id="metaLangInput" type="text" placeholder="e.g. en" />
+      </label>
+
+      <label class="option-field option-field-sm">
+        <span>Page Range</span>
+        <input id="pageRangeInput" type="text" placeholder="e.g. 1-2,4 (all)" />
       </label>
 
       <div class="option-field">

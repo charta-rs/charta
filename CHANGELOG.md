@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Safe Opt-In Virtual Resource Loading (`charta-layout`, `charta-pdf`, `charta-py`, `charta-wasm`):**
+  - Added `ResourceKind::{Stylesheet, Font, Image, Attachment}`, `ResourceLoader: Send + Sync`, and `MemoryResourceLoader` (exact + stripped query/fragment + `./` normalized lookup) queried before `base_dir` across `<link rel="stylesheet">`, recursive `@import` (with virtual URL cycle protection), `@font-face`, `<img>`, CSS `background-image`, `list-style-image`, and `<link rel="attachment">`, keeping Charta strictly offline by default.
+  - Added Python `resources: Mapping[str, bytes | str]` (zero GIL overhead) and WeasyPrint-compatible `url_fetcher` callback (accepting `bytes`, `str`, WeasyPrint `{"string": ...}` / `{"file_obj": ...}` dicts, file-like objects, or `None`) across `HTML`, `Engine`, and module render helpers.
+  - Added WASM `ChartaEngine::{registerResource, clearResources}` and `CoreWasmEngine::{register_resource, clear_resources}`.
+- **Modern CSS Color 4, Visual Effects, Variable Fonts, Bookmarks & Multilingual Hyphenation (`charta-css`, `charta-layout`, `charta-paint`, `charta-pdf-backend`):**
+  - Full CSS Color 4 & 5 color parsing and gamut-clamped sRGB conversion (`crates/charta-css/src/color4.rs`): `hsl()`/`hsla()`, `hwb()`, `oklab()`, `oklch()`, `lab()`, `lch()`, and `color-mix(in <space> [<hue> hue], ...)`.
+  - Native PDF blend modes (`mix-blend-mode` — all 16 W3C/PDF modes wired through stacking contexts, fragment layers, display lists, and `krilla::blend::BlendMode`), vector `text-shadow` (reverse author order, artifact-tagged for PDF/UA-1, multi-pass soft halo when blurred), `font-variation-settings` (forwarded to `parley` `FontVariations`), and `-weasy-bookmark-{level,label,state}` aliases.
+  - Expanded embedded pure-Rust Knuth-Liang hyphenation (`crates/charta-layout/src/hyphenation.rs`) with Spanish (`es`), Italian (`it`), Dutch (`nl`), and Portuguese (`pt`) pattern tables alongside `en`, `de`, and `fr`.
+- **`Document::overlay` Watermark & Letterhead Stamping (`charta-pdf`, `charta-cli`, `charta-py`, `charta-wasm`):**
+  - Added `OverlayMode::{Background, Foreground}` and `Document::overlay(&self, overlay, mode)` cycling overlay pages modulo `overlay.page_count()` (supporting 1-page stamps and 2-page recto/verso stationery), automatically retagging overlay draw commands as PDF/UA-1 artifacts (`ArtifactKind::Background` / `PaginationOther`), aligning onto prepress `trim_box` offsets, resetting CMYK state at boundaries, and deduplicating embedded SVG fonts.
+  - Exposed via CLI (`--watermark-html <file>` and `--background-html <file>`, tracked in `charta watch`), Python (`Document.overlay(other, background=...)`), and WASM (`WasmDocument.overlay(other, background)`).
+- **WASM Playground & Migration Guide Refresh (`playground/`, `docs/weasyprint-migration.md`):**
+  - Added `PDF/A-2a`, `PDF/A-3a`, `PDF/A-4`, `PDF/A-4f`, and `PDF/A-4e` profile selectors, optional 1-based Page Range slicing (`layoutDocument` + `renderPages`), and a new `Editorial & Pre-Press Showcase` preset to the WASM Playground; added end-to-end regression suite `crates/charta/tests/v04_features.rs`.
+
+### Performance
+- **Text Shaping & Font Fallback Optimization (`crates/charta-layout`):**
+  - Pre-warmed `fontique`'s default (`locale = None`) `FallbackMap` entries for common Unicode scripts (`Latn`, `Zyyy`, `Zinh`, `Hani`, `Cyrl`, `Grek`, `Arab`, `Hebr`, `Deva`, `Thai`) once per system-font `Collection`, eliminating repeated uncached Fontconfig `FcFontMatch` calls triggered by `<html lang="...">` on untracked locales, and added a single-text-item fast path in `PreparedInline::prepare_with_indent` avoiding duplicate style resolution and span pushes (100% byte-for-byte identical SHA-256 PDF output):
+  - `benchmarks/corpus/02_financial_report.html` (114 pages / 2,600 rows): `2,437.32 ms -> 522.23 ms` (**4.67x faster**; `table sizing` `1,788.02 ms -> 45.64 ms`, **39.2x faster**)
+  - `templates/multipage-report.html` (6 pages): `127.72 ms -> 39.76 ms` (**3.21x faster**)
+  - `templates/invoice-factur-x.html` (1 page): `47.35 ms -> 15.87 ms` (**2.98x faster**)
+  - `templates/resume.html` (1 page): `29.76 ms -> 13.23 ms` (**2.25x faster**)
+
 ## [0.3.0] - 2026-12-25
 
 ### Added

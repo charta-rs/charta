@@ -362,6 +362,52 @@ pub fn parse_color(input: &mut Parser<'_, '_>) -> Result<ColorValue, CssParseErr
                 .map_err(|_: cssparser::ParseError<'_, ()>| CssParseError)
                 .map(ColorValue::Color)
         }
+        Token::Function(name)
+            if name.eq_ignore_ascii_case("hsl") || name.eq_ignore_ascii_case("hsla") =>
+        {
+            input
+                .parse_nested_block(|args| {
+                    crate::color4::parse_hsl_args(args).map_err(|_| args.new_custom_error(()))
+                })
+                .map_err(|_: cssparser::ParseError<'_, ()>| CssParseError)
+                .map(ColorValue::Color)
+        }
+        Token::Function(name) if name.eq_ignore_ascii_case("hwb") => input
+            .parse_nested_block(|args| {
+                crate::color4::parse_hwb_args(args).map_err(|_| args.new_custom_error(()))
+            })
+            .map_err(|_: cssparser::ParseError<'_, ()>| CssParseError)
+            .map(ColorValue::Color),
+        Token::Function(name) if name.eq_ignore_ascii_case("oklab") => input
+            .parse_nested_block(|args| {
+                crate::color4::parse_oklab_args(args).map_err(|_| args.new_custom_error(()))
+            })
+            .map_err(|_: cssparser::ParseError<'_, ()>| CssParseError)
+            .map(ColorValue::Color),
+        Token::Function(name) if name.eq_ignore_ascii_case("oklch") => input
+            .parse_nested_block(|args| {
+                crate::color4::parse_oklch_args(args).map_err(|_| args.new_custom_error(()))
+            })
+            .map_err(|_: cssparser::ParseError<'_, ()>| CssParseError)
+            .map(ColorValue::Color),
+        Token::Function(name) if name.eq_ignore_ascii_case("lab") => input
+            .parse_nested_block(|args| {
+                crate::color4::parse_lab_args(args).map_err(|_| args.new_custom_error(()))
+            })
+            .map_err(|_: cssparser::ParseError<'_, ()>| CssParseError)
+            .map(ColorValue::Color),
+        Token::Function(name) if name.eq_ignore_ascii_case("lch") => input
+            .parse_nested_block(|args| {
+                crate::color4::parse_lch_args(args).map_err(|_| args.new_custom_error(()))
+            })
+            .map_err(|_: cssparser::ParseError<'_, ()>| CssParseError)
+            .map(ColorValue::Color),
+        Token::Function(name) if name.eq_ignore_ascii_case("color-mix") => input
+            .parse_nested_block(|args| {
+                crate::color4::parse_color_mix_args(args).map_err(|_| args.new_custom_error(()))
+            })
+            .map_err(|_: cssparser::ParseError<'_, ()>| CssParseError)
+            .map(ColorValue::Color),
         Token::Function(name) if name.eq_ignore_ascii_case("device-cmyk") => input
             .parse_nested_block(|args| {
                 crate::modern::parse_device_cmyk_args(args).map_err(|_| args.new_custom_error(()))

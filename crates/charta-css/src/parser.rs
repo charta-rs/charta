@@ -10,11 +10,12 @@ use cssparser::{
 
 use crate::modern::{
     BoxDecorationBreak, ColumnCount, ColumnFill, ColumnSpan, FontFeatureSetting,
-    FontVariantNumeric, Hyphens, PageMarks, RawClipPath, RawColumnWidth, RawColumnsShorthand,
-    RawPageBleed, TextOverflow, parse_box_decoration_break, parse_clip_path, parse_column_count,
-    parse_column_fill, parse_column_span, parse_column_width, parse_columns_shorthand,
-    parse_font_feature_settings, parse_font_variant_numeric, parse_hyphens, parse_page_bleed,
-    parse_page_marks, parse_text_overflow, parse_word_spacing,
+    FontVariantNumeric, FontVariationSetting, Hyphens, MixBlendMode, PageMarks, RawClipPath,
+    RawColumnWidth, RawColumnsShorthand, RawPageBleed, RawTextShadow, TextOverflow,
+    parse_box_decoration_break, parse_clip_path, parse_column_count, parse_column_fill,
+    parse_column_span, parse_column_width, parse_columns_shorthand, parse_font_feature_settings,
+    parse_font_variant_numeric, parse_font_variation_settings, parse_hyphens, parse_mix_blend_mode,
+    parse_page_bleed, parse_page_marks, parse_text_overflow, parse_text_shadow, parse_word_spacing,
 };
 use crate::selector::{Selector, parse_selector_list};
 use crate::values::{
@@ -363,6 +364,10 @@ pub enum Property {
     OutlineColor(ColorValue),
     OutlineOffset(Length),
     ClipPath(RawClipPath),
+    // v0.4.0 properties:
+    MixBlendMode(MixBlendMode),
+    TextShadow(Vec<RawTextShadow>),
+    FontVariationSettings(Vec<FontVariationSetting>),
     /// A CSS custom property declaration (`--name: <raw value>`).
     Custom {
         name: String,
@@ -2048,9 +2053,15 @@ pub(crate) fn parse_property(
         "clear" => parse_clear_mode(input).map(Property::Clear),
         "string-set" => parse_string_set(input).map(Property::StringSet),
         "content" => parse_content_value(input).map(Property::Content),
-        "bookmark-level" => parse_bookmark_level(input).map(Property::BookmarkLevel),
-        "bookmark-label" => parse_bookmark_label(input).map(Property::BookmarkLabel),
-        "bookmark-state" => parse_bookmark_state(input).map(Property::BookmarkState),
+        "bookmark-level" | "-weasy-bookmark-level" => {
+            parse_bookmark_level(input).map(Property::BookmarkLevel)
+        }
+        "bookmark-label" | "-weasy-bookmark-label" => {
+            parse_bookmark_label(input).map(Property::BookmarkLabel)
+        }
+        "bookmark-state" | "-weasy-bookmark-state" => {
+            parse_bookmark_state(input).map(Property::BookmarkState)
+        }
         "counter-reset" => parse_counter_ops(input, 0).map(Property::CounterReset),
         "counter-increment" => parse_counter_ops(input, 1).map(Property::CounterIncrement),
         "break-before" | "page-break-before" => parse_break_rule(input).map(Property::BreakBefore),
@@ -2074,11 +2085,16 @@ pub(crate) fn parse_property(
         "font-variant-numeric" => {
             parse_font_variant_numeric(input).map(Property::FontVariantNumeric)
         }
+        "font-variation-settings" => {
+            parse_font_variation_settings(input).map(Property::FontVariationSettings)
+        }
         "word-spacing" => parse_word_spacing(input).map(Property::WordSpacing),
         "box-decoration-break" => {
             parse_box_decoration_break(input).map(Property::BoxDecorationBreak)
         }
         "text-overflow" => parse_text_overflow(input).map(Property::TextOverflow),
+        "text-shadow" => parse_text_shadow(input).map(Property::TextShadow),
+        "mix-blend-mode" => parse_mix_blend_mode(input).map(Property::MixBlendMode),
         "outline" => parse_border_shorthand(input).map(Property::Outline),
         "outline-width" => parse_border_width(input).map(Property::OutlineWidth),
         "outline-style" => parse_border_style(input).map(Property::OutlineStyle),
@@ -2261,9 +2277,15 @@ fn is_supported_property_name(lower_name: &str) -> bool {
             | "hyphens"
             | "font-feature-settings"
             | "font-variant-numeric"
+            | "font-variation-settings"
             | "word-spacing"
             | "box-decoration-break"
             | "text-overflow"
+            | "text-shadow"
+            | "mix-blend-mode"
+            | "-weasy-bookmark-level"
+            | "-weasy-bookmark-label"
+            | "-weasy-bookmark-state"
             | "outline"
             | "outline-width"
             | "outline-style"

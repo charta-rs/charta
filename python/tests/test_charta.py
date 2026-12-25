@@ -264,3 +264,70 @@ def test_document_render_copy_merge_and_enterprise_pdf_standards(tmp_path: Path)
     assert pdf_a4.endswith(b"%%EOF") or pdf_a4.endswith(b"%%EOF\n")
     assert b"pdfaid:part>4</pdfaid:part" in pdf_a4
 
+
+def test_resources_url_fetcher_and_document_overlay() -> None:
+    html = """<!DOCTYPE html>
+    <html lang="en">
+      <head>
+        <title>Resources &amp; Overlay Test</title>
+        <link rel="stylesheet" href="https://assets.example.test/brand.css" />
+        <style>@page { size: 300pt 200pt; margin: 20pt; } .p2 { break-before: page; }</style>
+      </head>
+      <body>
+        <h1>Page One</h1>
+        <img src="https://assets.example.test/badge.svg" alt="Badge" width="32" height="16" />
+        <h1 class="p2">Page Two</h1>
+      </body>
+    </html>"""
+
+    svg_bytes = (
+        b'<svg xmlns="http://www.w3.org/2000/svg" width="32" height="16" viewBox="0 0 32 16">'
+        b'<title>Badge</title><rect width="32" height="16" fill="#0f4c81"/></svg>'
+    )
+    css_text = "h1 { color: oklch(45% 0.16 250); }"
+
+    # 1. Static in-memory resources map
+    pdf_offline = HTML(string=html).write_pdf()
+    pdf_res = HTML(
+        string=html,
+        resources={
+            "https://assets.example.test/brand.css": css_text,
+            "https://assets.example.test/badge.svg": svg_bytes,
+        },
+    ).write_pdf()
+    assert_valid_pdf(pdf_res)
+    assert pdf_res != pdf_offline
+
+    # 2. WeasyPrint-compatible url_fetcher returning dict("string") and dict("file_obj")
+    seen_urls: list[str] = []
+
+    def fetcher(url: str) -> object:
+        seen_urls.append(url)
+        if url.endswith("brand.css"):
+            return {"string": css_text, "mime_type": "text/css"}
+        if url.endswith("badge.svg"):
+            return {"file_obj": io.BytesIO(svg_bytes), "mime_type": "image/svg+xml"}
+        return None
+
+    pdf_fetched = HTML(string=html, url_fetcher=fetcher).write_pdf()
+    assert_valid_pdf(pdf_fetched)
+    assert pdf_fetched == pdf_res
+    assert any(u.endswith("brand.css") for u in seen_urls)
+    assert any(u.endswith("badge.svg") for u in seen_urls)
+
+    # Non-callable url_fetcher raises TypeError
+    with pytest.raises(TypeError):
+        HTML(string="<h1>Bad</h1>", url_fetcher="not-callable").write_pdf()  # type: ignore[arg-type]
+
+    # 3. Document.overlay (background letterhead + foreground watermark)
+    base_doc = HTML(string=html, resources={"https://assets.example.test/brand.css": css_text, "https://assets.example.test/badge.svg": svg_bytes}).render(pdf_standard="pdf/ua-1")
+    bg_doc = HTML(string="<html><body><div style='color:#ccc'>LETTERHEAD</div></body></html>").render()
+    wm_doc = HTML(string="<html><body><div style='opacity:0.2'>DRAFT</div></body></html>").render()
+
+    stamped = base_doc.overlay(bg_doc, background=True).overlay(wm_doc, background=False)
+    assert stamped.page_count == 2
+    stamped_pdf = stamped.write_pdf()
+    assert_valid_pdf(stamped_pdf)
+    assert stamped_pdf != base_doc.write_pdf()
+
+

@@ -6,12 +6,12 @@
 use charta_css::{
     BackgroundPosition, BackgroundRepeat, BackgroundSize, BorderCmykColors, BorderSide,
     BorderStyle, Borders, BoxShadow, ClipPath, CmykColor, Color, CornerRadii, GradientDirection,
-    GradientStop, HorizontalSide, PageMarks, PageSize, Pt, RadialShape, RadialSize,
+    GradientStop, HorizontalSide, MixBlendMode, PageMarks, PageSize, Pt, RadialShape, RadialSize,
     TextDecorationStyle, VerticalSide,
 };
 use charta_layout::{
     ArtifactKind, FragmentKind, FragmentTag, ImageSource, LayoutDocument, LinkAnnotation,
-    PageFragment, Rect, ResolvedBackgroundLayer, RunDecorationLine, ShapedGlyphRun,
+    PageFragment, Rect, ResolvedBackgroundLayer, RunDecorationLine, RunDecorations, ShapedGlyphRun,
 };
 #[cfg(feature = "parallel")]
 use rayon::prelude::*;
@@ -140,6 +140,10 @@ pub enum DrawCommand {
     PushOpacity(f32),
     /// Pops the most recently pushed opacity group.
     PopOpacity,
+    /// Pushes a PDF blend mode (`mix-blend-mode`).
+    PushBlendMode(MixBlendMode),
+    /// Pops the most recently pushed blend mode.
+    PopBlendMode,
     /// Pushes a 2D affine transformation matrix `[a, b, c, d, tx, ty]` in PDF points.
     PushTransform([f32; 6]),
     /// Pops the most recently pushed transformation matrix.
@@ -317,6 +321,9 @@ pub fn paint_page(page: &PageFragment) -> PageDisplayList {
                     let base_y = Pt(fragment.rect.y.raw() + run.baseline_offset.raw());
 
                     if run.color.a > 0 && !run.glyphs.is_empty() {
+                        if !run.text_shadows.is_empty() {
+                            emit_text_shadows(run, run_x, base_y, &mut commands);
+                        }
                         let cmd_tag = match fragment.tag {
                             FragmentTag::Artifact(kind) => FragmentTag::Artifact(kind),
                             other => run.struct_node.map_or(other, FragmentTag::Struct),
@@ -392,6 +399,8 @@ pub fn paint_page(page: &PageFragment) -> PageDisplayList {
             }
             FragmentKind::PushOpacity(o) => commands.push(DrawCommand::PushOpacity(*o)),
             FragmentKind::PopOpacity => commands.push(DrawCommand::PopOpacity),
+            FragmentKind::PushBlendMode(mode) => commands.push(DrawCommand::PushBlendMode(*mode)),
+            FragmentKind::PopBlendMode => commands.push(DrawCommand::PopBlendMode),
             FragmentKind::PushTransform(m) => commands.push(DrawCommand::PushTransform(*m)),
             FragmentKind::PopTransform => commands.push(DrawCommand::PopTransform),
         }
@@ -414,6 +423,78 @@ pub fn paint_page(page: &PageFragment) -> PageDisplayList {
         bleed_box,
         commands,
         links,
+    }
+}
+
+/// Emits CSS `text-shadow` passes in reverse author order behind a glyph run, tagged as
+/// pagination/decorative artifacts so PDF/UA screen readers never duplicate shadowed text.
+fn emit_text_shadows(run: &ShapedGlyphRun, run_x: Pt, base_y: Pt, out: &mut Vec<DrawCommand>) {
+    let shadow_tag = FragmentTag::Artifact(ArtifactKind::Layout);
+    for shadow in run.text_shadows.iter().rev() {
+        let base_color = shadow.color.unwrap_or(run.color);
+        if base_color.a == 0 {
+            continue;
+        }
+        let ox = run_x.raw() + shadow.offset_x.raw();
+        let oy = base_y.raw() + shadow.offset_y.raw();
+        let blur = shadow.blur_radius.raw().max(0.0);
+
+        if blur <= 0.25 {
+            let mut srun = run.clone();
+            srun.color = base_color;
+            srun.cmyk_color = None;
+            srun.text_shadows.clear();
+            srun.decorations = RunDecorations::default();
+            srun.link_href = None;
+            srun.struct_node = None;
+            srun.link_struct_node = None;
+            out.push(DrawCommand::DrawGlyphRun {
+                x: Pt(ox),
+                y: Pt(oy),
+                run: srun,
+                tag: shadow_tag,
+            });
+        } else {
+            // Pure-vector soft halo: outer 8-point ring + softer core pass.
+            let ring_r = (blur * 0.45).min(6.0);
+            let ring_alpha = ((f32::from(base_color.a) * 0.14).round() as u8).max(1);
+            let core_alpha = ((f32::from(base_color.a) * 0.35).round() as u8).max(1);
+            let diag = ring_r * std::f32::consts::FRAC_1_SQRT_2;
+            let offsets = [
+                (ring_r, 0.0),
+                (-ring_r, 0.0),
+                (0.0, ring_r),
+                (0.0, -ring_r),
+                (diag, diag),
+                (-diag, diag),
+                (diag, -diag),
+                (-diag, -diag),
+            ];
+            let mut template = run.clone();
+            template.cmyk_color = None;
+            template.text_shadows.clear();
+            template.decorations = RunDecorations::default();
+            template.link_href = None;
+            template.struct_node = None;
+            template.link_struct_node = None;
+
+            template.color = Color::rgba(base_color.r, base_color.g, base_color.b, ring_alpha);
+            for (dx, dy) in offsets {
+                out.push(DrawCommand::DrawGlyphRun {
+                    x: Pt(ox + dx),
+                    y: Pt(oy + dy),
+                    run: template.clone(),
+                    tag: shadow_tag,
+                });
+            }
+            template.color = Color::rgba(base_color.r, base_color.g, base_color.b, core_alpha);
+            out.push(DrawCommand::DrawGlyphRun {
+                x: Pt(ox),
+                y: Pt(oy),
+                run: template,
+                tag: shadow_tag,
+            });
+        }
     }
 }
 
