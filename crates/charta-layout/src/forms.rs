@@ -4,17 +4,58 @@
 //! Renders crisp vector form widgets using existing [`BlockNode`] / [`FragmentKind::Box`]
 //! / [`InlineItem`] primitives while honoring author CSS dimensions, borders,
 //! backgrounds, colors, and typography.
+//!
+//! Decorative widget glyphs (select dropdown indicator, checkbox checkmark, password
+//! mask dots) are drawn as pure vector geometry (`clip-path` polygons / rounded boxes)
+//! tagged as layout artifacts, so they never depend on font glyph coverage and can
+//! never produce a `.notdef` glyph under PDF/UA or PDF/A on any OS font set.
 
 use charta_css::{
-    BorderSide, BorderStyle, Borders, BoxSizing, Color, ComputedStyle, CornerRadii, Display,
-    InsetValue, Overflow, Position, Pt, SizeValue, StyleTree, TextAlign, WhiteSpace,
+    BorderSide, BorderStyle, Borders, BoxSizing, ClipFillRule, ClipPath, Color, ComputedStyle,
+    CornerRadii, Display, InsetValue, LengthOrPercent, Overflow, Position, Pt, SizeValue,
+    StyleTree, TextAlign, WhiteSpace,
 };
 use charta_dom::{Document, ElementData, NodeData, NodeId};
 
-use crate::FragmentTag;
 use crate::block::{BlockChild, BlockNode};
 use crate::inline::{ActiveDecorations, InlineItem};
 use crate::media::resolve_background_layers;
+use crate::{ArtifactKind, FragmentTag};
+
+/// Tag for purely decorative vector widget geometry (excluded from the PDF/UA structure tree).
+const DECORATIVE_TAG: FragmentTag = FragmentTag::Artifact(ArtifactKind::Layout);
+
+/// Upper bound on synthesized password mask dots (keeps fragment counts bounded for hostile input).
+const MAX_PASSWORD_DOTS: usize = 256;
+
+/// Builds the style of a filled vector polygon of `width` x `height` points, where `points`
+/// are given in unit coordinates (`0.0..=1.0`) relative to the shape's border box.
+fn vector_polygon_style(
+    width: f32,
+    height: f32,
+    color: Color,
+    points: &[(f32, f32)],
+) -> ComputedStyle {
+    ComputedStyle {
+        display: Display::Block,
+        width: SizeValue::Length(Pt(width)),
+        height: SizeValue::Length(Pt(height)),
+        background_color: color,
+        clip_path: ClipPath::Polygon {
+            fill_rule: ClipFillRule::NonZero,
+            points: points
+                .iter()
+                .map(|&(x, y)| {
+                    (
+                        LengthOrPercent::Length(Pt(x * width)),
+                        LengthOrPercent::Length(Pt(y * height)),
+                    )
+                })
+                .collect(),
+        },
+        ..ComputedStyle::default()
+    }
+}
 
 const DEFAULT_CONTROL_BORDER: Color = Color::rgb(156, 163, 175); // #9ca3af
 const DEFAULT_ACCENT: Color = Color::rgb(37, 99, 235); // #2563eb
@@ -197,9 +238,14 @@ fn build_input(
             Some(build_button_node(el, style, background_layers, tag, label))
         }
         "password" => {
-            let raw_val = el.attr("value").unwrap_or("");
-            let masked: String = raw_val.chars().map(|_| '•').collect();
-            Some(build_text_input(el, style, background_layers, tag, &masked))
+            let mask_len = el.attr("value").map_or(0, |v| v.chars().count());
+            Some(build_password_input(
+                el,
+                style,
+                background_layers,
+                tag,
+                mask_len,
+            ))
         }
         _ => {
             // text, email, url, tel, search, number, date, time, etc.
@@ -279,6 +325,71 @@ fn build_text_input(
     }
 }
 
+/// Builds a password input whose mask is drawn as vector dots (rounded boxes) rather than
+/// `U+2022 BULLET` text, so it never depends on font glyph coverage.
+fn build_password_input(
+    el: &ElementData,
+    style: ComputedStyle,
+    background_layers: Vec<crate::ResolvedBackgroundLayer>,
+    tag: FragmentTag,
+    mask_len: usize,
+) -> BlockNode {
+    if mask_len == 0 {
+        return build_text_input(el, style, background_layers, tag, "");
+    }
+    // A single space keeps the control's line box height identical to a text input.
+    let mut node = build_text_input(el, style, background_layers, tag, " ");
+    node.style.position = Position::Relative;
+    node.style.overflow_x = Overflow::Hidden;
+    node.style.overflow_y = Overflow::Hidden;
+
+    let font_size = node.style.font_size.raw().max(1.0);
+    let line_h = font_size * node.style.line_height.max(0.0);
+    let dot_d = (font_size * 0.42).max(2.0);
+    let step = (font_size * 0.62).max(dot_d + 0.5);
+    let pad = node.style.padding;
+    let bw = node.style.borders;
+    let border_box_w = node.style.width.resolve(Pt(140.0)).map_or(140.0, Pt::raw);
+    let content_w = (border_box_w
+        - pad.left.raw()
+        - pad.right.raw()
+        - bw.left.width.raw()
+        - bw.right.width.raw())
+    .max(step);
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "finite, non-negative and clamped to MAX_PASSWORD_DOTS"
+    )]
+    let fit = ((content_w / step)
+        .floor()
+        .clamp(1.0, MAX_PASSWORD_DOTS as f32)) as usize;
+    let count = mask_len.min(fit);
+
+    let top = pad.top.raw() + ((line_h - dot_d) * 0.5).max(0.0);
+    for i in 0..count {
+        #[allow(
+            clippy::cast_precision_loss,
+            reason = "i is bounded by MAX_PASSWORD_DOTS"
+        )]
+        let left = pad.left.raw() + i as f32 * step + (step - dot_d) * 0.5;
+        let dot_style = ComputedStyle {
+            display: Display::Block,
+            position: Position::Absolute,
+            left: InsetValue::Length(Pt(left)),
+            top: InsetValue::Length(Pt(top)),
+            width: SizeValue::Length(Pt(dot_d)),
+            height: SizeValue::Length(Pt(dot_d)),
+            background_color: node.style.color,
+            border_radius: CornerRadii::uniform(Pt(dot_d * 0.5)),
+            ..ComputedStyle::default()
+        };
+        node.children
+            .push(BlockChild::Block(empty_block(dot_style, DECORATIVE_TAG)));
+    }
+    node
+}
+
 fn build_checkbox(el: &ElementData, mut style: ComputedStyle, tag: FragmentTag) -> BlockNode {
     let checked = el.attr("checked").is_some();
     let size = style
@@ -312,14 +423,25 @@ fn build_checkbox(el: &ElementData, mut style: ComputedStyle, tag: FragmentTag) 
     style.padding = charta_css::Edges::default();
 
     let children = if checked {
-        let mut check_style = style.clone();
-        check_style.color = Color::WHITE;
-        check_style.font_size = Pt((size * 0.78).max(6.0));
-        check_style.line_height = 1.0;
-        check_style.text_align = TextAlign::Center;
-        check_style.borders = Borders::default();
-        check_style.background_color = Color::TRANSPARENT;
-        vec![make_inline_child(String::from("✓"), check_style, tag, true)]
+        // Vector checkmark polygon filling the content box (border-box minus borders).
+        let border_w = style.borders.left.width.raw() + style.borders.right.width.raw();
+        let border_h = style.borders.top.width.raw() + style.borders.bottom.width.raw();
+        let inner_w = (size - border_w).max(1.0);
+        let inner_h = (size - border_h).max(1.0);
+        let check_style = vector_polygon_style(
+            inner_w,
+            inner_h,
+            Color::WHITE,
+            &[
+                (0.14, 0.52),
+                (0.27, 0.39),
+                (0.42, 0.54),
+                (0.73, 0.23),
+                (0.86, 0.36),
+                (0.42, 0.80),
+            ],
+        );
+        vec![BlockChild::Block(empty_block(check_style, DECORATIVE_TAG))]
     } else {
         Vec::new()
     };
@@ -374,7 +496,7 @@ fn build_radio(el: &ElementData, mut style: ComputedStyle, tag: FragmentTag) -> 
             border_radius: CornerRadii::uniform(Pt(dot_d * 0.5)),
             ..ComputedStyle::default()
         };
-        vec![BlockChild::Block(empty_block(dot_style, tag))]
+        vec![BlockChild::Block(empty_block(dot_style, DECORATIVE_TAG))]
     } else {
         style.padding = charta_css::Edges::default();
         Vec::new()
@@ -659,18 +781,23 @@ fn build_select(
     text_style.background_color = Color::TRANSPARENT;
     text_style.white_space = WhiteSpace::NoWrap;
 
-    let mut chevron_style = text_style.clone();
+    // Draw the dropdown indicator as a pure vector downward triangle (never a font glyph).
+    let font_size = style.font_size.raw().max(1.0);
+    let tri_w = (font_size * 0.55).clamp(4.0, 8.0);
+    let tri_h = (tri_w * 0.6).max(2.5);
+    let mut chevron_style = vector_polygon_style(
+        tri_w,
+        tri_h,
+        DEFAULT_BUTTON_BORDER,
+        &[(0.0, 0.0), (1.0, 0.0), (0.5, 1.0)],
+    );
     chevron_style.position = Position::Absolute;
-    chevron_style.right = InsetValue::Length(Pt(4.0));
-    chevron_style.top = InsetValue::Length(Pt(style.padding.top.raw()));
-    chevron_style.color = DEFAULT_BUTTON_BORDER;
-    let mut chevron = empty_block(chevron_style.clone(), tag);
-    chevron.children.push(make_inline_child(
-        String::from("▾"),
-        chevron_style,
-        tag,
-        true,
-    ));
+    chevron_style.right = InsetValue::Length(Pt(4.5));
+    chevron_style.top = InsetValue::Length(Pt::ZERO);
+    chevron_style.bottom = InsetValue::Length(Pt::ZERO);
+    chevron_style.margin_top_auto = true;
+    chevron_style.margin_bottom_auto = true;
+    let chevron = empty_block(chevron_style, DECORATIVE_TAG);
 
     BlockNode {
         id: doc
@@ -814,6 +941,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn renders_all_html_form_controls_deterministically() {
         let html = r#"
             <fieldset>
@@ -865,12 +993,64 @@ mod tests {
         );
         assert!(!joined.contains("secret"), "hidden input leaked: {joined}");
         assert!(joined.contains("Alice"), "text input missing: {joined}");
-        assert!(joined.contains("••••"), "password mask missing: {joined}");
+        assert!(
+            !joined.contains("abcd"),
+            "plaintext password leaked: {joined}"
+        );
+        assert!(
+            !joined.contains('\u{2022}')
+                && !joined.contains('\u{2713}')
+                && !joined.contains('\u{25BE}'),
+            "form controls must not synthesize non-ASCII text glyphs: {joined}"
+        );
         assert!(joined.contains("Email"), "placeholder missing: {joined}");
-        assert!(joined.contains('✓'), "checkbox check missing: {joined}");
         assert!(joined.contains("Save"), "submit label missing: {joined}");
         assert!(joined.contains("Two"), "selected option missing: {joined}");
-        assert!(joined.contains('▾'), "select chevron missing: {joined}");
+
+        // Verify vector polygon clip paths were emitted for the checkbox checkmark (6 pts)
+        // and the select dropdown triangle (3 pts).
+        let polygon_point_counts: Vec<usize> = p0
+            .fragments
+            .iter()
+            .filter_map(|f| match &f.kind {
+                FragmentKind::PushClipPath {
+                    shape: ClipPath::Polygon { points, .. },
+                } => Some(points.len()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            polygon_point_counts.contains(&6),
+            "expected 6-point vector checkbox checkmark, got {polygon_point_counts:?}"
+        );
+        assert!(
+            polygon_point_counts.contains(&3),
+            "expected 3-point vector select dropdown triangle, got {polygon_point_counts:?}"
+        );
+
+        // Verify password mask emitted 4 circular vector dots for "abcd".
+        let pw_dot_count = p0
+            .fragments
+            .iter()
+            .filter(|f| {
+                matches!(
+                    f.kind,
+                    FragmentKind::Box {
+                        background,
+                        border_radius,
+                        ..
+                    } if background == Color::BLACK
+                        && !border_radius.is_zero()
+                        && (f.rect.width.raw() - f.rect.height.raw()).abs() < 0.01
+                        && f.rect.width.raw() <= 8.0
+                        && f.tag == DECORATIVE_TAG
+                )
+            })
+            .count();
+        assert_eq!(
+            pw_dot_count, 4,
+            "expected 4 vector password mask dots for 'abcd'"
+        );
 
         // Check meter warning amber fill was emitted.
         let has_amber = p0.fragments.iter().any(|f| {

@@ -199,6 +199,14 @@ pub(crate) enum InlineItem {
     },
     /// A CSS GCPM `float: footnote` inline call marker + deferred footnote body.
     FootnoteCall(Box<FootnoteItem>),
+    /// A synthesized inline list marker (`list-style-position: inside`) with an ASCII fallback
+    /// used when the resolved font lacks coverage for the primary Unicode bullet glyph.
+    ListMarker {
+        text: &'static str,
+        fallback: &'static str,
+        style: ComputedStyle,
+        struct_node: Option<StructNodeId>,
+    },
 }
 
 /// Cached shaped glyph sequence for an inserted hyphen (`-`) or ellipsis (`…` / `...`).
@@ -302,6 +310,26 @@ impl PreparedInline {
                 empty: true,
             };
         }
+
+        let mut resolved_markers: Vec<&'static str> = Vec::new();
+        for item in items {
+            if let InlineItem::ListMarker {
+                text,
+                fallback,
+                style,
+                ..
+            } = item
+            {
+                let probe = text.trim_end();
+                let chosen = if font_covers_text(style, probe, font_cx, layout_cx) {
+                    *text
+                } else {
+                    *fallback
+                };
+                resolved_markers.push(chosen);
+            }
+        }
+        let mut marker_idx = 0usize;
 
         let root_families = to_parley_families(&block_style.font_family);
         let root_features = build_font_features(block_style);
@@ -539,6 +567,39 @@ impl PreparedInline {
                         raw.push_str(pushed);
                     }
                     builder.push_text(pushed);
+                    builder.pop_style_span();
+                }
+                InlineItem::ListMarker {
+                    fallback,
+                    style,
+                    struct_node,
+                    ..
+                } => {
+                    any_preserved = true;
+                    let chosen = resolved_markers
+                        .get(marker_idx)
+                        .copied()
+                        .unwrap_or(*fallback);
+                    marker_idx += 1;
+                    let families = to_parley_families(&style.font_family);
+                    let features = build_font_features(style);
+                    let span_style = make_text_style(
+                        style,
+                        &families,
+                        &features,
+                        true,
+                        0,
+                        0,
+                        0,
+                        1.0,
+                        *struct_node,
+                        None,
+                    );
+                    builder.push_style_span(span_style);
+                    if let Some(ref mut raw) = raw_text_for_shy {
+                        raw.push_str(chosen);
+                    }
+                    builder.push_text(chosen);
                     builder.pop_style_span();
                 }
             }
@@ -881,7 +942,12 @@ fn apply_inline_bidi_controls<'a>(
 fn is_bidi_format_char(ch: char) -> bool {
     matches!(
         ch,
-        '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{061C}'
+        '\u{200B}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{061C}'
     )
 }
 
@@ -1636,6 +1702,36 @@ fn ceil_char_boundary(s: &str, mut idx: usize) -> usize {
 // Special glyph resolution (`-`, `…` / `...`)
 // ---------------------------------------------------------------------------
 
+/// Returns `true` when `sample` shapes under `style` with at least one glyph and
+/// zero `.notdef` (`glyph_id == 0`) glyphs across all runs.
+pub(crate) fn font_covers_text(
+    style: &ComputedStyle,
+    sample: &str,
+    font_cx: &mut ParleyFontContext,
+    layout_cx: &mut LayoutContext<TextBrush>,
+) -> bool {
+    if sample.is_empty() {
+        return true;
+    }
+    let families = to_parley_families(&style.font_family);
+    let features = build_font_features(style);
+    let ts = make_text_style(style, &families, &features, true, 0, 0, 0, 1.0, None, None);
+    let mut builder = layout_cx.tree_builder(font_cx, 1.0, false, &ts);
+    builder.push_text(sample);
+    let (mut layout, text) = builder.build();
+    layout.break_all_lines(None);
+    let entries = extract_shaped_lines_with_footnotes(&layout, &text, &[], &[], &[]);
+    let Some(first) = entries.first() else {
+        return false;
+    };
+    !first.line.runs.is_empty()
+        && first
+            .line
+            .runs
+            .iter()
+            .all(|r| !r.glyphs.is_empty() && r.glyphs.iter().all(|g| g.glyph_id != 0))
+}
+
 fn resolve_special_glyph(
     style: &ComputedStyle,
     sample: &'static str,
@@ -1651,7 +1747,7 @@ fn resolve_special_glyph(
     layout.break_all_lines(None);
     let entries = extract_shaped_lines_with_footnotes(&layout, &text, &[], &[], &[]);
     let run = entries.first()?.line.runs.first()?;
-    if run.glyphs.is_empty() {
+    if run.glyphs.is_empty() || run.glyphs.iter().any(|g| g.glyph_id == 0) {
         return None;
     }
     Some(SpecialGlyph {
@@ -1668,12 +1764,8 @@ fn resolve_ellipsis_glyph(
     font_cx: &mut ParleyFontContext,
     layout_cx: &mut LayoutContext<TextBrush>,
 ) -> Option<SpecialGlyph> {
-    if let Some(glyph) = resolve_special_glyph(style, "\u{2026}", font_cx, layout_cx) {
-        if glyph.glyphs.iter().all(|g| g.glyph_id != 0) {
-            return Some(glyph);
-        }
-    }
-    resolve_special_glyph(style, "...", font_cx, layout_cx)
+    resolve_special_glyph(style, "\u{2026}", font_cx, layout_cx)
+        .or_else(|| resolve_special_glyph(style, "...", font_cx, layout_cx))
 }
 
 fn make_run_from_special(

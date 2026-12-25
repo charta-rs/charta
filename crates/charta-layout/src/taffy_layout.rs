@@ -247,7 +247,8 @@ fn flush_anonymous_text_item(
         InlineItem::LineBreak { .. }
         | InlineItem::TargetCounter { .. }
         | InlineItem::Leader { .. }
-        | InlineItem::FootnoteCall(_) => true,
+        | InlineItem::FootnoteCall(_)
+        | InlineItem::ListMarker { .. } => true,
         InlineItem::Text {
             text,
             preserve_whitespace,

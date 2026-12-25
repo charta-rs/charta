@@ -59,6 +59,7 @@ use crate::{
 pub(crate) enum ListMarker {
     Text {
         text: String,
+        fallback_text: Option<&'static str>,
         style: Box<ComputedStyle>,
         struct_node: Option<StructNodeId>,
     },
@@ -417,6 +418,26 @@ fn format_list_marker_text(list_type: &ListStyleType, ordinal: i32) -> Option<St
         ListStyleType::LowerAlpha => Some(format!("{}.", CounterStyle::LowerAlpha.format(ordinal))),
         ListStyleType::UpperAlpha => Some(format!("{}.", CounterStyle::UpperAlpha.format(ordinal))),
         ListStyleType::Custom(s) => Some(s.clone()),
+    }
+}
+
+/// ASCII fallback for synthesized non-ASCII list bullets when the resolved font lacks coverage.
+fn fallback_list_marker_text(list_type: &ListStyleType) -> Option<&'static str> {
+    match list_type {
+        ListStyleType::Disc => Some("*"),
+        ListStyleType::Circle => Some("o"),
+        ListStyleType::Square => Some("-"),
+        _ => None,
+    }
+}
+
+/// Primary + ASCII fallback pairs (with trailing space) for `list-style-position: inside` bullets.
+fn inside_bullet_marker_pair(list_type: &ListStyleType) -> Option<(&'static str, &'static str)> {
+    match list_type {
+        ListStyleType::Disc => Some(("\u{2022} ", "* ")),
+        ListStyleType::Circle => Some(("\u{25E6} ", "o ")),
+        ListStyleType::Square => Some(("\u{25AA} ", "- ")),
+        _ => None,
     }
 }
 
@@ -1393,24 +1414,35 @@ fn build_block_element_with_ctx(
             if let Some(marker_text) = format_list_marker_text(effective_type, ordinal) {
                 match style.list_style_position {
                     ListStylePosition::Inside => {
-                        let inline_text = match effective_type {
-                            ListStyleType::Custom(_) => marker_text,
-                            _ => format!("{marker_text} "),
-                        };
-                        pending_inlines.push(InlineItem::Text {
-                            text: inline_text,
-                            style: style.clone(),
-                            preserve_whitespace: true,
-                            decorations: ActiveDecorations::default(),
-                            inline_opacity: 1.0,
-                            link_href: None,
-                            struct_node: label_struct,
-                            link_struct_node: None,
-                        });
+                        if let Some((primary, fallback)) = inside_bullet_marker_pair(effective_type)
+                        {
+                            pending_inlines.push(InlineItem::ListMarker {
+                                text: primary,
+                                fallback,
+                                style: style.clone(),
+                                struct_node: label_struct,
+                            });
+                        } else {
+                            let inline_text = match effective_type {
+                                ListStyleType::Custom(_) => marker_text,
+                                _ => format!("{marker_text} "),
+                            };
+                            pending_inlines.push(InlineItem::Text {
+                                text: inline_text,
+                                style: style.clone(),
+                                preserve_whitespace: true,
+                                decorations: ActiveDecorations::default(),
+                                inline_opacity: 1.0,
+                                link_href: None,
+                                struct_node: label_struct,
+                                link_struct_node: None,
+                            });
+                        }
                     }
                     ListStylePosition::Outside => {
                         list_marker = Some(ListMarker::Text {
                             text: marker_text,
+                            fallback_text: fallback_list_marker_text(effective_type),
                             style: Box::new(style.clone()),
                             struct_node: label_struct,
                         });
@@ -1528,7 +1560,8 @@ fn flush_inlines(
         InlineItem::LineBreak { .. }
         | InlineItem::TargetCounter { .. }
         | InlineItem::Leader { .. }
-        | InlineItem::FootnoteCall(_) => true,
+        | InlineItem::FootnoteCall(_)
+        | InlineItem::ListMarker { .. } => true,
         InlineItem::Text {
             text,
             preserve_whitespace,
@@ -2984,6 +3017,56 @@ impl<'a> Paginator<'a> {
         Ok(())
     }
 
+    fn shape_list_marker_line(
+        &mut self,
+        text: &str,
+        fallback_text: Option<&'static str>,
+        marker_style: &ComputedStyle,
+        struct_node: Option<StructNodeId>,
+    ) -> Option<crate::ShapedLine> {
+        let make_item = |s: String| InlineItem::Text {
+            text: s,
+            style: marker_style.clone(),
+            preserve_whitespace: true,
+            decorations: ActiveDecorations::default(),
+            inline_opacity: 1.0,
+            link_href: None,
+            struct_node,
+            link_struct_node: None,
+        };
+        let first = shape_inline_items_with_indent(
+            &[make_item(text.to_owned())],
+            marker_style,
+            false,
+            Pt(1000.0),
+            self.font_cx,
+            &mut self.layout_cx,
+        )
+        .into_iter()
+        .next();
+        let has_notdef = first.as_ref().is_none_or(|line| {
+            line.runs.is_empty()
+                || line
+                    .runs
+                    .iter()
+                    .any(|r| r.glyphs.is_empty() || r.glyphs.iter().any(|g| g.glyph_id == 0))
+        });
+        if has_notdef && let Some(fb) = fallback_text {
+            shape_inline_items_with_indent(
+                &[make_item(fb.to_owned())],
+                marker_style,
+                false,
+                Pt(1000.0),
+                self.font_cx,
+                &mut self.layout_cx,
+            )
+            .into_iter()
+            .next()
+        } else {
+            first
+        }
+    }
+
     fn place_outside_list_marker(
         &mut self,
         marker: &ListMarker,
@@ -2996,6 +3079,7 @@ impl<'a> Paginator<'a> {
         match marker {
             ListMarker::Text {
                 text,
+                fallback_text,
                 style,
                 struct_node,
             } => {
@@ -3005,25 +3089,9 @@ impl<'a> Paginator<'a> {
                 let mut marker_style = (**style).clone();
                 marker_style.text_indent = charta_css::TextIndent::default();
                 marker_style.text_align = charta_css::TextAlign::Left;
-                let item = InlineItem::Text {
-                    text: text.clone(),
-                    style: marker_style.clone(),
-                    preserve_whitespace: true,
-                    decorations: ActiveDecorations::default(),
-                    inline_opacity: 1.0,
-                    link_href: None,
-                    struct_node: *struct_node,
-                    link_struct_node: None,
-                };
-                let lines = shape_inline_items_with_indent(
-                    &[item],
-                    &marker_style,
-                    false,
-                    Pt(1000.0),
-                    self.font_cx,
-                    &mut self.layout_cx,
-                );
-                if let Some(first_line) = lines.into_iter().next() {
+                if let Some(first_line) =
+                    self.shape_list_marker_line(text, *fallback_text, &marker_style, *struct_node)
+                {
                     let advance: f32 = first_line.runs.iter().map(|r| r.advance.raw()).sum();
                     let gap = (style.font_size.raw() * 0.45).max(3.5);
                     let marker_x = if is_rtl {

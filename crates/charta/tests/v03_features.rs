@@ -490,3 +490,317 @@ fn renders_full_v03_modern_css_multicol_hyphenation_forms_and_prepress_showcase(
     assert!(String::from_utf8_lossy(&ua_1).contains("/StructTreeRoot"));
     assert!(String::from_utf8_lossy(&ua_1).contains("pdfuaid:part>1</pdfuaid:part"));
 }
+
+/// Builds a minimal, self-contained, valid TrueType (SFNT) font covering ONLY printable
+/// ASCII (`U+0020..=U+007E`). Every non-ASCII codepoint (`▾` U+25BE, `•` U+2022,
+/// `✓` U+2713, `…` U+2026, `◦` U+25E6, `▪` U+25AA, etc.) maps to `.notdef` (glyph 0).
+#[allow(clippy::cast_possible_truncation, clippy::too_many_lines)]
+fn build_minimal_ascii_ttf() -> Vec<u8> {
+    fn sfnt_checksum(data: &[u8]) -> u32 {
+        let mut sum = 0u32;
+        let mut i = 0;
+        while i < data.len() {
+            let b0 = u32::from(data[i]);
+            let b1 = u32::from(*data.get(i + 1).unwrap_or(&0));
+            let b2 = u32::from(*data.get(i + 2).unwrap_or(&0));
+            let b3 = u32::from(*data.get(i + 3).unwrap_or(&0));
+            sum = sum.wrapping_add((b0 << 24) | (b1 << 16) | (b2 << 8) | b3);
+            i += 4;
+        }
+        sum
+    }
+
+    const NUM_GLYPHS: u16 = 96; // 0 = .notdef, 1..=95 = U+0020..=U+007E
+
+    // Simple 1-contour 4-point rectangular glyph (34 bytes, even for short `loca`).
+    let mut box_glyph = Vec::with_capacity(34);
+    box_glyph.extend_from_slice(&1i16.to_be_bytes()); // numberOfContours
+    box_glyph.extend_from_slice(&50i16.to_be_bytes()); // xMin
+    box_glyph.extend_from_slice(&0i16.to_be_bytes()); // yMin
+    box_glyph.extend_from_slice(&550i16.to_be_bytes()); // xMax
+    box_glyph.extend_from_slice(&700i16.to_be_bytes()); // yMax
+    box_glyph.extend_from_slice(&3u16.to_be_bytes()); // endPtsOfContours[0]
+    box_glyph.extend_from_slice(&0u16.to_be_bytes()); // instructionLength
+    box_glyph.extend_from_slice(&[0x01, 0x01, 0x01, 0x01]); // flags: on-curve, i16 deltas
+    for dx in [50i16, 500, 0, -500] {
+        box_glyph.extend_from_slice(&dx.to_be_bytes());
+    }
+    for dy in [0i16, 0, 700, 0] {
+        box_glyph.extend_from_slice(&dy.to_be_bytes());
+    }
+    assert_eq!(box_glyph.len(), 34);
+
+    let mut glyf = Vec::new();
+    let mut loca = Vec::with_capacity(usize::from(NUM_GLYPHS + 1) * 2);
+    for gid in 0..NUM_GLYPHS {
+        loca.extend_from_slice(&((glyf.len() / 2) as u16).to_be_bytes());
+        if gid != 1 {
+            // Glyph 1 is ASCII space (empty outline); all others use `box_glyph`.
+            glyf.extend_from_slice(&box_glyph);
+        }
+    }
+    loca.extend_from_slice(&((glyf.len() / 2) as u16).to_be_bytes());
+
+    // `cmap`: Windows Unicode BMP (3, 1) Format 4 covering ONLY 0x0020..=0x007E.
+    let mut cmap = Vec::new();
+    cmap.extend_from_slice(&0u16.to_be_bytes()); // version
+    cmap.extend_from_slice(&1u16.to_be_bytes()); // numTables
+    cmap.extend_from_slice(&3u16.to_be_bytes()); // platformID = Windows
+    cmap.extend_from_slice(&1u16.to_be_bytes()); // encodingID = Unicode BMP
+    cmap.extend_from_slice(&12u32.to_be_bytes()); // subtable offset
+    cmap.extend_from_slice(&4u16.to_be_bytes()); // format = 4
+    cmap.extend_from_slice(&32u16.to_be_bytes()); // length
+    cmap.extend_from_slice(&0u16.to_be_bytes()); // language
+    cmap.extend_from_slice(&4u16.to_be_bytes()); // segCountX2 (2 segments)
+    cmap.extend_from_slice(&4u16.to_be_bytes()); // searchRange
+    cmap.extend_from_slice(&1u16.to_be_bytes()); // entrySelector
+    cmap.extend_from_slice(&0u16.to_be_bytes()); // rangeShift
+    cmap.extend_from_slice(&0x007Eu16.to_be_bytes()); // endCode[0]
+    cmap.extend_from_slice(&0xFFFFu16.to_be_bytes()); // endCode[1]
+    cmap.extend_from_slice(&0u16.to_be_bytes()); // reservedPad
+    cmap.extend_from_slice(&0x0020u16.to_be_bytes()); // startCode[0]
+    cmap.extend_from_slice(&0xFFFFu16.to_be_bytes()); // startCode[1]
+    cmap.extend_from_slice(&(-31i16).to_be_bytes()); // idDelta[0]: 0x20 - 31 = 1
+    cmap.extend_from_slice(&1i16.to_be_bytes()); // idDelta[1]: 0xFFFF + 1 = 0
+    cmap.extend_from_slice(&0u16.to_be_bytes()); // idRangeOffset[0]
+    cmap.extend_from_slice(&0u16.to_be_bytes()); // idRangeOffset[1]
+
+    // `head` (54 bytes).
+    let mut head = vec![0u8; 54];
+    head[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes()); // version 1.0
+    head[4..8].copy_from_slice(&0x0001_0000u32.to_be_bytes()); // fontRevision
+    head[12..16].copy_from_slice(&0x5F0F_3CF5u32.to_be_bytes()); // magicNumber
+    head[16..18].copy_from_slice(&0x000Bu16.to_be_bytes()); // flags
+    head[18..20].copy_from_slice(&1000u16.to_be_bytes()); // unitsPerEm
+    head[36..38].copy_from_slice(&0i16.to_be_bytes()); // xMin
+    head[38..40].copy_from_slice(&0i16.to_be_bytes()); // yMin
+    head[40..42].copy_from_slice(&600i16.to_be_bytes()); // xMax
+    head[42..44].copy_from_slice(&700i16.to_be_bytes()); // yMax
+    head[46..48].copy_from_slice(&8u16.to_be_bytes()); // lowestRecPPEM
+    head[48..50].copy_from_slice(&2i16.to_be_bytes()); // fontDirectionHint
+    head[50..52].copy_from_slice(&0i16.to_be_bytes()); // indexToLocFormat = short
+
+    // `hhea` (36 bytes).
+    let mut hhea = vec![0u8; 36];
+    hhea[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    hhea[4..6].copy_from_slice(&800i16.to_be_bytes()); // ascender
+    hhea[6..8].copy_from_slice(&(-200i16).to_be_bytes()); // descender
+    hhea[10..12].copy_from_slice(&600u16.to_be_bytes()); // advanceWidthMax
+    hhea[16..18].copy_from_slice(&600i16.to_be_bytes()); // xMaxExtent
+    hhea[18..20].copy_from_slice(&1i16.to_be_bytes()); // caretSlopeRise
+    hhea[34..36].copy_from_slice(&NUM_GLYPHS.to_be_bytes()); // numberOfHMetrics
+
+    // `hmtx` (NUM_GLYPHS * 4 bytes).
+    let mut hmtx = Vec::with_capacity(usize::from(NUM_GLYPHS) * 4);
+    for gid in 0..NUM_GLYPHS {
+        let adv: u16 = if gid == 1 { 300 } else { 600 };
+        let lsb: i16 = if gid == 1 { 0 } else { 50 };
+        hmtx.extend_from_slice(&adv.to_be_bytes());
+        hmtx.extend_from_slice(&lsb.to_be_bytes());
+    }
+
+    // `maxp` (version 1.0, 32 bytes).
+    let mut maxp = vec![0u8; 32];
+    maxp[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+    maxp[4..6].copy_from_slice(&NUM_GLYPHS.to_be_bytes());
+    maxp[6..8].copy_from_slice(&4u16.to_be_bytes()); // maxPoints
+    maxp[8..10].copy_from_slice(&1u16.to_be_bytes()); // maxContours
+    maxp[14..16].copy_from_slice(&2u16.to_be_bytes()); // maxZones
+
+    // `OS/2` (version 4, 96 bytes).
+    let mut os2 = vec![0u8; 96];
+    os2[0..2].copy_from_slice(&4u16.to_be_bytes()); // version
+    os2[2..4].copy_from_slice(&600i16.to_be_bytes()); // xAvgCharWidth
+    os2[4..6].copy_from_slice(&400u16.to_be_bytes()); // usWeightClass (Regular)
+    os2[6..8].copy_from_slice(&5u16.to_be_bytes()); // usWidthClass (Normal)
+    os2[62..64].copy_from_slice(&0x0040u16.to_be_bytes()); // fsSelection = REGULAR
+    os2[64..66].copy_from_slice(&0x0020u16.to_be_bytes()); // usFirstCharIndex
+    os2[66..68].copy_from_slice(&0x007Eu16.to_be_bytes()); // usLastCharIndex
+    os2[68..70].copy_from_slice(&800i16.to_be_bytes()); // sTypoAscender
+    os2[70..72].copy_from_slice(&(-200i16).to_be_bytes()); // sTypoDescender
+    os2[74..76].copy_from_slice(&800u16.to_be_bytes()); // usWinAscent
+    os2[76..78].copy_from_slice(&200u16.to_be_bytes()); // usWinDescent
+    os2[86..88].copy_from_slice(&500i16.to_be_bytes()); // sxHeight
+    os2[88..90].copy_from_slice(&700i16.to_be_bytes()); // sCapHeight
+    os2[92..94].copy_from_slice(&0x0020u16.to_be_bytes()); // usBreakChar
+
+    // `name` table (Windows UTF-16BE records).
+    let entries: [(u16, &str); 4] = [
+        (1, "AsciiOnlyTest"),
+        (2, "Regular"),
+        (4, "AsciiOnlyTest Regular"),
+        (6, "AsciiOnlyTest-Regular"),
+    ];
+    let mut name = Vec::new();
+    let mut string_storage = Vec::new();
+    name.extend_from_slice(&0u16.to_be_bytes()); // format 0
+    name.extend_from_slice(&(entries.len() as u16).to_be_bytes());
+    let storage_offset = 6u16 + (entries.len() as u16) * 12;
+    name.extend_from_slice(&storage_offset.to_be_bytes());
+    for (name_id, text) in entries {
+        let offset = string_storage.len() as u16;
+        for unit in text.encode_utf16() {
+            string_storage.extend_from_slice(&unit.to_be_bytes());
+        }
+        let len = (string_storage.len() as u16) - offset;
+        name.extend_from_slice(&3u16.to_be_bytes()); // platformID = Windows
+        name.extend_from_slice(&1u16.to_be_bytes()); // encodingID = Unicode BMP
+        name.extend_from_slice(&0x0409u16.to_be_bytes()); // languageID = en-US
+        name.extend_from_slice(&name_id.to_be_bytes());
+        name.extend_from_slice(&len.to_be_bytes());
+        name.extend_from_slice(&offset.to_be_bytes());
+    }
+    name.extend_from_slice(&string_storage);
+
+    // `post` (version 3.0, 32 bytes).
+    let mut post = vec![0u8; 32];
+    post[0..4].copy_from_slice(&0x0003_0000u32.to_be_bytes());
+    post[8..10].copy_from_slice(&(-100i16).to_be_bytes()); // underlinePosition
+    post[10..12].copy_from_slice(&50i16.to_be_bytes()); // underlineThickness
+
+    // Assemble SFNT tables sorted by 4-byte tag.
+    let tables: [([u8; 4], Vec<u8>); 10] = [
+        (*b"OS/2", os2),
+        (*b"cmap", cmap),
+        (*b"glyf", glyf),
+        (*b"head", head),
+        (*b"hhea", hhea),
+        (*b"hmtx", hmtx),
+        (*b"loca", loca),
+        (*b"maxp", maxp),
+        (*b"name", name),
+        (*b"post", post),
+    ];
+
+    let num_tables = tables.len() as u16;
+    let search_range = 8u16 * 16; // largest power of 2 <= 10 is 8
+    let entry_selector = 3u16; // log2(8)
+    let range_shift = num_tables * 16 - search_range;
+
+    let mut out = Vec::new();
+    out.extend_from_slice(&0x0001_0000u32.to_be_bytes()); // sfntVersion
+    out.extend_from_slice(&num_tables.to_be_bytes());
+    out.extend_from_slice(&search_range.to_be_bytes());
+    out.extend_from_slice(&entry_selector.to_be_bytes());
+    out.extend_from_slice(&range_shift.to_be_bytes());
+
+    let mut offset = 12usize + tables.len() * 16;
+    let mut head_offset = 0usize;
+    for (tag, data) in &tables {
+        if tag == b"head" {
+            head_offset = offset;
+        }
+        out.extend_from_slice(tag);
+        out.extend_from_slice(&sfnt_checksum(data).to_be_bytes());
+        out.extend_from_slice(&(offset as u32).to_be_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        offset += (data.len() + 3) & !3;
+    }
+    for (_, data) in &tables {
+        out.extend_from_slice(data);
+        while out.len() % 4 != 0 {
+            out.push(0);
+        }
+    }
+
+    let adjustment = 0xB1B0_AFBAu32.wrapping_sub(sfnt_checksum(&out));
+    out[head_offset + 8..head_offset + 12].copy_from_slice(&adjustment.to_be_bytes());
+    out
+}
+
+#[test]
+fn pdf_ua1_succeeds_with_ascii_only_font_for_forms_ellipsis_lists_and_hyphenation() {
+    let engine = Engine::new_without_system_fonts();
+    engine.register_font(build_minimal_ascii_ttf());
+
+    let ua_opts = RenderOptions {
+        pdf_standard: PdfStandard::PdfUa1,
+        ..RenderOptions::default()
+    };
+
+    // Sanity check: the minimal ASCII-only font genuinely lacks U+25BE / U+2022 / U+2026,
+    // so raw non-ASCII author text triggers strict PDF/UA-1 `.notdef` validation.
+    let missing_probe = engine.render_html_with(
+        r#"<!DOCTYPE html><html lang="en"><head><title>Probe</title></head><body><p>&#x25BE;</p></body></html>"#,
+        &ua_opts,
+    );
+    assert!(
+        missing_probe.is_err(),
+        "expected minimal ASCII-only font to reject literal U+25BE under PDF/UA-1"
+    );
+
+    // Every synthesized widget/typographic glyph must either render as pure vector geometry
+    // or fall back to an ASCII-safe glyph so zero `.notdef` glyphs are ever emitted.
+    let html = r#"<!DOCTYPE html>
+        <html lang="en">
+          <head>
+            <title>Minimal Font PDF/UA-1 Regression</title>
+            <style>
+              body { font-family: "AsciiOnlyTest", sans-serif; font-size: 10pt; line-height: 1.4; }
+              .ellipsis { width: 85pt; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+              .hyphen { width: 90pt; hyphens: auto; }
+              .ul-circle { list-style-type: circle; }
+              .ul-square { list-style-type: square; list-style-position: inside; }
+              .ul-inside { list-style-type: disc; list-style-position: inside; }
+            </style>
+          </head>
+          <body>
+            <h1>Form Controls and Synthesized Glyphs</h1>
+            <fieldset>
+              <legend>Credentials</legend>
+              <div><input type="text" value="Alice"> <input type="password" value="secret123"></div>
+              <div><input type="checkbox" checked> Checked <input type="checkbox"> Unchecked</div>
+              <div><input type="radio" checked> Active <input type="radio"> Inactive</div>
+              <div><select><option>Editor</option><option selected>Publisher</option></select></div>
+              <div><input type="range" min="0" max="100" value="60"> <input type="submit" value="Submit"></div>
+              <div><progress value="50" max="100"></progress> <meter value="0.3" min="0" max="1" low="0.4"></meter></div>
+              <div><textarea rows="2">Notes here</textarea></div>
+            </fieldset>
+            <div class="ellipsis">This intentionally long line must truncate using an ASCII ellipsis fallback.</div>
+            <p class="hyphen">Documentation covers internationalization and extraordinary typography.</p>
+            <ul><li>Outside disc bullet</li></ul>
+            <ul class="ul-circle"><li>Outside circle bullet</li></ul>
+            <ul class="ul-square"><li>Inside square bullet</li></ul>
+            <ul class="ul-inside"><li>Inside disc bullet</li></ul>
+          </body>
+        </html>"#;
+
+    // Verify layout produces zero `.notdef` glyphs and uses the ASCII `...` ellipsis fallback.
+    let layout = engine.layout_html_with(html, &ua_opts).unwrap();
+    let mut saw_ascii_ellipsis = false;
+    for page in &layout.pages {
+        for frag in &page.fragments {
+            if let charta_layout::FragmentKind::TextLine { runs, .. } = &frag.kind {
+                for run in runs {
+                    if run.text.contains("...") {
+                        saw_ascii_ellipsis = true;
+                    }
+                    assert!(
+                        run.glyphs.iter().all(|g| g.glyph_id != 0),
+                        "unexpected .notdef glyph emitted for text {:?}",
+                        run.text
+                    );
+                }
+            }
+        }
+    }
+    assert!(
+        saw_ascii_ellipsis,
+        "expected text-overflow: ellipsis to fall back to ASCII '...' when U+2026 is absent"
+    );
+
+    let pdf_ua_1 = engine.render_html_with(html, &ua_opts).unwrap();
+    let pdf_ua_2 = engine.render_html_with(html, &ua_opts).unwrap();
+    assert_valid_and_deterministic(&pdf_ua_1, &pdf_ua_2, "ascii-only font PDF/UA-1");
+    assert!(String::from_utf8_lossy(&pdf_ua_1).contains("/StructTreeRoot"));
+
+    // Also verify PDF/A-2b passes cleanly with the same minimal ASCII-only font.
+    let pdfa_opts = RenderOptions {
+        pdf_standard: PdfStandard::PdfA2b,
+        creation_date: Some(PdfDateTime::EPOCH),
+        ..RenderOptions::default()
+    };
+    let pdfa_1 = engine.render_html_with(html, &pdfa_opts).unwrap();
+    let pdfa_2 = engine.render_html_with(html, &pdfa_opts).unwrap();
+    assert_valid_and_deterministic(&pdfa_1, &pdfa_2, "ascii-only font PDF/A-2b");
+}
