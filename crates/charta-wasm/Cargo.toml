@@ -1,6 +1,6 @@
 [package]
 name = "charta-wasm"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 rust-version = "1.85"
@@ -23,8 +23,8 @@ js = ["dep:wasm-bindgen"]
 raw-abi = []
 
 [dependencies]
-charta-pdf = { version = "0.2.0", path = "../charta", default-features = false }
-charta-css = { version = "0.2.0", path = "../charta-css", default-features = false }
+charta-pdf = { version = "0.3.0", path = "../charta", default-features = false }
+charta-css = { version = "0.3.0", path = "../charta-css", default-features = false }
 wasm-bindgen = { version = "0.2", optional = true }
 
 [package.metadata.wasm-pack.profile.release]
