@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-26
+
 ### Added
 - **Safe Opt-In Virtual Resource Loading (`charta-layout`, `charta-pdf`, `charta-py`, `charta-wasm`):**
   - Added `ResourceKind::{Stylesheet, Font, Image, Attachment}`, `ResourceLoader: Send + Sync`, and `MemoryResourceLoader` (exact + stripped query/fragment + `./` normalized lookup) queried before `base_dir` across `<link rel="stylesheet">`, recursive `@import` (with virtual URL cycle protection), `@font-face`, `<img>`, CSS `background-image`, `list-style-image`, and `<link rel="attachment">`, keeping Charta strictly offline by default.
