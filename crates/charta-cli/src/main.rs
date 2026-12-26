@@ -34,6 +34,8 @@ fn print_usage() {
          --pdf-a4e | --pdf-a-4e      Emit PDF/A-4e (PDF 2.0 engineering) PDF\n  \
          --pdf-standard <name>       Select standard by name (e.g. pdf/a-2a, pdf/a-4, pdf/ua-1)\n  \
          --pages <spec>              Select 1-based page ranges (e.g. 1-3,5 or 2- or -3)\n  \
+         --watermark-html <file>     Stamp an HTML document as a foreground watermark on every page\n  \
+         --background-html <file>    Stamp an HTML document as a background letterhead behind every page\n  \
          --xmp                       Emit XMP metadata stream\n  \
          --title <T>                 Override document title\n  \
          --lang <L>                  Override document language\n  \
@@ -198,6 +200,8 @@ struct CliConfig {
     meta_overrides: charta_pdf::PdfMetadata,
     creation_date: Option<charta_pdf::PdfDateTime>,
     attachments: Vec<AttachmentSpec>,
+    watermark_html: Option<PathBuf>,
+    background_html: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -232,6 +236,8 @@ fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
     let mut meta_overrides = charta_pdf::PdfMetadata::default();
     let mut creation_date: Option<charta_pdf::PdfDateTime> = None;
     let mut attachments: Vec<AttachmentSpec> = Vec::new();
+    let mut watermark_html: Option<PathBuf> = None;
+    let mut background_html: Option<PathBuf> = None;
 
     let mut i = 0;
     if args.first().map(String::as_str) == Some("watch") {
@@ -321,6 +327,22 @@ fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
                     pages = Some(parse_page_spec(&args[i])?);
                 } else {
                     return Err("missing value for --pages".to_owned());
+                }
+            }
+            "--watermark-html" => {
+                i += 1;
+                if i < args.len() {
+                    watermark_html = Some(PathBuf::from(&args[i]));
+                } else {
+                    return Err("missing value for --watermark-html".to_owned());
+                }
+            }
+            "--background-html" => {
+                i += 1;
+                if i < args.len() {
+                    background_html = Some(PathBuf::from(&args[i]));
+                } else {
+                    return Err("missing value for --background-html".to_owned());
                 }
             }
             "--xmp" => {
@@ -434,6 +456,8 @@ fn parse_args(args: &[String]) -> Result<ParseOutcome, String> {
         meta_overrides,
         creation_date,
         attachments,
+        watermark_html,
+        background_html,
     })))
 }
 
@@ -486,7 +510,37 @@ fn resolve_base_dir(input: &Path) -> Option<PathBuf> {
     })
 }
 
-fn load_render_inputs(config: &CliConfig) -> Result<(String, charta_pdf::RenderOptions), String> {
+#[derive(Default)]
+struct LoadedOverlay {
+    html: String,
+    options: charta_pdf::RenderOptions,
+}
+
+#[derive(Default)]
+struct OverlayInputs {
+    background: Option<LoadedOverlay>,
+    watermark: Option<LoadedOverlay>,
+}
+
+impl OverlayInputs {
+    const fn is_empty(&self) -> bool {
+        self.background.is_none() && self.watermark.is_none()
+    }
+}
+
+fn load_overlay_input(path: &Path, label: &str) -> Result<LoadedOverlay, String> {
+    let html = fs::read_to_string(path)
+        .map_err(|err| format!("failed to read {label} {}: {err}", path.display()))?;
+    let options = charta_pdf::RenderOptions {
+        base_dir: resolve_base_dir(path),
+        ..charta_pdf::RenderOptions::default()
+    };
+    Ok(LoadedOverlay { html, options })
+}
+
+fn load_render_inputs(
+    config: &CliConfig,
+) -> Result<(String, charta_pdf::RenderOptions, OverlayInputs), String> {
     let html = fs::read_to_string(&config.input)
         .map_err(|err| format!("failed to read {}: {err}", config.input.display()))?;
 
@@ -510,7 +564,25 @@ fn load_render_inputs(config: &CliConfig) -> Result<(String, charta_pdf::RenderO
         ..charta_pdf::RenderOptions::default()
     };
 
-    Ok((html, options))
+    let background = config
+        .background_html
+        .as_deref()
+        .map(|p| load_overlay_input(p, "--background-html"))
+        .transpose()?;
+    let watermark = config
+        .watermark_html
+        .as_deref()
+        .map(|p| load_overlay_input(p, "--watermark-html"))
+        .transpose()?;
+
+    Ok((
+        html,
+        options,
+        OverlayInputs {
+            background,
+            watermark,
+        },
+    ))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -613,13 +685,19 @@ fn collect_watch_snapshot(config: &CliConfig) -> WatchSnapshot {
         scan_watch_dir(dir, &config.output, 0, &mut snapshot);
     }
 
-    // Always include explicitly specified input, stylesheets, and attachments.
+    // Always include explicitly specified input, stylesheets, attachments, and overlay templates.
     record_file_stamp(&mut snapshot, &config.input);
     for css in &config.css_files {
         record_file_stamp(&mut snapshot, css);
     }
     for att in &config.attachments {
         record_file_stamp(&mut snapshot, &att.path);
+    }
+    if let Some(wm) = &config.watermark_html {
+        record_file_stamp(&mut snapshot, wm);
+    }
+    if let Some(bg) = &config.background_html {
+        record_file_stamp(&mut snapshot, bg);
     }
 
     snapshot
@@ -664,7 +742,7 @@ fn write_profile_outputs(
     let Some(profile) = profile else {
         if wants_profile {
             eprintln!(
-                "charta: warning: --profile/--flamegraph/--folded output is unavailable when --pages is active"
+                "charta: warning: --profile/--flamegraph/--folded output is unavailable when --pages, --watermark-html, or --background-html is active"
             );
         }
         return Ok(());
@@ -698,16 +776,37 @@ fn render_pdf_with_options(
     html: &str,
     options: &charta_pdf::RenderOptions,
     pages: Option<&[PageRange]>,
+    overlays: &OverlayInputs,
 ) -> Result<(Vec<u8>, Option<charta_pdf::RenderProfile>, f64), String> {
-    if let Some(ranges) = pages {
+    if pages.is_some() || !overlays.is_empty() {
         let start = Instant::now();
-        let doc = engine
+        let mut doc = engine
             .render_document_with(html, options)
             .map_err(|err| format!("render failed: {err}"))?;
-        let indices = resolve_page_indices(ranges, doc.page_count())?;
-        let bytes = doc
-            .to_pdf_pages(&indices)
-            .map_err(|err| format!("page slicing failed: {err}"))?;
+        if let Some(bg) = &overlays.background {
+            let bg_doc = engine
+                .render_document_with(&bg.html, &bg.options)
+                .map_err(|err| format!("background overlay render failed: {err}"))?;
+            doc = doc
+                .overlay(&bg_doc, charta_pdf::OverlayMode::Background)
+                .map_err(|err| format!("background overlay failed: {err}"))?;
+        }
+        if let Some(wm) = &overlays.watermark {
+            let wm_doc = engine
+                .render_document_with(&wm.html, &wm.options)
+                .map_err(|err| format!("watermark overlay render failed: {err}"))?;
+            doc = doc
+                .overlay(&wm_doc, charta_pdf::OverlayMode::Foreground)
+                .map_err(|err| format!("watermark overlay failed: {err}"))?;
+        }
+        let bytes = if let Some(ranges) = pages {
+            let indices = resolve_page_indices(ranges, doc.page_count())?;
+            doc.to_pdf_pages(&indices)
+                .map_err(|err| format!("page slicing failed: {err}"))?
+        } else {
+            doc.to_pdf()
+                .map_err(|err| format!("PDF serialization failed: {err}"))?
+        };
         let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
         Ok((bytes, None, elapsed_ms))
     } else {
@@ -723,9 +822,9 @@ fn render_once(
     engine: &charta_pdf::Engine,
     config: &CliConfig,
 ) -> Result<(usize, f64, Option<charta_pdf::RenderProfile>), String> {
-    let (html, options) = load_render_inputs(config)?;
+    let (html, options, overlays) = load_render_inputs(config)?;
     let (bytes, profile, elapsed_ms) =
-        render_pdf_with_options(engine, &html, &options, config.pages.as_deref())?;
+        render_pdf_with_options(engine, &html, &options, config.pages.as_deref(), &overlays)?;
     fs::write(&config.output, &bytes)
         .map_err(|err| format!("failed to write {}: {err}", config.output.display()))?;
     Ok((bytes.len(), elapsed_ms, profile))
@@ -816,7 +915,7 @@ fn main() -> ExitCode {
         return run_watch(&engine, &config);
     }
 
-    let (html, options) = match load_render_inputs(&config) {
+    let (html, options, overlays) = match load_render_inputs(&config) {
         Ok(loaded) => loaded,
         Err(err) => {
             eprintln!("error: {err}");
@@ -829,7 +928,8 @@ fn main() -> ExitCode {
     let mut render_times_ms = Vec::with_capacity(config.runs);
 
     for _ in 0..config.runs {
-        match render_pdf_with_options(&engine, &html, &options, config.pages.as_deref()) {
+        match render_pdf_with_options(&engine, &html, &options, config.pages.as_deref(), &overlays)
+        {
             Ok((bytes, profile, elapsed_ms)) => {
                 render_times_ms.push(elapsed_ms);
                 last_pdf = bytes;
@@ -989,6 +1089,8 @@ mod tests {
             meta_overrides: charta_pdf::PdfMetadata::default(),
             creation_date: None,
             attachments: vec![],
+            watermark_html: None,
+            background_html: None,
         };
 
         let snap1 = collect_watch_snapshot(&cfg);
@@ -1159,8 +1261,10 @@ mod tests {
         let engine = charta_pdf::Engine::new();
         let options = charta_pdf::RenderOptions::default();
         let ranges = parse_page_spec("2,3").expect("parse ranges");
+        let empty_overlays = OverlayInputs::default();
         let (bytes, profile, _) =
-            render_pdf_with_options(&engine, html, &options, Some(&ranges)).expect("slice render");
+            render_pdf_with_options(&engine, html, &options, Some(&ranges), &empty_overlays)
+                .expect("slice render");
         assert!(bytes.starts_with(b"%PDF-1."));
         assert!(
             profile.is_none(),
@@ -1168,9 +1272,28 @@ mod tests {
         );
 
         let (full_bytes, full_profile, _) =
-            render_pdf_with_options(&engine, html, &options, None).expect("full render");
+            render_pdf_with_options(&engine, html, &options, None, &empty_overlays)
+                .expect("full render");
         assert!(full_bytes.starts_with(b"%PDF-1."));
         assert!(full_profile.is_some());
+
+        let overlays = OverlayInputs {
+            background: Some(LoadedOverlay {
+                html: "<html><body><div style='color:#ddd'>LETTERHEAD</div></body></html>"
+                    .to_owned(),
+                options: charta_pdf::RenderOptions::default(),
+            }),
+            watermark: Some(LoadedOverlay {
+                html: "<html><body><div style='opacity:0.2'>DRAFT</div></body></html>".to_owned(),
+                options: charta_pdf::RenderOptions::default(),
+            }),
+        };
+        let (stamped, stamped_profile, _) =
+            render_pdf_with_options(&engine, html, &options, None, &overlays)
+                .expect("overlay render");
+        assert!(stamped.starts_with(b"%PDF-1."));
+        assert!(stamped_profile.is_none());
+        assert_ne!(stamped, full_bytes);
     }
 
     #[test]

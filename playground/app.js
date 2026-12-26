@@ -12,6 +12,7 @@ const els = {
   creationDateInput: document.getElementById("creationDateInput"),
   metaTitleInput: document.getElementById("metaTitleInput"),
   metaLangInput: document.getElementById("metaLangInput"),
+  pageRangeInput: document.getElementById("pageRangeInput"),
   fontUploadInput: document.getElementById("fontUploadInput"),
   fontChips: document.getElementById("fontChips"),
   renderBtn: document.getElementById("renderBtn"),
@@ -125,6 +126,7 @@ function renderFontChips() {
 function updateProfileBadges() {
   const std = els.standardSelect.value;
   const attachXml = els.attachFacturXCheckbox.checked && state.buffers.xml.trim().length > 0;
+  const pageSpec = els.pageRangeInput?.value.trim() ?? "";
   els.xmlActiveDot.hidden = !attachXml;
 
   const badges = [
@@ -133,6 +135,9 @@ function updateProfileBadges() {
   ];
   if (attachXml) {
     badges.push({ text: "Factur-X XML", compliance: true });
+  }
+  if (pageSpec.length > 0) {
+    badges.push({ text: `Pages: ${pageSpec}`, compliance: false });
   }
   badges.push({ text: `${state.loadedFonts.length} font(s)`, compliance: false });
 
@@ -143,6 +148,38 @@ function updateProfileBadges() {
     span.textContent = b.text;
     els.profileBadges.appendChild(span);
   }
+}
+
+function parsePageRangeIndices(spec, totalPages) {
+  const indices = [];
+  for (const rawPart of spec.split(",")) {
+    const token = rawPart.trim();
+    if (!token) throw new Error(`Invalid empty page range in "${spec}"`);
+    if (token.includes("-")) {
+      const parts = token.split("-");
+      if (parts.length !== 2) throw new Error(`Invalid page range "${token}"`);
+      const start = parts[0].trim() ? Number(parts[0].trim()) : 1;
+      const end = parts[1].trim() ? Number(parts[1].trim()) : totalPages;
+      if (!Number.isInteger(start) || !Number.isInteger(end) || start < 1 || end < 1) {
+        throw new Error(`Page numbers must be positive integers in "${token}"`);
+      }
+      if (start > end) throw new Error(`Page range start (${start}) exceeds end (${end})`);
+      if (end > totalPages) {
+        throw new Error(`Requested page ${end} exceeds document page count (${totalPages})`);
+      }
+      for (let p = start; p <= end; p += 1) indices.push(p - 1);
+    } else {
+      const p = Number(token);
+      if (!Number.isInteger(p) || p < 1) {
+        throw new Error(`Invalid page number "${token}"`);
+      }
+      if (p > totalPages) {
+        throw new Error(`Requested page ${p} exceeds document page count (${totalPages})`);
+      }
+      indices.push(p - 1);
+    }
+  }
+  return new Uint32Array(indices);
 }
 
 function updateEditorStats() {
@@ -212,6 +249,7 @@ async function loadPreset(presetId, { autoRender = true } = {}) {
     els.attachFacturXCheckbox.checked = Boolean(preset.defaultAttachFacturX && xml.trim().length > 0);
     els.metaTitleInput.value = "";
     els.metaLangInput.value = "";
+    if (els.pageRangeInput) els.pageRangeInput.value = "";
 
     state.activeTab = "html";
     els.codeEditor.value = state.buffers.html;
@@ -255,7 +293,30 @@ function runSingleRender() {
   configureEngineFromUi();
 
   const extraCss = state.buffers.css.trim().length > 0 ? [state.buffers.css] : [];
+  const pageSpec = els.pageRangeInput?.value.trim() ?? "";
   const t0 = performance.now();
+
+  if (pageSpec.length > 0 && typeof state.engine.layoutDocument === "function") {
+    const doc = state.engine.layoutDocument(state.buffers.html, extraCss);
+    try {
+      const totalPages = doc.pageCount;
+      const indices = parsePageRangeIndices(pageSpec, totalPages);
+      const pdfBytes = doc.renderPages(indices);
+      const elapsedMs = performance.now() - t0;
+      return {
+        pdfBytes,
+        stats: {
+          pages: indices.length,
+          domNodes: 0,
+          pdfBytes: pdfBytes.byteLength,
+          elapsedMs,
+        },
+      };
+    } finally {
+      doc.free();
+    }
+  }
+
   const res = state.engine.renderHtmlProfiled(state.buffers.html, extraCss);
   const elapsedMs = performance.now() - t0;
 
@@ -415,11 +476,10 @@ function setupEventListeners() {
   });
 
   els.standardSelect.addEventListener("change", () => {
-    if (els.standardSelect.value === "pdf/a-3b" && state.buffers.xml.trim().length > 0) {
+    const std = els.standardSelect.value;
+    if ((std === "pdf/a-3b" || std === "pdf/a-3a" || std === "pdf/a-4f") && state.buffers.xml.trim().length > 0) {
       els.attachFacturXCheckbox.checked = true;
-    } else if (els.standardSelect.value === "pdf/a-2b") {
-      // Let users intentionally test PDF/A-2b attachment rejection if they keep it checked,
-      // or uncheck automatically when switching away from Factur-X invoice only if unchanged.
+    } else if (std === "pdf/a-2b" || std === "pdf/a-2a" || std === "pdf/a-4") {
       els.attachFacturXCheckbox.checked = false;
     }
     updateProfileBadges();
@@ -437,8 +497,13 @@ function setupEventListeners() {
     renderCurrentDocument();
   });
 
-  for (const input of [els.creationDateInput, els.metaTitleInput, els.metaLangInput]) {
-    input.addEventListener("change", () => renderCurrentDocument());
+  for (const input of [
+    els.creationDateInput,
+    els.metaTitleInput,
+    els.metaLangInput,
+    els.pageRangeInput,
+  ]) {
+    if (input) input.addEventListener("change", () => renderCurrentDocument());
   }
 
   els.fontUploadInput.addEventListener("change", async (e) => {

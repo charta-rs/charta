@@ -18,6 +18,7 @@ use parley::fontique::{
 };
 
 use crate::FontContext;
+use crate::resources::{AssetContext, ResourceKind};
 
 /// Defensive maximum size for a single web font asset or decoded SFNT binary (32 MiB).
 const MAX_FONT_BYTES: usize = 32 * 1024 * 1024;
@@ -92,7 +93,7 @@ pub(crate) fn decode_font_bytes(bytes: Vec<u8>) -> Option<Vec<u8>> {
 /// Loads all `@font-face` rules into `font_cx`, returning the number of faces successfully registered.
 pub(crate) fn load_font_faces(
     rules: &[FontFaceRule],
-    base_dir: Option<&Path>,
+    assets: AssetContext<'_>,
     font_cx: &mut FontContext,
 ) -> usize {
     let mut loaded = 0usize;
@@ -116,7 +117,7 @@ pub(crate) fn load_font_faces(
                     {
                         continue;
                     }
-                    let Some(raw) = load_font_url(url.trim(), base_dir) else {
+                    let Some(raw) = load_font_url(url.trim(), assets) else {
                         continue;
                     };
                     let Some(sfnt) = decode_font_bytes(raw) else {
@@ -144,7 +145,7 @@ fn is_unsupported_format(fmt: &str) -> bool {
     matches!(lower.as_str(), "eot" | "embedded-opentype" | "svg")
 }
 
-fn load_font_url(url: &str, base_dir: Option<&Path>) -> Option<Vec<u8>> {
+fn load_font_url(url: &str, assets: AssetContext<'_>) -> Option<Vec<u8>> {
     if url.is_empty() {
         return None;
     }
@@ -157,13 +158,17 @@ fn load_font_url(url: &str, base_dir: Option<&Path>) -> Option<Vec<u8>> {
         return decode_data_uri(rest);
     }
 
-    // Disallow remote network fetches in offline deterministic rendering.
+    if let Some(bytes) = assets.load_virtual(ResourceKind::Font, url, MAX_FONT_BYTES) {
+        return Some(bytes);
+    }
+
+    // Disallow implicit remote network fetches in offline deterministic rendering.
     let lower = url.to_ascii_lowercase();
     if lower.starts_with("http://") || lower.starts_with("https://") {
         return None;
     }
 
-    let base = base_dir?;
+    let base = assets.base_dir?;
     // Strip optional query string or fragment (e.g. `font.woff2?v=2#iefix`).
     let clean = url
         .split(['?', '#'])

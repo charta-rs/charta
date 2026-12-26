@@ -1261,6 +1261,8 @@ fn inherit_from(parent: &ComputedStyle) -> ComputedStyle {
         word_spacing: parent.word_spacing,
         font_feature_settings: parent.font_feature_settings.clone(),
         font_variant_numeric: parent.font_variant_numeric,
+        font_variation_settings: parent.font_variation_settings.clone(),
+        text_shadows: parent.text_shadows.clone(),
         hyphens: parent.hyphens,
         direction: parent.direction,
         lang: parent.lang.clone(),
@@ -2236,6 +2238,22 @@ fn apply_declarations(
         Property::OutlineColor(c) => pending_outline.color = Some(*c),
         Property::OutlineOffset(l) => computed.outline_offset = l.resolve(em, rem, em),
         Property::ClipPath(cp) => computed.clip_path = resolve_clip_path(cp, em, rem),
+        Property::MixBlendMode(bm) => computed.mix_blend_mode = *bm,
+        Property::TextShadow(raw) => {
+            computed.text_shadows = raw
+                .iter()
+                .map(|s| crate::TextShadow {
+                    offset_x: s.offset_x.resolve(em, rem, em),
+                    offset_y: s.offset_y.resolve(em, rem, em),
+                    blur_radius: Pt(s.blur_radius.resolve(em, rem, em).raw().max(0.0)),
+                    color: s.color.and_then(|c| match c {
+                        ColorValue::CurrentColor => None,
+                        other => Some(other.to_srgb(current_color)),
+                    }),
+                })
+                .collect();
+        }
+        Property::FontVariationSettings(list) => computed.font_variation_settings.clone_from(list),
     });
 
     let (borders, cmyk_borders) = pending_borders.resolve(current_color, current_cmyk, em, rem);

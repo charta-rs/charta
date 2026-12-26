@@ -1091,7 +1091,7 @@ fn render_margin_box_into(
         return;
     }
 
-    let bg_layers = resolve_background_layers(style, None);
+    let bg_layers = resolve_background_layers(style, crate::resources::AssetContext::default());
     if style.visibility == charta_css::Visibility::Visible && has_visible_box(style, &bg_layers) {
         out.push(Fragment {
             rect: border_rect,

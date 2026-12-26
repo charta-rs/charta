@@ -6,6 +6,7 @@
 
 pub mod calc;
 pub mod cascade;
+mod color4;
 pub mod modern;
 pub mod parser;
 pub mod selector;
@@ -25,9 +26,10 @@ pub use cascade::{MarginBoxStyle, ResolvedPageStyle, StyleTree, resolve_styles};
 pub use modern::{
     BorderCmykColors, BoxDecorationBreak, ClipCornerRadii, ClipFillRule, ClipPath, CmykColor,
     ColorSpec, ColumnCount, ColumnFill, ColumnSpan, ColumnWidth, FontFeatureSetting,
-    FontVariantNumeric, Hyphens, NumericFigure, NumericFraction, NumericSpacing, PageBleed,
-    PageMarks, RawClipPath, RawColumnWidth, RawColumnsShorthand, RawPageBleed, RawShapeRadius,
-    ShapeRadius, TextOverflow,
+    FontVariantNumeric, FontVariationSetting, Hyphens, MixBlendMode, NumericFigure,
+    NumericFraction, NumericSpacing, PageBleed, PageMarks, RawClipPath, RawColumnWidth,
+    RawColumnsShorthand, RawPageBleed, RawShapeRadius, RawTextShadow, ShapeRadius, TextOverflow,
+    TextShadow,
 };
 pub use parser::{
     Declaration, FontFaceRule, FontFaceSrc, MarginBoxRule, PagePseudo, PageRule, PageSelector,
@@ -1172,6 +1174,10 @@ pub struct ComputedStyle {
     pub outline_offset: Pt,
     pub cmyk_outline_color: Option<CmykColor>,
     pub clip_path: ClipPath,
+    // v0.4.0 additive fields:
+    pub mix_blend_mode: MixBlendMode,
+    pub text_shadows: Vec<TextShadow>,
+    pub font_variation_settings: Vec<FontVariationSetting>,
 }
 
 impl Default for ComputedStyle {
@@ -1297,6 +1303,9 @@ impl Default for ComputedStyle {
             outline_offset: Pt::ZERO,
             cmyk_outline_color: None,
             clip_path: ClipPath::None,
+            mix_blend_mode: MixBlendMode::Normal,
+            text_shadows: Vec::new(),
+            font_variation_settings: Vec::new(),
         }
     }
 }

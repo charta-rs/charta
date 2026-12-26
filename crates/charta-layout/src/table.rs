@@ -7,7 +7,7 @@
 //! - Fragmentation-first pagination with repeating `<thead>` and `<tfoot>`, rowspan-safe
 //!   atomic row clusters, `<caption>`, and nested blocks/tables inside cells.
 
-use std::path::Path;
+use crate::resources::AssetContext;
 
 use charta_css::{
     BorderCollapse, BorderSide, BorderStyle, Borders, BreakRule, CaptionSide, Color, ComputedStyle,
@@ -106,7 +106,7 @@ pub(crate) fn build_table_node(
     style_tree: &StyleTree,
     table_id: NodeId,
     preserve_ws: bool,
-    base_dir: Option<&Path>,
+    assets: AssetContext<'_>,
     active_href: Option<&str>,
     tag_map: &DomTagMap,
 ) -> TableNode {
@@ -138,7 +138,7 @@ pub(crate) fn build_table_node(
                     style_tree,
                     child_id,
                     preserve_ws,
-                    base_dir,
+                    assets,
                     active_href,
                     tag_map,
                 );
@@ -160,7 +160,7 @@ pub(crate) fn build_table_node(
                     style_tree,
                     child_id,
                     preserve_ws,
-                    base_dir,
+                    assets,
                     active_href,
                     tag_map,
                 );
@@ -175,7 +175,7 @@ pub(crate) fn build_table_node(
                     style_tree,
                     child_id,
                     preserve_ws,
-                    base_dir,
+                    assets,
                     active_href,
                     tag_map,
                 );
@@ -190,7 +190,7 @@ pub(crate) fn build_table_node(
                     style_tree,
                     child_id,
                     preserve_ws,
-                    base_dir,
+                    assets,
                     active_href,
                     tag_map,
                 );
@@ -204,7 +204,7 @@ pub(crate) fn build_table_node(
                     style_tree,
                     child_id,
                     preserve_ws,
-                    base_dir,
+                    assets,
                     active_href,
                     tag_map,
                 ));
@@ -215,7 +215,7 @@ pub(crate) fn build_table_node(
                     style_tree,
                     child_id,
                     preserve_ws,
-                    base_dir,
+                    assets,
                     active_href,
                     tag_map,
                 );
@@ -233,7 +233,7 @@ pub(crate) fn build_table_node(
                         style_tree,
                         child_id,
                         preserve_ws,
-                        base_dir,
+                        assets,
                         active_href,
                         tag_map,
                     ));
@@ -265,7 +265,7 @@ pub(crate) fn build_table_node(
         }
     }
 
-    let background_layers = resolve_background_layers(&table_style, base_dir);
+    let background_layers = resolve_background_layers(&table_style, assets);
     TableNode {
         id,
         style: table_style,
@@ -350,7 +350,7 @@ fn build_section(
     style_tree: &StyleTree,
     section_id: NodeId,
     preserve_ws: bool,
-    base_dir: Option<&Path>,
+    assets: AssetContext<'_>,
     active_href: Option<&str>,
     tag_map: &DomTagMap,
 ) -> TableSection {
@@ -404,7 +404,7 @@ fn build_section(
                         style_tree,
                         row_id,
                         preserve_ws,
-                        base_dir,
+                        assets,
                         active_href,
                         tag_map,
                     )
@@ -432,7 +432,7 @@ fn build_section(
                         style_tree,
                         child_id,
                         preserve_ws,
-                        base_dir,
+                        assets,
                         active_href,
                         tag_map,
                     ));
@@ -443,7 +443,7 @@ fn build_section(
                         style_tree,
                         child_id,
                         preserve_ws,
-                        base_dir,
+                        assets,
                         active_href,
                         tag_map,
                     ));
@@ -475,7 +475,7 @@ fn build_raw_row(
     style_tree: &StyleTree,
     row_id: NodeId,
     preserve_ws: bool,
-    base_dir: Option<&Path>,
+    assets: AssetContext<'_>,
     active_href: Option<&str>,
     tag_map: &DomTagMap,
 ) -> RawRow {
@@ -494,7 +494,7 @@ fn build_raw_row(
             style_tree,
             child_id,
             preserve_ws,
-            base_dir,
+            assets,
             active_href,
             tag_map,
         ));
@@ -507,7 +507,7 @@ fn build_raw_cell(
     style_tree: &StyleTree,
     cell_id: NodeId,
     preserve_ws: bool,
-    base_dir: Option<&Path>,
+    assets: AssetContext<'_>,
     active_href: Option<&str>,
     tag_map: &DomTagMap,
 ) -> RawCell {
@@ -533,7 +533,7 @@ fn build_raw_cell(
         style_tree,
         cell_id,
         preserve_ws,
-        base_dir,
+        assets,
         active_href,
         tag_map,
     );

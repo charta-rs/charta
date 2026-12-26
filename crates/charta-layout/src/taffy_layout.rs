@@ -5,8 +5,8 @@
 //! elements) using `compute_layout_with_measure`, and paginates multi-row / multi-column
 //! flex and grid containers cleanly across page breaks.
 
+use crate::resources::AssetContext;
 use std::collections::HashMap;
-use std::path::Path;
 
 use charta_css::{
     AlignContent as CssAlignContent, AlignItems as CssAlignItems, AlignSelf as CssAlignSelf,
@@ -91,12 +91,12 @@ pub(crate) fn build_flex_grid_node(
     style_tree: &StyleTree,
     elem_id: NodeId,
     preserve_ws: bool,
-    base_dir: Option<&Path>,
+    assets: AssetContext<'_>,
     active_href: Option<&str>,
     tag_map: &DomTagMap,
 ) -> FlexGridNode {
     let style = style_tree.get(elem_id).clone();
-    let background_layers = resolve_background_layers(&style, base_dir);
+    let background_layers = resolve_background_layers(&style, assets);
     let container_tag = tag_map.tag_for(elem_id);
     let el_data = doc.element(elem_id);
     let next_href = if el_data.is_some_and(|e| e.tag.eq_ignore_ascii_case("a")) {
@@ -114,7 +114,7 @@ pub(crate) fn build_flex_grid_node(
             elem_id,
             before,
             container_tag,
-            base_dir,
+            assets,
             &mut pseudo_counters,
         )
     {
@@ -138,13 +138,13 @@ pub(crate) fn build_flex_grid_node(
 
                 if el.tag.eq_ignore_ascii_case("img") {
                     if let Some(replaced) =
-                        build_img_node(doc, style_tree, child_id, base_dir, child_href, tag_map)
+                        build_img_node(doc, style_tree, child_id, assets, child_href, tag_map)
                     {
                         children.push(FlexGridItem::Replaced(replaced));
                     }
                 } else if el.tag.eq_ignore_ascii_case("svg") {
                     if let Some(replaced) =
-                        build_svg_node(doc, style_tree, child_id, child_href, tag_map)
+                        build_svg_node(doc, style_tree, child_id, assets, child_href, tag_map)
                     {
                         children.push(FlexGridItem::Replaced(replaced));
                     }
@@ -154,7 +154,7 @@ pub(crate) fn build_flex_grid_node(
                         style_tree,
                         child_id,
                         child_preserve,
-                        base_dir,
+                        assets,
                         child_href,
                         tag_map,
                     );
@@ -165,7 +165,7 @@ pub(crate) fn build_flex_grid_node(
                         style_tree,
                         child_id,
                         child_preserve,
-                        base_dir,
+                        assets,
                         child_href,
                         tag_map,
                     );
@@ -177,7 +177,7 @@ pub(crate) fn build_flex_grid_node(
                         style_tree,
                         child_id,
                         child_preserve,
-                        base_dir,
+                        assets,
                         child_href,
                         tag_map,
                     );
@@ -216,7 +216,7 @@ pub(crate) fn build_flex_grid_node(
             elem_id,
             after,
             container_tag,
-            base_dir,
+            assets,
             &mut pseudo_counters,
         )
     {
@@ -2211,7 +2211,15 @@ mod tests {
             if matches!(doc.get(id).data, NodeData::Element(_))
                 && is_flex_or_grid(style_tree.get(id).display)
             {
-                return build_flex_grid_node(&doc, &style_tree, id, false, None, None, &tag_map);
+                return build_flex_grid_node(
+                    &doc,
+                    &style_tree,
+                    id,
+                    false,
+                    AssetContext::default(),
+                    None,
+                    &tag_map,
+                );
             }
             let children: Vec<_> = doc.children(id).collect();
             for child in children.into_iter().rev() {

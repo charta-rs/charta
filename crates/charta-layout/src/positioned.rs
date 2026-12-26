@@ -92,6 +92,7 @@ pub(crate) fn creates_stacking_context(style: &ComputedStyle) -> bool {
     (positioned && style.z_index != ZIndex::Auto)
         || style.opacity < 1.0
         || !style.transform.is_empty()
+        || style.mix_blend_mode != charta_css::MixBlendMode::Normal
 }
 
 /// Computes the visual `(dx, dy)` offset for `position: relative` against containing-block size.

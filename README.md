@@ -10,7 +10,7 @@
 
 **Pure-Rust, fragmentation-first HTML+CSS Paged Media to PDF engine.**
 
-> *Charta* (Latin: sheet, paper, document) is built from the ground up for crisp multi-page documents—invoices, financial reports, contracts, and books—with zero headless browsers or GTK/Pango/Cairo dependencies, byte-for-byte deterministic PDF output, ISO 14289-1 PDF/UA-1 accessibility tagging, ISO 19005 PDF/A-2b/3b (Factur-X) archival conformance, and strict untrusted-input resource budgets.
+> *Charta* (Latin: sheet, paper, document) is built from the ground up for crisp multi-page documents—invoices, financial reports, contracts, and books—with zero headless browsers or GTK/Pango/Cairo dependencies, byte-for-byte deterministic PDF output, ISO 14289-1 PDF/UA-1 accessibility tagging, ISO 19005 PDF/A-2a/2b/3a/3b (Factur-X) & PDF/A-4/4f/4e archival conformance, opt-in `ResourceLoader`/`url_fetcher` asset resolution, multi-page `Document` slicing/merging/overlay stamping, and strict untrusted-input resource budgets.
 
 **[Try the Live WASM Playground](https://charta-rs.github.io/charta/)** · **[WeasyPrint Migration Guide & Benchmarks](docs/weasyprint-migration.md)** · **[Real-World Templates](templates/README.md)**
 

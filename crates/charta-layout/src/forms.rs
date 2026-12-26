@@ -84,10 +84,10 @@ pub(crate) fn build_form_control(
     node_id: NodeId,
     el: &ElementData,
     tag: FragmentTag,
-    base_dir: Option<&std::path::Path>,
+    assets: crate::resources::AssetContext<'_>,
 ) -> Option<BlockNode> {
     let base_style = style_tree.get(node_id).clone();
-    let background_layers = resolve_background_layers(&base_style, base_dir);
+    let background_layers = resolve_background_layers(&base_style, assets);
     let lower = el.tag.to_ascii_lowercase();
 
     let node = match lower.as_str() {

@@ -15,6 +15,7 @@ use charta_css::{BackgroundImage, BoxSizing, ComputedStyle, ObjectFit, Pt, SizeV
 use charta_dom::{Document, NodeId};
 
 use crate::accessibility::DomTagMap;
+use crate::resources::{AssetContext, ResourceKind};
 use crate::{FragmentTag, Rect, ResolvedBackgroundLayer, StructNodeId};
 
 /// Defensive maximum size for a single raster/SVG image asset (64 MiB).
@@ -58,7 +59,7 @@ pub(crate) fn build_img_node(
     doc: &Document,
     style_tree: &StyleTree,
     img_id: NodeId,
-    base_dir: Option<&Path>,
+    assets: AssetContext<'_>,
     active_href: Option<&str>,
     tag_map: &DomTagMap,
 ) -> Option<ReplacedNode> {
@@ -68,12 +69,12 @@ pub(crate) fn build_img_node(
         return None;
     }
 
-    let (source, natural_width, natural_height) = load_image_src(src, base_dir)?;
+    let (source, natural_width, natural_height) = load_image_src(src, assets)?;
     let attr_width = el.attr("width").and_then(parse_html_dimension_pt);
     let attr_height = el.attr("height").and_then(parse_html_dimension_pt);
 
     let style = style_tree.get(img_id).clone();
-    let background_layers = resolve_background_layers(&style, base_dir);
+    let background_layers = resolve_background_layers(&style, assets);
 
     Some(ReplacedNode {
         id: el.id().map(ToString::to_string),
@@ -95,6 +96,7 @@ pub(crate) fn build_svg_node(
     doc: &Document,
     style_tree: &StyleTree,
     svg_id: NodeId,
+    assets: AssetContext<'_>,
     active_href: Option<&str>,
     tag_map: &DomTagMap,
 ) -> Option<ReplacedNode> {
@@ -121,7 +123,7 @@ pub(crate) fn build_svg_node(
         (None, None, None) => (DEFAULT_REPLACED_WIDTH, DEFAULT_REPLACED_HEIGHT),
     };
 
-    let background_layers = resolve_background_layers(&style, None);
+    let background_layers = resolve_background_layers(&style, assets);
 
     Some(ReplacedNode {
         id: el.id().map(ToString::to_string),
@@ -143,7 +145,7 @@ pub(crate) fn build_svg_node(
 #[must_use]
 pub(crate) fn resolve_background_layers(
     style: &ComputedStyle,
-    base_dir: Option<&Path>,
+    assets: AssetContext<'_>,
 ) -> Vec<ResolvedBackgroundLayer> {
     if style.background_images.is_empty() {
         return Vec::new();
@@ -154,7 +156,7 @@ pub(crate) fn resolve_background_layers(
             BackgroundImage::None => {}
             BackgroundImage::Url(url) => {
                 if let Some((source, natural_width, natural_height)) =
-                    load_image_src(url.trim(), base_dir)
+                    load_image_src(url.trim(), assets)
                 {
                     out.push(ResolvedBackgroundLayer::Image {
                         source,
@@ -210,7 +212,7 @@ pub(crate) fn resolve_background_layers(
     out
 }
 
-pub(crate) fn load_image_src(src: &str, base_dir: Option<&Path>) -> Option<(ImageSource, Pt, Pt)> {
+pub(crate) fn load_image_src(src: &str, assets: AssetContext<'_>) -> Option<(ImageSource, Pt, Pt)> {
     if let Some(rest) = src.strip_prefix("data:").or_else(|| {
         src.get(..5)
             .filter(|p| p.eq_ignore_ascii_case("data:"))
@@ -219,13 +221,22 @@ pub(crate) fn load_image_src(src: &str, base_dir: Option<&Path>) -> Option<(Imag
         return decode_data_uri(rest);
     }
 
-    // Disallow remote network fetches in offline deterministic rendering.
+    if let Some(bytes) = assets.load_virtual(ResourceKind::Image, src, MAX_IMAGE_BYTES) {
+        let stripped = src.split(['?', '#']).next().unwrap_or(src);
+        let hint_svg = stripped
+            .rsplit('.')
+            .next()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("svg"));
+        return classify_and_measure_image(bytes, hint_svg);
+    }
+
+    // Disallow implicit remote network fetches in offline deterministic rendering.
     let lower = src.to_ascii_lowercase();
     if lower.starts_with("http://") || lower.starts_with("https://") {
         return None;
     }
 
-    let base = base_dir?;
+    let base = assets.base_dir?;
     let rel = src.strip_prefix("file://").unwrap_or(src);
     let candidate = if Path::new(rel).is_absolute() {
         Path::new(rel).to_path_buf()

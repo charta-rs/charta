@@ -10,16 +10,19 @@
 //! (`.ttf`, `.otf`, `.ttc`, `.woff`, or `.woff2`) via `registerFont` / `registerFontWithFamily`
 //! or embed `@font-face` `data:` URIs directly in CSS.
 
+use std::sync::Arc;
+
 use charta_css::Pt;
 use charta_pdf::{
-    Edges, Engine, PageSize, PdfAttachment, PdfDateTime, PdfStandard, RenderOptions, RenderProfile,
-    ResourceLimits,
+    Edges, Engine, MemoryResourceLoader, PageSize, PdfAttachment, PdfDateTime, PdfStandard,
+    RenderOptions, RenderProfile, ResourceLimits,
 };
 
 /// Core system-font-free engine state shared by both `js` and `raw-abi` entry points.
 pub struct CoreWasmEngine {
     engine: Engine,
     options: RenderOptions,
+    resources: MemoryResourceLoader,
 }
 
 impl Default for CoreWasmEngine {
@@ -35,6 +38,7 @@ impl CoreWasmEngine {
         Self {
             engine: Engine::new_without_system_fonts(),
             options: RenderOptions::default(),
+            resources: MemoryResourceLoader::new(),
         }
     }
 
@@ -46,6 +50,27 @@ impl CoreWasmEngine {
     /// Registers an in-memory font file under an explicit CSS `font-family` alias name.
     pub fn register_font_with_family(&self, data: Vec<u8>, family_name: Option<&str>) {
         self.engine.register_font_with_family(data, family_name);
+    }
+
+    /// Registers a virtual in-memory resource (`url -> bytes`) for `<img src>`,
+    /// `<link rel="stylesheet">`, `@import`, `@font-face`, CSS `background-image`,
+    /// or `<link rel="attachment">`.
+    pub fn register_resource(&mut self, url: impl Into<String>, data: Vec<u8>) {
+        self.resources.insert(url, data);
+    }
+
+    /// Removes all registered virtual in-memory resources.
+    pub fn clear_resources(&mut self) {
+        self.resources.clear();
+    }
+
+    fn effective_options(&self, extra_stylesheets: Vec<String>) -> RenderOptions {
+        let mut opts = self.options.clone();
+        opts.extra_stylesheets = extra_stylesheets;
+        if !self.resources.is_empty() {
+            opts.resource_loader = Some(Arc::new(self.resources.clone()));
+        }
+        opts
     }
 
     /// Sets the default physical page dimensions in PDF points (1 in = 72 pt).
@@ -128,8 +153,7 @@ impl CoreWasmEngine {
         html: &str,
         extra_stylesheets: Vec<String>,
     ) -> Result<(Vec<u8>, RenderProfile), String> {
-        let mut opts = self.options.clone();
-        opts.extra_stylesheets = extra_stylesheets;
+        let opts = self.effective_options(extra_stylesheets);
         self.engine
             .render_html_profiled(html, &opts)
             .map_err(|err| err.to_string())
@@ -144,8 +168,7 @@ impl CoreWasmEngine {
         html: &str,
         extra_stylesheets: Vec<String>,
     ) -> Result<charta_pdf::Document, String> {
-        let mut opts = self.options.clone();
-        opts.extra_stylesheets = extra_stylesheets;
+        let opts = self.effective_options(extra_stylesheets);
         self.engine
             .render_document_with(html, &opts)
             .map_err(|err| err.to_string())
@@ -175,8 +198,7 @@ impl CoreWasmEngine {
         htmls: &[String],
         extra_stylesheets: Vec<String>,
     ) -> Result<Vec<u8>, String> {
-        let mut opts = self.options.clone();
-        opts.extra_stylesheets = extra_stylesheets;
+        let opts = self.effective_options(extra_stylesheets);
         self.engine
             .merge_htmls(htmls, &opts)
             .map_err(|err| err.to_string())
@@ -324,6 +346,25 @@ mod js_api {
                 .map_err(|err| JsValue::from_str(&err.to_string()))?;
             Ok(Self { inner: merged })
         }
+
+        /// Stamps `overlay` onto every page of `self` (cycling overlay pages modulo `overlay.pageCount`),
+        /// behind base content when `background` is `true` or in front when `false`.
+        ///
+        /// # Errors
+        /// Throws a JS `Error` string if either document is empty.
+        #[wasm_bindgen]
+        pub fn overlay(&self, overlay: &Self, background: bool) -> Result<Self, JsValue> {
+            let mode = if background {
+                charta_pdf::OverlayMode::Background
+            } else {
+                charta_pdf::OverlayMode::Foreground
+            };
+            let stamped = self
+                .inner
+                .overlay(&overlay.inner, mode)
+                .map_err(|err| JsValue::from_str(&err.to_string()))?;
+            Ok(Self { inner: stamped })
+        }
     }
 
     /// Reusable pure-Rust HTML+CSS Paged Media to PDF engine for browsers and edge workers.
@@ -365,6 +406,20 @@ mod js_api {
         pub fn register_font_with_family(&self, data: &[u8], family_name: Option<String>) {
             self.inner
                 .register_font_with_family(data.to_vec(), family_name.as_deref());
+        }
+
+        /// Registers an in-memory virtual asset (`url -> bytes`) for `<img src>`,
+        /// `<link rel="stylesheet">`, `@import`, `@font-face`, CSS `background-image`,
+        /// or `<link rel="attachment">`.
+        #[wasm_bindgen(js_name = registerResource)]
+        pub fn register_resource(&mut self, url: &str, data: &[u8]) {
+            self.inner.register_resource(url, data.to_vec());
+        }
+
+        /// Removes all registered virtual in-memory resources.
+        #[wasm_bindgen(js_name = clearResources)]
+        pub fn clear_resources(&mut self) {
+            self.inner.clear_resources();
         }
 
         /// Sets the default page size in PDF points (1 inch = 72 pt; A4 = 595.28 x 841.89 pt).

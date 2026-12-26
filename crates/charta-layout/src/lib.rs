@@ -18,6 +18,7 @@ mod media;
 pub mod multicol;
 mod paged;
 mod positioned;
+mod resources;
 mod table;
 mod taffy_layout;
 
@@ -31,19 +32,24 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use charta_css::{
     BackgroundPosition, BackgroundRepeat, BackgroundSize, BorderCmykColors, BorderSide, Borders,
-    BoxShadow, ClipPath, CmykColor, Color, CornerRadii, GradientDirection, GradientStop, PageMarks,
-    PageSize, PageStyle, Pt, RadialShape, RadialSize, StyleTree, TextDecorationStyle,
+    BoxShadow, ClipPath, CmykColor, Color, CornerRadii, GradientDirection, GradientStop,
+    MixBlendMode, PageMarks, PageSize, PageStyle, Pt, RadialShape, RadialSize, StyleTree,
+    TextDecorationStyle, TextShadow,
 };
 use charta_dom::Document;
-use parley::fontique::{Blob, Collection, CollectionOptions, FamilyId, GenericFamily, SourceCache};
+use parley::fontique::{
+    Blob, Collection, CollectionOptions, FallbackKey, FamilyId, GenericFamily, Script, SourceCache,
+};
 use thiserror::Error;
 
 use crate::fonts::OwnedFontOverride;
+use crate::resources::AssetContext;
 pub use accessibility::{
     ArtifactKind, DocumentMetadata, FragmentTag, ListNumbering, StructNode, StructNodeId,
     StructRole, StructTree, TableHeaderScope, TextDirection, extract_document_metadata,
 };
 pub use media::ImageSource;
+pub use resources::{MemoryResourceLoader, ResourceKind, ResourceLoader};
 
 /// Default maximum DOM nesting depth accepted by layout before returning
 /// [`LayoutError::NestingDepthExceeded`].
@@ -73,13 +79,33 @@ const FALLBACK_GENERIC_FAMILIES: [GenericFamily; 9] = [
     GenericFamily::Fantasy,
 ];
 
+/// Common Unicode scripts pre-seeded with `locale = None` in `fontique`'s fallback map.
+///
+/// In `fontique 0.14`, querying a `(script, Some(locale))` pair whose locale is not
+/// specially tracked (for example `("Latn", Some("en"))` from `<html lang="en">`) produces
+/// an untracked `FallbackKey` that bypasses `FallbackMap::set`, causing every shaped block
+/// to invoke OS font fallback (e.g., Fontconfig `FcFontMatch`) repeatedly. Seeding the
+/// default (`locale = None`) entry once per `Collection` makes all subsequent lookups hit
+/// the in-memory `FallbackMap` in O(1) with identical fallback results.
+const PREWARM_FALLBACK_SCRIPTS: [[u8; 4]; 10] = [
+    *b"Latn", *b"Zyyy", *b"Zinh", *b"Hani", *b"Cyrl", *b"Grek", *b"Arab", *b"Hebr", *b"Deva",
+    *b"Thai",
+];
+
 fn make_parley_font_context(use_system_fonts: bool) -> parley::FontContext {
+    let system_fonts = use_system_fonts && cfg!(feature = "system-fonts");
     let options = CollectionOptions {
         shared: false,
-        system_fonts: use_system_fonts && cfg!(feature = "system-fonts"),
+        system_fonts,
     };
+    let mut collection = Collection::new(options);
+    if system_fonts {
+        for tag in PREWARM_FALLBACK_SCRIPTS {
+            let _ = collection.fallback_families(FallbackKey::new(Script::from_bytes(tag), None));
+        }
+    }
     parley::FontContext {
-        collection: Collection::new(options),
+        collection,
         source_cache: SourceCache::default(),
     }
 }
@@ -415,6 +441,8 @@ pub struct ShapedGlyphRun {
     pub visible: bool,
     /// Optional exact `DeviceCMYK` text color (when authored with `device-cmyk(...)`).
     pub cmyk_color: Option<CmykColor>,
+    /// Resolved CSS `text-shadow` layers painted behind this glyph run.
+    pub text_shadows: Vec<TextShadow>,
     /// Optional `<a href="...">` target covering this glyph run.
     pub link_href: Option<String>,
     /// Optional logical structure element owning this glyph run (for Tagged PDF / PDF/UA).
@@ -508,6 +536,10 @@ pub enum FragmentKind {
     PushOpacity(f32),
     /// Pops the most recently pushed opacity group.
     PopOpacity,
+    /// Pushes a CSS `mix-blend-mode` compositing state.
+    PushBlendMode(MixBlendMode),
+    /// Pops the most recently pushed blend mode.
+    PopBlendMode,
     /// Pushes a 2D affine transformation matrix `[a, b, c, d, tx, ty]` in PDF points.
     PushTransform([f32; 6]),
     /// Pops the most recently pushed transformation matrix.
@@ -738,11 +770,41 @@ pub fn layout_document_profiled_with_options(
     base_dir: Option<&Path>,
     enable_tagging: bool,
 ) -> Result<(LayoutDocument, LayoutTimings), LayoutError> {
+    layout_document_profiled_with_resources(
+        doc,
+        style_tree,
+        font_cx,
+        max_pages,
+        max_nesting_depth,
+        base_dir,
+        None,
+        enable_tagging,
+    )
+}
+
+/// Performs fragmentation-first layout with explicit resource budgets, an optional
+/// virtual [`ResourceLoader`], and optional semantic accessibility structure tree generation.
+///
+/// # Errors
+/// Returns [`LayoutError::PageBudgetExceeded`] or [`LayoutError::NestingDepthExceeded`]
+/// if configured budgets are exceeded.
+#[allow(clippy::too_many_arguments)]
+pub fn layout_document_profiled_with_resources(
+    doc: &Document,
+    style_tree: &StyleTree,
+    font_cx: &mut FontContext,
+    max_pages: usize,
+    max_nesting_depth: usize,
+    base_dir: Option<&Path>,
+    resource_loader: Option<&dyn ResourceLoader>,
+    enable_tagging: bool,
+) -> Result<(LayoutDocument, LayoutTimings), LayoutError> {
+    let assets = AssetContext::new(base_dir, resource_loader);
     let mut scoped_font_cx = if style_tree.font_faces().is_empty() {
         None
     } else {
         let mut isolated = font_cx.isolated_copy();
-        let _ = fonts::load_font_faces(style_tree.font_faces(), base_dir, &mut isolated);
+        let _ = fonts::load_font_faces(style_tree.font_faces(), assets, &mut isolated);
         Some(isolated)
     };
     let active_font_cx = scoped_font_cx.as_mut().unwrap_or(font_cx);
@@ -755,7 +817,7 @@ pub fn layout_document_profiled_with_options(
         worker_sync,
         max_pages,
         max_nesting_depth,
-        base_dir,
+        assets,
         enable_tagging,
     )?;
     layout.custom_fonts = custom_fonts;

@@ -915,6 +915,205 @@ fn parse_polygon_args(input: &mut Parser<'_, '_>) -> Result<RawClipPath, CssPars
     Ok(RawClipPath::Polygon { fill_rule, points })
 }
 
+// ---------------------------------------------------------------------------
+// v0.4.0: mix-blend-mode, text-shadow, font-variation-settings
+// ---------------------------------------------------------------------------
+
+/// CSS Compositing and Blending Level 1 `mix-blend-mode` values.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MixBlendMode {
+    #[default]
+    Normal,
+    Multiply,
+    Screen,
+    Overlay,
+    Darken,
+    Lighten,
+    ColorDodge,
+    ColorBurn,
+    HardLight,
+    SoftLight,
+    Difference,
+    Exclusion,
+    Hue,
+    Saturation,
+    Color,
+    Luminosity,
+}
+
+/// Parses CSS `mix-blend-mode`.
+///
+/// # Errors
+/// Returns [`CssParseError`] on unrecognized blend-mode keywords.
+pub fn parse_mix_blend_mode(input: &mut Parser<'_, '_>) -> Result<MixBlendMode, CssParseError> {
+    let ident = input.expect_ident().map_err(|_| CssParseError)?;
+    if ident.eq_ignore_ascii_case("normal") {
+        Ok(MixBlendMode::Normal)
+    } else if ident.eq_ignore_ascii_case("multiply") {
+        Ok(MixBlendMode::Multiply)
+    } else if ident.eq_ignore_ascii_case("screen") {
+        Ok(MixBlendMode::Screen)
+    } else if ident.eq_ignore_ascii_case("overlay") {
+        Ok(MixBlendMode::Overlay)
+    } else if ident.eq_ignore_ascii_case("darken") {
+        Ok(MixBlendMode::Darken)
+    } else if ident.eq_ignore_ascii_case("lighten") {
+        Ok(MixBlendMode::Lighten)
+    } else if ident.eq_ignore_ascii_case("color-dodge") {
+        Ok(MixBlendMode::ColorDodge)
+    } else if ident.eq_ignore_ascii_case("color-burn") {
+        Ok(MixBlendMode::ColorBurn)
+    } else if ident.eq_ignore_ascii_case("hard-light") {
+        Ok(MixBlendMode::HardLight)
+    } else if ident.eq_ignore_ascii_case("soft-light") {
+        Ok(MixBlendMode::SoftLight)
+    } else if ident.eq_ignore_ascii_case("difference") {
+        Ok(MixBlendMode::Difference)
+    } else if ident.eq_ignore_ascii_case("exclusion") {
+        Ok(MixBlendMode::Exclusion)
+    } else if ident.eq_ignore_ascii_case("hue") {
+        Ok(MixBlendMode::Hue)
+    } else if ident.eq_ignore_ascii_case("saturation") {
+        Ok(MixBlendMode::Saturation)
+    } else if ident.eq_ignore_ascii_case("color") {
+        Ok(MixBlendMode::Color)
+    } else if ident.eq_ignore_ascii_case("luminosity") {
+        Ok(MixBlendMode::Luminosity)
+    } else {
+        Err(CssParseError)
+    }
+}
+
+/// Un-resolved CSS `text-shadow` layer before font-relative length resolution.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RawTextShadow {
+    pub offset_x: Length,
+    pub offset_y: Length,
+    pub blur_radius: Length,
+    pub color: Option<crate::values::ColorValue>,
+}
+
+/// Resolved CSS `text-shadow` layer in PDF points.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TextShadow {
+    pub offset_x: Pt,
+    pub offset_y: Pt,
+    pub blur_radius: Pt,
+    /// `None` uses the text run's computed `color` (`currentColor`).
+    pub color: Option<Color>,
+}
+
+/// Parses CSS `text-shadow` (`none` or comma-separated `[<color>? <offset-x> <offset-y> <blur-radius>? <color>?]`).
+///
+/// # Errors
+/// Returns [`CssParseError`] if any shadow layer lacks two offsets, has a negative blur radius,
+/// or specifies duplicate colors.
+pub fn parse_text_shadow(input: &mut Parser<'_, '_>) -> Result<Vec<RawTextShadow>, CssParseError> {
+    if input.try_parse(|p| p.expect_ident_matching("none")).is_ok() {
+        return Ok(Vec::new());
+    }
+
+    let mut shadows = Vec::new();
+    loop {
+        let mut color: Option<crate::values::ColorValue> = None;
+        let mut lengths: Vec<Length> = Vec::with_capacity(3);
+
+        while !input.is_exhausted() {
+            if let Ok(c) = input.try_parse(crate::values::parse_color) {
+                if color.is_some() {
+                    return Err(CssParseError);
+                }
+                color = Some(c);
+                continue;
+            }
+            if let Ok(len) = input.try_parse(parse_length) {
+                if lengths.len() >= 3 {
+                    return Err(CssParseError);
+                }
+                lengths.push(len);
+                continue;
+            }
+            break;
+        }
+
+        if lengths.len() < 2 {
+            return Err(CssParseError);
+        }
+        let offset_x = lengths[0].clone();
+        let offset_y = lengths[1].clone();
+        let blur_radius = lengths.get(2).cloned().unwrap_or(Length::Zero);
+        if blur_radius
+            .resolve_absolute()
+            .is_some_and(|pt| pt.raw() < 0.0)
+        {
+            return Err(CssParseError);
+        }
+
+        shadows.push(RawTextShadow {
+            offset_x,
+            offset_y,
+            blur_radius,
+            color,
+        });
+
+        if input.try_parse(Parser::expect_comma).is_err() {
+            break;
+        }
+    }
+
+    if shadows.is_empty() {
+        return Err(CssParseError);
+    }
+    Ok(shadows)
+}
+
+/// One OpenType variable-font axis entry in `font-variation-settings`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FontVariationSetting {
+    pub tag: [u8; 4],
+    pub value: f32,
+}
+
+/// Parses CSS `font-variation-settings` (`normal` or comma-separated `"axis" <number>`).
+///
+/// # Errors
+/// Returns [`CssParseError`] if any tag is not 4 printable ASCII characters or the axis value is non-finite.
+pub fn parse_font_variation_settings(
+    input: &mut Parser<'_, '_>,
+) -> Result<Vec<FontVariationSetting>, CssParseError> {
+    if input
+        .try_parse(|p| p.expect_ident_matching("normal"))
+        .is_ok()
+    {
+        return Ok(Vec::new());
+    }
+
+    let mut variations = Vec::new();
+    loop {
+        let tag_str = input.expect_string().map_err(|_| CssParseError)?;
+        let bytes = tag_str.as_bytes();
+        if bytes.len() != 4 || !bytes.iter().all(|b| (0x20..=0x7e).contains(b)) {
+            return Err(CssParseError);
+        }
+        let tag = [bytes[0], bytes[1], bytes[2], bytes[3]];
+
+        let value = match input.next().map_err(|_| CssParseError)? {
+            Token::Number { value, .. } if value.is_finite() => *value,
+            _ => return Err(CssParseError),
+        };
+        variations.push(FontVariationSetting { tag, value });
+
+        if input.try_parse(Parser::expect_comma).is_err() {
+            break;
+        }
+    }
+
+    if variations.is_empty() {
+        return Err(CssParseError);
+    }
+    Ok(variations)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1122,5 +1321,59 @@ mod tests {
             } if points.len() == 3
         ));
         assert!(parse_with("polygon()", parse_clip_path).is_err());
+    }
+
+    #[test]
+    fn parses_blend_shadow_and_font_variations() {
+        assert_eq!(
+            parse_with("multiply", parse_mix_blend_mode),
+            Ok(MixBlendMode::Multiply)
+        );
+        assert_eq!(
+            parse_with("luminosity", parse_mix_blend_mode),
+            Ok(MixBlendMode::Luminosity)
+        );
+        assert!(parse_with("invalid-mode", parse_mix_blend_mode).is_err());
+
+        assert_eq!(parse_with("none", parse_text_shadow), Ok(Vec::new()));
+        let shadows = parse_with(
+            "1pt 2pt 3pt rgba(0, 0, 0, 0.5), #ff0000 -1pt 0",
+            parse_text_shadow,
+        )
+        .unwrap();
+        assert_eq!(shadows.len(), 2);
+        assert_eq!(shadows[0].offset_x, Length::Pt(1.0));
+        assert_eq!(shadows[0].offset_y, Length::Pt(2.0));
+        assert_eq!(shadows[0].blur_radius, Length::Pt(3.0));
+        assert!(shadows[0].color.is_some());
+        assert_eq!(shadows[1].offset_x, Length::Pt(-1.0));
+        assert_eq!(shadows[1].offset_y, Length::Zero);
+        assert_eq!(shadows[1].blur_radius, Length::Zero);
+        assert_eq!(
+            shadows[1].color,
+            Some(crate::ColorValue::Color(Color::rgb(255, 0, 0)))
+        );
+        assert!(parse_with("1pt 2pt -1pt", parse_text_shadow).is_err());
+
+        assert_eq!(
+            parse_with("normal", parse_font_variation_settings),
+            Ok(Vec::new())
+        );
+        let vars =
+            parse_with("\"wght\" 650, \"wdth\" 87.5", parse_font_variation_settings).unwrap();
+        assert_eq!(
+            vars,
+            vec![
+                FontVariationSetting {
+                    tag: *b"wght",
+                    value: 650.0,
+                },
+                FontVariationSetting {
+                    tag: *b"wdth",
+                    value: 87.5,
+                },
+            ]
+        );
+        assert!(parse_with("\"bad\" 400", parse_font_variation_settings).is_err());
     }
 }

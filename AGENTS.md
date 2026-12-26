@@ -30,5 +30,5 @@ Pure-Rust, fragmentation-first HTML+CSS Paged Media to PDF engine (`charta-pdf` 
 - **Release preflight:** `python scripts/check_release.py`
 - **Milestone hygiene:** 1 chat = 1 milestone. When finishing a milestone, run tests/clippy/fmt, record shipped changes in `CHANGELOG.md`, remove completed bullets from the roadmap below (keep this file under ~60 lines), and commit.
 
-## Active Roadmap (`v0.3.0` shipped)
-- Planning next release cycle (`v0.4.0`).
+## Active Roadmap (`v0.4.0` shipped)
+- Planning next release cycle (`v0.5.0`).

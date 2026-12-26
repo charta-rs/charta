@@ -41,6 +41,10 @@ enum Language {
     English,
     German,
     French,
+    Spanish,
+    Italian,
+    Dutch,
+    Portuguese,
 }
 
 impl Language {
@@ -53,6 +57,14 @@ impl Language {
             Self::German
         } else if primary.eq_ignore_ascii_case("fr") {
             Self::French
+        } else if primary.eq_ignore_ascii_case("es") {
+            Self::Spanish
+        } else if primary.eq_ignore_ascii_case("it") {
+            Self::Italian
+        } else if primary.eq_ignore_ascii_case("nl") {
+            Self::Dutch
+        } else if primary.eq_ignore_ascii_case("pt") {
+            Self::Portuguese
         } else {
             Self::English
         }
@@ -61,7 +73,12 @@ impl Language {
     const fn minima(self) -> (usize, usize) {
         match self {
             Self::English => (2, 3),
-            Self::German | Self::French => (2, 2),
+            Self::German
+            | Self::French
+            | Self::Spanish
+            | Self::Italian
+            | Self::Dutch
+            | Self::Portuguese => (2, 2),
         }
     }
 
@@ -69,10 +86,18 @@ impl Language {
         static EN_TRIE: OnceLock<PatternTrie> = OnceLock::new();
         static DE_TRIE: OnceLock<PatternTrie> = OnceLock::new();
         static FR_TRIE: OnceLock<PatternTrie> = OnceLock::new();
+        static ES_TRIE: OnceLock<PatternTrie> = OnceLock::new();
+        static IT_TRIE: OnceLock<PatternTrie> = OnceLock::new();
+        static NL_TRIE: OnceLock<PatternTrie> = OnceLock::new();
+        static PT_TRIE: OnceLock<PatternTrie> = OnceLock::new();
         match self {
             Self::English => EN_TRIE.get_or_init(|| PatternTrie::build(ENGLISH_PATTERNS)),
             Self::German => DE_TRIE.get_or_init(|| PatternTrie::build(GERMAN_PATTERNS)),
             Self::French => FR_TRIE.get_or_init(|| PatternTrie::build(FRENCH_PATTERNS)),
+            Self::Spanish => ES_TRIE.get_or_init(|| PatternTrie::build(SPANISH_PATTERNS)),
+            Self::Italian => IT_TRIE.get_or_init(|| PatternTrie::build(ITALIAN_PATTERNS)),
+            Self::Dutch => NL_TRIE.get_or_init(|| PatternTrie::build(DUTCH_PATTERNS)),
+            Self::Portuguese => PT_TRIE.get_or_init(|| PatternTrie::build(PORTUGUESE_PATTERNS)),
         }
     }
 }
@@ -664,6 +689,106 @@ ty5po po5gra \
 in5ter ter5na na5tio tion5al al5i i5sa \
 ";
 
+/// Embedded Spanish (`es`) Knuth-Liang hyphenation patterns (strict RAE syllable rules:
+/// indivisible `ch`, `ll`, `rr`, `qu`, `gu`, and stop+liquid onsets; hiatus breaks).
+const SPANISH_PATTERNS: &str = "\
+1b 1c 1d 1f 1g 1h 1j 1k 1l 1m 1n 1ñ 1p 1q 1r 1s 1t 1v 1w 1x 1y 1z \
+2b2b 2c2c 2d2d 2f2f 2g2g 2l2l 2m2m 2n2n 2p2p 2r2r 2s2s 2t2t \
+2ch 2ll 2rr 2qu 2gu c2h l2l r2r q2u \
+b2l b2r c2l c2r d2r f2l f2r g2l g2r p2l p2r t2r \
+1b2l 1b2r 1c2l 1c2r 1d2r 1f2l 1f2r 1g2l 1g2r 1p2l 1p2r 1t2r \
+b3l2 b3r2 c3l2 c3r2 d3r2 f3l2 f3r2 g3l2 g3r2 p3l2 p3r2 t3r2 \
+2b1c 2b1d 2b1f 2b1g 2b1m 2b1n 2b1p 2b1s 2b1t 2b1v \
+2c1c 2c1d 2c1n 2c1t \
+2d1b 2d1c 2d1f 2d1g 2d1j 2d1l 2d1m 2d1n 2d1p 2d1s 2d1t 2d1v \
+2g1m 2g1n \
+2l1b 2l1c 2l1d 2l1f 2l1g 2l1m 2l1n 2l1p 2l1q 2l1s 2l1t 2l1v 2l1z \
+2m1b 2m1n 2m1p \
+2n1b 2n1c 2n1d 2n1f 2n1g 2n1j 2n1l 2n1m 2n1p 2n1q 2n1r 2n1s 2n1t 2n1v 2n1z \
+2p1c 2p1n 2p1s 2p1t \
+2r1b 2r1c 2r1d 2r1f 2r1g 2r1j 2r1l 2r1m 2r1n 2r1p 2r1q 2r1s 2r1t 2r1v 2r1z \
+2s1b 2s1c 2s1d 2s1f 2s1g 2s1l 2s1m 2s1n 2s1p 2s1q 2s1r 2s1t 2s1v \
+2t1l 2t1m 2t1n \
+2x1c 2x1p 2x1t \
+a1a a1e a1o e1a e1e e1o o1a o1e o1o \
+í1a í1e í1o ú1a ú1e ú1o a1í a1ú e1í e1ú o1í o1ú \
+2b. 2c. 2d. 2f. 2g. 2h. 2j. 2l. 2m. 2n. 2p. 2r. 2s. 2t. 2x. 2y. 2z. \
+.a2 .e2 .i2 .o2 .u2 .á2 .é2 .í2 .ó2 .ú2 \
+do5cu cu5men men5ta ta5ción \
+in5ter ter5na na5cio cio5nal \
+ac5ce ce5si si5bi bi5li li5dad \
+es5pe pe5ci ci5fi fi5ca \
+";
+
+/// Embedded Italian (`it`) Knuth-Liang hyphenation patterns (indivisible `ch`, `gh`, `gn`, `gl`,
+/// `sc`, s-impura clusters, geminate splits `bb`/`cc`/`ll`/`mm`/`nn`/`pp`/`rr`/`ss`/`tt`).
+const ITALIAN_PATTERNS: &str = "\
+1b 1c 1d 1f 1g 1h 1l 1m 1n 1p 1q 1r 1s 1t 1v 1z \
+c2h g2h g2n g2l s2c q2u \
+1c2h 1g2h 1g2n 1g2l 1s2c 1q2u \
+b2l b2r c2l c2r d2r f2l f2r g2r p2l p2r t2r v2r \
+1b2l 1b2r 1c2l 1c2r 1d2r 1f2l 1f2r 1g2r 1p2l 1p2r 1t2r 1v2r \
+1s2b 1s2d 1s2f 1s2g 1s2l 1s2m 1s2n 1s2p 1s2q 1s2r 1s2t 1s2v \
+b1b c1c c1q d1d f1f g1g l1l m1m n1n p1p r1r s1s t1t v1v z1z \
+2l1b 2l1c 2l1d 2l1f 2l1g 2l1m 2l1n 2l1p 2l1q 2l1s 2l1t 2l1v 2l1z \
+2m1b 2m1p \
+2n1b 2n1c 2n1d 2n1f 2n1g 2n1l 2n1m 2n1p 2n1q 2n1r 2n1s 2n1t 2n1v 2n1z \
+2r1b 2r1c 2r1d 2r1f 2r1g 2r1l 2r1m 2r1n 2r1p 2r1q 2r1s 2r1t 2r1v 2r1z \
+2b. 2c. 2d. 2f. 2g. 2h. 2l. 2m. 2n. 2p. 2r. 2s. 2t. 2v. 2z. \
+.a2 .e2 .i2 .o2 .u2 \
+do5cu cu5men men5ta ta5zio zio5ne \
+in5ter ter5na na5zio zio5na na5le \
+ac5ces ces5si si5bi bi5li li5tà \
+ar5chi chi5tet tet5tu tu5ra \
+";
+
+/// Embedded Dutch (`nl`) Knuth-Liang hyphenation patterns (preserves `ch`, `sch`, `ng`, `nk`,
+/// `ij`, `oe`, `eu`, `ui`, `ie`, `aa`, `ee`, `oo`, `uu` while splitting compounds and suffixes).
+const DUTCH_PATTERNS: &str = "\
+1b 1c 1d 1f 1g 1h 1j 1k 1l 1m 1n 1p 1q 1r 1s 1t 1v 1w 1x 1z \
+c2h s2c2h n2g n2k q2u \
+i2j o2e e2u u2i i2e a2a e2e o2o u2u a2u o2u e2i \
+b2l b2r d2r f2l f2r g2l g2r k2l k2n k2r k2w p2l p2r s2l s2m s2n s2p s2t s2w t2r v2l v2r w2r \
+1b2l 1b2r 1d2r 1f2l 1f2r 1g2l 1g2r 1k2l 1k2r 1p2l 1p2r 1t2r 1v2l 1v2r \
+b1b c1c d1d f1f g1g k1k l1l m1m n1n p1p r1r s1s t1t \
+2l1b 2l1d 2l1f 2l1g 2l1k 2l1m 2l1n 2l1p 2l1s 2l1t 2l1v 2l1w \
+2m1b 2m1p 2m1s 2m1t \
+2n1b 2n1c 2n1d 2n1f 2n1h 2n1j 2n1l 2n1m 2n1p 2n1r 2n1s 2n1t 2n1v 2n1w 2n1z \
+2r1b 2r1c 2r1d 2r1f 2r1g 2r1h 2r1j 2r1k 2r1l 2r1m 2r1n 2r1p 2r1s 2r1t 2r1v 2r1w 2r1z \
+2s1b 2s1d 2s1f 2s1g 2s1k 2s1v 2s1z \
+2t1b 2t1d 2t1g 2t1h 2t1k 2t1l 2t1m 2t1n 2t1p 2t1s 2t1v 2t1w \
+.ver5 .be5 .ge5 .ont5 .uit5 .aan5 .op5 .af5 .in5 .over5 .onder5 \
+5heid 5ing 5in5gen 5lijk 5baar 5schap 5tie 5ties 5teit \
+2b. 2c. 2d. 2f. 2g. 2h. 2j. 2k. 2l. 2m. 2n. 2p. 2r. 2s. 2t. 2v. 2w. 2x. 2z. \
+do5cu cu5men men5ta ta5tie \
+in5ter ter5na na5tio tio5na na5li li5se \
+toe5gan gan5ke ke5lijk lijk5heid \
+";
+
+/// Embedded Portuguese (`pt`) Knuth-Liang hyphenation patterns (preserves `ch`, `lh`, `nh`, `qu`,
+/// `gu`, splits `rr`/`ss`/`sc`/`xc`, and follows standard Lusophone syllable division).
+const PORTUGUESE_PATTERNS: &str = "\
+1b 1c 1d 1f 1g 1h 1j 1k 1l 1m 1n 1p 1q 1r 1s 1t 1v 1w 1x 1z \
+c2h l2h n2h q2u g2u \
+1c2h 1l2h 1n2h 1q2u 1g2u \
+b2l b2r c2l c2r d2r f2l f2r g2l g2r p2l p2r t2r v2r \
+1b2l 1b2r 1c2l 1c2r 1d2r 1f2l 1f2r 1g2l 1g2r 1p2l 1p2r 1t2r 1v2r \
+r1r s1s s1c s1ç x1c c1c c1ç c1t p1t p1c b1s b1d b1j b1n b1v d1m d1v g1m g1n m1n t1m \
+2l1b 2l1c 2l1d 2l1f 2l1g 2l1m 2l1n 2l1p 2l1q 2l1s 2l1t 2l1v 2l1z \
+2m1b 2m1p \
+2n1b 2n1c 2n1d 2n1f 2n1g 2n1j 2n1l 2n1m 2n1p 2n1q 2n1r 2n1s 2n1t 2n1v 2n1z \
+2r1b 2r1c 2r1d 2r1f 2r1g 2r1j 2r1l 2r1m 2r1n 2r1p 2r1q 2r1s 2r1t 2r1v 2r1z \
+2s1b 2s1d 2s1f 2s1g 2s1l 2s1m 2s1n 2s1p 2s1q 2s1r 2s1t 2s1v \
+a1a a1e a1o e1a e1e e1o o1a o1e o1o \
+í1a í1e í1o ú1a ú1e ú1o a1í a1ú e1í e1ú o1í o1ú \
+2b. 2c. 2d. 2f. 2g. 2h. 2j. 2l. 2m. 2n. 2p. 2r. 2s. 2t. 2x. 2z. \
+.a2 .e2 .i2 .o2 .u2 .á2 .é2 .í2 .ó2 .ú2 \
+do5cu cu5men men5ta ta5ção \
+in5ter ter5na na5cio cio5na na5li li5za za5ção \
+a5ces ces5si si5bi bi5li li5da da5de \
+es5pe pe5ci ci5fi fi5ca ca5ção \
+";
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -985,6 +1110,71 @@ mod tests {
             let a = hyphenation_points(word, Some("en-US"), HyphensMode::Auto);
             let b = hyphenation_points(word, Some("en-US"), HyphensMode::Auto);
             assert_eq!(a, b);
+        }
+    }
+
+    #[test]
+    fn spanish_italian_dutch_portuguese_hyphenation() {
+        let cases: &[(&str, &[&str])] = &[
+            (
+                "es-ES",
+                &[
+                    "documentación",
+                    "internacional",
+                    "administración",
+                    "universidad",
+                    "constitución",
+                ],
+            ),
+            (
+                "it-IT",
+                &[
+                    "documentazione",
+                    "internazionale",
+                    "amministrazione",
+                    "università",
+                    "costituzione",
+                ],
+            ),
+            (
+                "nl-NL",
+                &[
+                    "documentatie",
+                    "internationale",
+                    "administratie",
+                    "universiteit",
+                    "verantwoordelijkheid",
+                ],
+            ),
+            (
+                "pt-BR",
+                &[
+                    "documentação",
+                    "internacional",
+                    "administração",
+                    "universidade",
+                    "constituição",
+                ],
+            ),
+        ];
+
+        for &(lang, words) in cases {
+            for &word in words {
+                let pts = hyphenation_points(word, Some(lang), HyphensMode::Auto);
+                assert!(
+                    !pts.is_empty(),
+                    "expected '{word}' ({lang}) to find hyphenation points"
+                );
+                for &idx in &pts {
+                    assert!(
+                        word.is_char_boundary(idx),
+                        "split index {idx} is not a char boundary for '{word}' ({lang})"
+                    );
+                    assert!(idx > 0 && idx < word.len());
+                }
+                let joined = hyphenated(word, Some(lang), HyphensMode::Auto);
+                assert_eq!(joined.replace('-', ""), word);
+            }
         }
     }
 }

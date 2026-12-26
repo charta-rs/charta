@@ -8,11 +8,12 @@ use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
 use charta_pdf::{
-    AttachmentRelationship, BookmarkItem, Document, PageInfo, PdfAttachment, PdfDateTime,
-    PdfMetadata, PdfStandard, RenderOptions, ResourceLimits, TextDirection,
+    AttachmentRelationship, BookmarkItem, Document, MemoryResourceLoader, OverlayMode, PageInfo,
+    PdfAttachment, PdfDateTime, PdfMetadata, PdfStandard, RenderOptions, ResourceKind,
+    ResourceLimits, ResourceLoader, TextDirection,
 };
 use pyo3::create_exception;
-use pyo3::exceptions::{PyRuntimeError, PyValueError};
+use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict};
 
@@ -296,6 +297,23 @@ impl PyDocument {
         })
     }
 
+    #[pyo3(signature = (overlay, *, background = false))]
+    fn overlay(&self, py: Python<'_>, overlay: &Self, background: bool) -> PyResult<Self> {
+        let base = Arc::clone(&self.inner);
+        let ov = Arc::clone(&overlay.inner);
+        let mode = if background {
+            OverlayMode::Background
+        } else {
+            OverlayMode::Foreground
+        };
+        let stamped = py
+            .detach(move || base.overlay(&ov, mode))
+            .map_err(to_py_err)?;
+        Ok(Self {
+            inner: Arc::new(stamped),
+        })
+    }
+
     fn __repr__(&self) -> String {
         format!(
             "Document(pages={}, bookmarks={}, standard={:?})",
@@ -382,8 +400,119 @@ impl PyAttachment {
     }
 }
 
+struct PyCompositeResourceLoader {
+    memory: Option<MemoryResourceLoader>,
+    fetcher: Option<Py<PyAny>>,
+}
+
+fn extract_py_bytes(obj: &Bound<'_, PyAny>) -> Option<Vec<u8>> {
+    if obj.is_none() {
+        return None;
+    }
+    if let Ok(bytes) = obj.extract::<Vec<u8>>() {
+        return Some(bytes);
+    }
+    if let Ok(text) = obj.extract::<String>() {
+        return Some(text.into_bytes());
+    }
+    if let Ok(dict) = obj.cast::<PyDict>() {
+        if let Ok(Some(val)) = dict.get_item("string") {
+            if let Ok(bytes) = val.extract::<Vec<u8>>() {
+                return Some(bytes);
+            }
+            if let Ok(text) = val.extract::<String>() {
+                return Some(text.into_bytes());
+            }
+        }
+        if let Ok(Some(file_obj)) = dict.get_item("file_obj")
+            && let Ok(read_val) = file_obj.call_method0("read")
+        {
+            if let Ok(bytes) = read_val.extract::<Vec<u8>>() {
+                return Some(bytes);
+            }
+            if let Ok(text) = read_val.extract::<String>() {
+                return Some(text.into_bytes());
+            }
+        }
+        return None;
+    }
+    if let Ok(read_val) = obj.call_method0("read") {
+        if let Ok(bytes) = read_val.extract::<Vec<u8>>() {
+            return Some(bytes);
+        }
+        if let Ok(text) = read_val.extract::<String>() {
+            return Some(text.into_bytes());
+        }
+    }
+    None
+}
+
+impl ResourceLoader for PyCompositeResourceLoader {
+    fn load(&self, kind: ResourceKind, url: &str) -> Option<Vec<u8>> {
+        if let Some(mem) = &self.memory
+            && let Some(bytes) = mem.load(kind, url)
+        {
+            return Some(bytes);
+        }
+        let fetcher = self.fetcher.as_ref()?;
+        Python::attach(|py| {
+            let result = fetcher.call1(py, (url,)).ok()?;
+            extract_py_bytes(result.bind(py))
+        })
+    }
+}
+
+fn build_resource_loader(
+    py: Python<'_>,
+    resources: Option<Bound<'_, PyDict>>,
+    url_fetcher: Option<Py<PyAny>>,
+) -> PyResult<Option<Arc<dyn ResourceLoader>>> {
+    let memory = if let Some(dict) = resources {
+        let mut loader = MemoryResourceLoader::new();
+        for (k, v) in dict.iter() {
+            let url = k.extract::<String>()?;
+            let data = if let Ok(bytes) = v.extract::<Vec<u8>>() {
+                bytes
+            } else if let Ok(text) = v.extract::<String>() {
+                text.into_bytes()
+            } else {
+                return Err(PyTypeError::new_err(format!(
+                    "resource value for {url:?} must be bytes or str"
+                )));
+            };
+            loader.insert(url, data);
+        }
+        if loader.is_empty() {
+            None
+        } else {
+            Some(loader)
+        }
+    } else {
+        None
+    };
+
+    let fetcher = if let Some(callable) = url_fetcher {
+        if !callable.bind(py).is_callable() {
+            return Err(PyTypeError::new_err("url_fetcher must be callable"));
+        }
+        Some(callable)
+    } else {
+        None
+    };
+
+    match (memory, fetcher) {
+        (None, None) => Ok(None),
+        (Some(mem), None) => Ok(Some(Arc::new(mem))),
+        (memory, fetcher) => Ok(Some(Arc::new(PyCompositeResourceLoader {
+            memory,
+            fetcher,
+        }))),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_options(
+    py: Python<'_>,
     base_limits: ResourceLimits,
     base_dir: Option<String>,
     stylesheets: Option<Vec<String>>,
@@ -397,6 +526,8 @@ fn build_options(
     description: Option<String>,
     creation_date: Option<String>,
     attachments: Option<Vec<PyAttachment>>,
+    resources: Option<Bound<'_, PyDict>>,
+    url_fetcher: Option<Py<PyAny>>,
 ) -> PyResult<RenderOptions> {
     let standard = parse_pdf_standard(pdf_standard.as_deref())?;
     let parsed_date = match creation_date.as_deref() {
@@ -405,6 +536,7 @@ fn build_options(
             PyValueError::new_err(format!("invalid ISO 8601 creation_date {raw:?}"))
         })?),
     };
+    let resource_loader = build_resource_loader(py, resources, url_fetcher)?;
     let metadata = PdfMetadata {
         title,
         language,
@@ -419,6 +551,7 @@ fn build_options(
             max_nesting_depth: max_nesting_depth.unwrap_or(base_limits.max_nesting_depth),
         },
         base_dir: base_dir.map(PathBuf::from),
+        resource_loader,
         extra_stylesheets: stylesheets.unwrap_or_default(),
         pdf_standard: standard,
         metadata,
@@ -563,7 +696,7 @@ impl PyEngine {
     }
 
     /// Renders an HTML string into deterministic PDF bytes with the GIL released.
-    #[pyo3(signature = (html, *, base_dir = None, stylesheets = None, max_dom_nodes = None, max_pages = None, max_nesting_depth = None, pdf_standard = None, title = None, language = None, author = None, description = None, creation_date = None, attachments = None))]
+    #[pyo3(signature = (html, *, base_dir = None, stylesheets = None, max_dom_nodes = None, max_pages = None, max_nesting_depth = None, pdf_standard = None, title = None, language = None, author = None, description = None, creation_date = None, attachments = None, resources = None, url_fetcher = None))]
     #[allow(clippy::too_many_arguments)]
     fn render<'py>(
         &self,
@@ -581,8 +714,11 @@ impl PyEngine {
         description: Option<String>,
         creation_date: Option<String>,
         attachments: Option<Vec<PyAttachment>>,
+        resources: Option<Bound<'py, PyDict>>,
+        url_fetcher: Option<Py<PyAny>>,
     ) -> PyResult<Bound<'py, PyBytes>> {
         let opts = build_options(
+            py,
             self.default_limits,
             base_dir,
             stylesheets,
@@ -596,6 +732,8 @@ impl PyEngine {
             description,
             creation_date,
             attachments,
+            resources,
+            url_fetcher,
         )?;
         let engine = Arc::clone(&self.inner);
         let pdf = py
@@ -605,7 +743,7 @@ impl PyEngine {
     }
 
     /// Renders an HTML string and returns `(pdf_bytes, RenderProfile)` with the GIL released.
-    #[pyo3(signature = (html, *, base_dir = None, stylesheets = None, max_dom_nodes = None, max_pages = None, max_nesting_depth = None, pdf_standard = None, title = None, language = None, author = None, description = None, creation_date = None, attachments = None))]
+    #[pyo3(signature = (html, *, base_dir = None, stylesheets = None, max_dom_nodes = None, max_pages = None, max_nesting_depth = None, pdf_standard = None, title = None, language = None, author = None, description = None, creation_date = None, attachments = None, resources = None, url_fetcher = None))]
     #[allow(clippy::too_many_arguments)]
     fn render_profiled<'py>(
         &self,
@@ -623,8 +761,11 @@ impl PyEngine {
         description: Option<String>,
         creation_date: Option<String>,
         attachments: Option<Vec<PyAttachment>>,
+        resources: Option<Bound<'py, PyDict>>,
+        url_fetcher: Option<Py<PyAny>>,
     ) -> PyResult<(Bound<'py, PyBytes>, PyRenderProfile)> {
         let opts = build_options(
+            py,
             self.default_limits,
             base_dir,
             stylesheets,
@@ -638,6 +779,8 @@ impl PyEngine {
             description,
             creation_date,
             attachments,
+            resources,
+            url_fetcher,
         )?;
         let engine = Arc::clone(&self.inner);
         let (pdf, profile) = py
@@ -647,7 +790,7 @@ impl PyEngine {
     }
 
     /// Lays out and paints an HTML string into a sliceable, mergeable `Document` with the GIL released.
-    #[pyo3(signature = (html, *, base_dir = None, stylesheets = None, max_dom_nodes = None, max_pages = None, max_nesting_depth = None, pdf_standard = None, title = None, language = None, author = None, description = None, creation_date = None, attachments = None))]
+    #[pyo3(signature = (html, *, base_dir = None, stylesheets = None, max_dom_nodes = None, max_pages = None, max_nesting_depth = None, pdf_standard = None, title = None, language = None, author = None, description = None, creation_date = None, attachments = None, resources = None, url_fetcher = None))]
     #[allow(clippy::too_many_arguments)]
     fn render_document(
         &self,
@@ -665,8 +808,11 @@ impl PyEngine {
         description: Option<String>,
         creation_date: Option<String>,
         attachments: Option<Vec<PyAttachment>>,
+        resources: Option<Bound<'_, PyDict>>,
+        url_fetcher: Option<Py<PyAny>>,
     ) -> PyResult<PyDocument> {
         let opts = build_options(
+            py,
             self.default_limits,
             base_dir,
             stylesheets,
@@ -680,6 +826,8 @@ impl PyEngine {
             description,
             creation_date,
             attachments,
+            resources,
+            url_fetcher,
         )?;
         let engine = Arc::clone(&self.inner);
         let doc = py
@@ -691,7 +839,7 @@ impl PyEngine {
     }
 
     /// Renders a batch of HTML strings in parallel across Rayon threads with the GIL released.
-    #[pyo3(signature = (htmls, *, base_dir = None, stylesheets = None, max_dom_nodes = None, max_pages = None, max_nesting_depth = None, pdf_standard = None, title = None, language = None, author = None, description = None, creation_date = None, attachments = None))]
+    #[pyo3(signature = (htmls, *, base_dir = None, stylesheets = None, max_dom_nodes = None, max_pages = None, max_nesting_depth = None, pdf_standard = None, title = None, language = None, author = None, description = None, creation_date = None, attachments = None, resources = None, url_fetcher = None))]
     #[allow(clippy::too_many_arguments)]
     fn render_batch<'py>(
         &self,
@@ -709,8 +857,11 @@ impl PyEngine {
         description: Option<String>,
         creation_date: Option<String>,
         attachments: Option<Vec<PyAttachment>>,
+        resources: Option<Bound<'py, PyDict>>,
+        url_fetcher: Option<Py<PyAny>>,
     ) -> PyResult<Vec<Bound<'py, PyBytes>>> {
         let opts = build_options(
+            py,
             self.default_limits,
             base_dir,
             stylesheets,
@@ -724,6 +875,8 @@ impl PyEngine {
             description,
             creation_date,
             attachments,
+            resources,
+            url_fetcher,
         )?;
         let engine = Arc::clone(&self.inner);
         let results = py.detach(move || engine.render_batch(&htmls, &opts));
@@ -738,7 +891,7 @@ impl PyEngine {
 
 /// One-shot helper using the shared process-wide Charta engine.
 #[pyfunction]
-#[pyo3(signature = (html, *, base_dir = None, stylesheets = None, max_dom_nodes = None, max_pages = None, max_nesting_depth = None, pdf_standard = None, title = None, language = None, author = None, description = None, creation_date = None, attachments = None))]
+#[pyo3(signature = (html, *, base_dir = None, stylesheets = None, max_dom_nodes = None, max_pages = None, max_nesting_depth = None, pdf_standard = None, title = None, language = None, author = None, description = None, creation_date = None, attachments = None, resources = None, url_fetcher = None))]
 #[allow(clippy::too_many_arguments)]
 fn render<'py>(
     py: Python<'py>,
@@ -755,8 +908,11 @@ fn render<'py>(
     description: Option<String>,
     creation_date: Option<String>,
     attachments: Option<Vec<PyAttachment>>,
+    resources: Option<Bound<'py, PyDict>>,
+    url_fetcher: Option<Py<PyAny>>,
 ) -> PyResult<Bound<'py, PyBytes>> {
     let opts = build_options(
+        py,
         ResourceLimits::default(),
         base_dir,
         stylesheets,
@@ -770,6 +926,8 @@ fn render<'py>(
         description,
         creation_date,
         attachments,
+        resources,
+        url_fetcher,
     )?;
     let pdf = py
         .detach(move || default_engine().render_html_with(html, &opts))
@@ -779,7 +937,7 @@ fn render<'py>(
 
 /// One-shot layout helper returning a sliceable, mergeable `Document`.
 #[pyfunction]
-#[pyo3(signature = (html, *, base_dir = None, stylesheets = None, max_dom_nodes = None, max_pages = None, max_nesting_depth = None, pdf_standard = None, title = None, language = None, author = None, description = None, creation_date = None, attachments = None))]
+#[pyo3(signature = (html, *, base_dir = None, stylesheets = None, max_dom_nodes = None, max_pages = None, max_nesting_depth = None, pdf_standard = None, title = None, language = None, author = None, description = None, creation_date = None, attachments = None, resources = None, url_fetcher = None))]
 #[allow(clippy::too_many_arguments)]
 fn render_document(
     py: Python<'_>,
@@ -796,8 +954,11 @@ fn render_document(
     description: Option<String>,
     creation_date: Option<String>,
     attachments: Option<Vec<PyAttachment>>,
+    resources: Option<Bound<'_, PyDict>>,
+    url_fetcher: Option<Py<PyAny>>,
 ) -> PyResult<PyDocument> {
     let opts = build_options(
+        py,
         ResourceLimits::default(),
         base_dir,
         stylesheets,
@@ -811,6 +972,8 @@ fn render_document(
         description,
         creation_date,
         attachments,
+        resources,
+        url_fetcher,
     )?;
     let doc = py
         .detach(move || default_engine().render_document_with(html, &opts))
@@ -822,7 +985,7 @@ fn render_document(
 
 /// One-shot profiled helper using the shared process-wide Charta engine.
 #[pyfunction]
-#[pyo3(signature = (html, *, base_dir = None, stylesheets = None, max_dom_nodes = None, max_pages = None, max_nesting_depth = None, pdf_standard = None, title = None, language = None, author = None, description = None, creation_date = None, attachments = None))]
+#[pyo3(signature = (html, *, base_dir = None, stylesheets = None, max_dom_nodes = None, max_pages = None, max_nesting_depth = None, pdf_standard = None, title = None, language = None, author = None, description = None, creation_date = None, attachments = None, resources = None, url_fetcher = None))]
 #[allow(clippy::too_many_arguments)]
 fn render_profiled<'py>(
     py: Python<'py>,
@@ -839,8 +1002,11 @@ fn render_profiled<'py>(
     description: Option<String>,
     creation_date: Option<String>,
     attachments: Option<Vec<PyAttachment>>,
+    resources: Option<Bound<'py, PyDict>>,
+    url_fetcher: Option<Py<PyAny>>,
 ) -> PyResult<(Bound<'py, PyBytes>, PyRenderProfile)> {
     let opts = build_options(
+        py,
         ResourceLimits::default(),
         base_dir,
         stylesheets,
@@ -854,6 +1020,8 @@ fn render_profiled<'py>(
         description,
         creation_date,
         attachments,
+        resources,
+        url_fetcher,
     )?;
     let (pdf, profile) = py
         .detach(move || default_engine().render_html_profiled(html, &opts))
@@ -863,7 +1031,7 @@ fn render_profiled<'py>(
 
 /// Parallel batch helper using the shared process-wide Charta engine.
 #[pyfunction]
-#[pyo3(signature = (htmls, *, base_dir = None, stylesheets = None, max_dom_nodes = None, max_pages = None, max_nesting_depth = None, pdf_standard = None, title = None, language = None, author = None, description = None, creation_date = None, attachments = None))]
+#[pyo3(signature = (htmls, *, base_dir = None, stylesheets = None, max_dom_nodes = None, max_pages = None, max_nesting_depth = None, pdf_standard = None, title = None, language = None, author = None, description = None, creation_date = None, attachments = None, resources = None, url_fetcher = None))]
 #[allow(clippy::too_many_arguments)]
 fn render_batch<'py>(
     py: Python<'py>,
@@ -880,8 +1048,11 @@ fn render_batch<'py>(
     description: Option<String>,
     creation_date: Option<String>,
     attachments: Option<Vec<PyAttachment>>,
+    resources: Option<Bound<'py, PyDict>>,
+    url_fetcher: Option<Py<PyAny>>,
 ) -> PyResult<Vec<Bound<'py, PyBytes>>> {
     let opts = build_options(
+        py,
         ResourceLimits::default(),
         base_dir,
         stylesheets,
@@ -895,6 +1066,8 @@ fn render_batch<'py>(
         description,
         creation_date,
         attachments,
+        resources,
+        url_fetcher,
     )?;
     let results = py.detach(move || default_engine().render_batch(&htmls, &opts));
     let mut out = Vec::with_capacity(results.len());

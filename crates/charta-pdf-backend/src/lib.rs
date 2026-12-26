@@ -10,7 +10,8 @@ use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 
 use charta_css::{
-    BorderStyle, ClipFillRule, ClipPath, CmykColor, Color, CornerRadii, Pt, ShapeRadius,
+    BorderStyle, ClipFillRule, ClipPath, CmykColor, Color, CornerRadii, MixBlendMode, Pt,
+    ShapeRadius,
 };
 use charta_layout::{
     ArtifactKind, BookmarkItem, DocumentMetadata, FontRef, FragmentTag, ImageSource, LinkTarget,
@@ -20,6 +21,7 @@ use charta_layout::{
 use charta_paint::{DrawCommand, PageDisplayList};
 use krilla::action::LinkAction;
 use krilla::annotation::{Annotation, LinkAnnotation as KrillaLinkAnnotation, Target};
+use krilla::blend::BlendMode as KrillaBlendMode;
 use krilla::color::{cmyk as krilla_cmyk, rgb};
 use krilla::configure::{
     Accessibility, Archival, Configuration, ConfigurationBuilder, ValidationError,
@@ -776,6 +778,7 @@ pub fn emit_pdf_with_metadata(
         let mut surface = page.surface();
         let mut clip_stack: Vec<bool> = Vec::new();
         let mut opacity_stack: Vec<bool> = Vec::new();
+        let mut blend_stack: Vec<bool> = Vec::new();
         let mut transform_stack: Vec<bool> = Vec::new();
         let mut active_cmyk: Option<CmykColor> = None;
 
@@ -1353,6 +1356,19 @@ pub fn emit_pdf_with_metadata(
                         surface.pop();
                     }
                 }
+                DrawCommand::PushBlendMode(mode) => {
+                    if *mode == MixBlendMode::Normal {
+                        blend_stack.push(false);
+                    } else {
+                        surface.push_blend_mode(map_blend_mode(*mode));
+                        blend_stack.push(true);
+                    }
+                }
+                DrawCommand::PopBlendMode => {
+                    if blend_stack.pop() == Some(true) {
+                        surface.pop();
+                    }
+                }
                 DrawCommand::PushTransform(m) => {
                     if m.iter().all(|v| v.is_finite()) {
                         let tf = Transform::from_row(m[0], m[1], m[2], m[3], m[4], m[5]);
@@ -1372,6 +1388,11 @@ pub fn emit_pdf_with_metadata(
 
         // Defensively unwind any unmatched state pushes before finishing the surface.
         while let Some(pushed) = clip_stack.pop() {
+            if pushed {
+                surface.pop();
+            }
+        }
+        while let Some(pushed) = blend_stack.pop() {
             if pushed {
                 surface.pop();
             }
@@ -1529,6 +1550,27 @@ pub fn emit_pdf_with_metadata(
     }
 
     document.finish().map_err(map_krilla_error)
+}
+
+const fn map_blend_mode(mode: MixBlendMode) -> KrillaBlendMode {
+    match mode {
+        MixBlendMode::Normal => KrillaBlendMode::Normal,
+        MixBlendMode::Multiply => KrillaBlendMode::Multiply,
+        MixBlendMode::Screen => KrillaBlendMode::Screen,
+        MixBlendMode::Overlay => KrillaBlendMode::Overlay,
+        MixBlendMode::Darken => KrillaBlendMode::Darken,
+        MixBlendMode::Lighten => KrillaBlendMode::Lighten,
+        MixBlendMode::ColorDodge => KrillaBlendMode::ColorDodge,
+        MixBlendMode::ColorBurn => KrillaBlendMode::ColorBurn,
+        MixBlendMode::HardLight => KrillaBlendMode::HardLight,
+        MixBlendMode::SoftLight => KrillaBlendMode::SoftLight,
+        MixBlendMode::Difference => KrillaBlendMode::Difference,
+        MixBlendMode::Exclusion => KrillaBlendMode::Exclusion,
+        MixBlendMode::Hue => KrillaBlendMode::Hue,
+        MixBlendMode::Saturation => KrillaBlendMode::Saturation,
+        MixBlendMode::Color => KrillaBlendMode::Color,
+        MixBlendMode::Luminosity => KrillaBlendMode::Luminosity,
+    }
 }
 
 fn build_krilla_metadata(
