@@ -1,3 +1,15 @@
+> [!WARNING]
+> **This project has been renamed to [Pagedom](https://github.com/pagedom/pagedom).**
+>
+> This repository is archived and no longer maintained. All active development, releases, and the live WASM Playground have moved to:
+> - **Repository:** https://github.com/pagedom/pagedom
+> - **Live WASM Playground:** https://pagedom.github.io/pagedom/
+> - **Rust:** `cargo add pagedom` · **CLI:** `cargo install pagedom-cli`
+> - **Python:** `pip install pagedom` (`from pagedom import HTML, CSS`)
+> - **JavaScript / WASM:** `npm install pagedom`
+
+---
+
 # Charta
 
 [![CI](https://github.com/charta-rs/charta/actions/workflows/ci.yml/badge.svg)](https://github.com/charta-rs/charta/actions/workflows/ci.yml)
